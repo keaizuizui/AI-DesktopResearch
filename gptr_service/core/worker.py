@@ -8,8 +8,12 @@ import warnings
 import logging
 from typing import Optional
 
-from core.queue import ResearchTask, TaskStatus
-from config.settings import config
+if __package__ and __package__.split(".")[0] == "gptr_service":
+    from .queue import ResearchTask, TaskStatus
+    from ..config.settings import config
+else:  # python main.py / uvicorn main:app（服务目录在 sys.path）
+    from core.queue import ResearchTask, TaskStatus
+    from config.settings import config
 
 
 class GPTRWorker:
@@ -20,6 +24,10 @@ class GPTRWorker:
     
     def __init__(self):
         self.logger = logging.getLogger("gptr_worker")
+        # GPTR/LLM/检索客户端会延迟读取进程环境变量。此锁把“应用任务配置 +
+        # 创建 researcher + 整个研究过程”串行化，避免不同任务的 Key/BaseURL/
+        # RETRIEVER 在同一进程内串用。这不是多租户隔离，代价是执行吞吐降为 1。
+        self._execution_lock = asyncio.Lock()
         self._patch_json()
         self._suppress_warnings()
     
@@ -106,12 +114,17 @@ class GPTRWorker:
             os.environ["OPENAI_API_BASE"] = base_url
     
     async def execute(self, task: ResearchTask) -> str:
+        """串行执行含进程环境修改的完整研究过程。"""
+        async with self._execution_lock:
+            return await self._execute(task)
+
+    async def _execute(self, task: ResearchTask) -> str:
         """
-        执行研究任务
-        
+        执行研究任务（调用方必须持有 _execution_lock）
+
         Args:
             task: 研究任务对象
-            
+
         Returns:
             研究报告文本
         """

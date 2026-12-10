@@ -173,10 +173,11 @@ class SearchManager:
         sources = sources or self.config.default_sources
         max_results = max_results or self.config.max_results_per_source
         min_grade = min_grade or self.config.default_min_grade
+        cache_context = self._cache_context(sources, max_results, min_grade, deduplicate)
 
         # 检查缓存
         if use_cache and self._cache:
-            cached = self._cache.get(query)
+            cached = self._cache.get(query, context=cache_context)
             if cached:
                 results = [SearchResult.from_dict(d) for d in cached]
                 return filter_by_grade(results, min_grade)
@@ -218,9 +219,19 @@ class SearchManager:
 
         # 写入缓存
         if use_cache and self._cache and filtered:
-            self._cache.set(query, [r.to_dict() for r in filtered])
+            self._cache.set(query, [r.to_dict() for r in filtered], context=cache_context)
 
         return filtered
+
+    @staticmethod
+    def _cache_context(sources, max_results, min_grade, deduplicate=True) -> Dict:
+        grade = getattr(min_grade, "value", min_grade)
+        return {
+            "sources": [str(s) for s in (sources or [])],
+            "max_results": int(max_results or 0),
+            "min_grade": str(grade or ""),
+            "deduplicate": bool(deduplicate),
+        }
 
     async def search_async(
         self,

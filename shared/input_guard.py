@@ -49,6 +49,15 @@ class GuardResult:
             self.metadata = {}
 
 
+class InputBlockedError(RuntimeError):
+    """输入命中 BLOCK；调用方必须中止处理，而不是继续使用清洗后的字符串。"""
+
+    def __init__(self, result: GuardResult):
+        self.result = result
+        threats = "；".join(desc for desc, _ in result.threats[:3])
+        super().__init__(f"输入被安全策略阻断: {threats or 'BLOCK'}")
+
+
 # ============ Prompt 注入检测模式 ============
 
 _INJECTION_PATTERNS = [
@@ -259,3 +268,14 @@ def sanitize_content(content: str, max_length: int = 5000) -> str:
 def check_input(text: str, context: str = "general") -> GuardResult:
     """完整检查：返回详细结果"""
     return _default_guard.check(text, context=context)
+
+
+def require_safe(text: str, context: str = "general") -> str:
+    """供主入口使用：BLOCK 抛 InputBlockedError，其余动作返回清洗后的字符串。
+
+    旧 sanitize* 接口保持原样，避免改变既有调用方的返回类型和异常行为。
+    """
+    result = _default_guard.check(text, context=context)
+    if result.action == GuardAction.BLOCK:
+        raise InputBlockedError(result)
+    return result.cleaned_text

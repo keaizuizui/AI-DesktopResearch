@@ -14,6 +14,10 @@ from datetime import datetime
 logger = logging.getLogger(__name__)
 
 
+class QueueFullError(RuntimeError):
+    """等待队列达到上限。"""
+
+
 class TaskStatus(Enum):
     """任务状态"""
     PENDING = "pending"      # 等待中
@@ -76,9 +80,11 @@ class TaskQueue:
     """
     异步任务队列 - 支持优先级和并发控制
     """
-    def __init__(self, max_concurrent: int = 3, max_terminal_tasks: int = 200):
+    def __init__(self, max_concurrent: int = 3, max_terminal_tasks: int = 200,
+                 max_pending: int = 100):
         self.max_concurrent = max_concurrent
         self.max_terminal_tasks = max_terminal_tasks
+        self.max_pending = max(0, int(max_pending))
         self._queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
         self._tasks: Dict[str, ResearchTask] = {}
         self._running: Dict[str, asyncio.Task] = {}
@@ -87,8 +93,10 @@ class TaskQueue:
         self._shutdown = False
         self._started = False
 
-    def configure(self, max_concurrent: int):
-        """在启动前应用配置的并发上限。"""
+    def configure(self, max_concurrent: int, max_pending: Optional[int] = None):
+        """在启动前应用并发上限；等待队列上限可随时调整。"""
+        if max_pending is not None:
+            self.max_pending = max(0, int(max_pending))
         max_concurrent = max(1, int(max_concurrent))
         if max_concurrent == self.max_concurrent:
             return
@@ -130,6 +138,14 @@ class TaskQueue:
         """
         if callback_url:
             raise ValueError("callback_url 暂不支持，请使用任务状态轮询")
+        pending_count = sum(
+            1 for item in self._tasks.values()
+            if item.status == TaskStatus.PENDING
+        )
+        if pending_count >= self.max_pending:
+            raise QueueFullError(
+                f"等待中的任务已达上限 {self.max_pending}，请稍后重试"
+            )
         task_id = f"r-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex}"
         while task_id in self._tasks:
             task_id = f"r-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex}"

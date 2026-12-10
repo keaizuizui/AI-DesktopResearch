@@ -215,6 +215,9 @@ class AgentSecurityGuard:
         # 4. 敏感信息检查
         ok, reason, found = self.check_sensitive_info(query, agent_id)
         checks.append({"check": "sensitive", "ok": ok, "reason": reason, "found": found})
+        if not ok:
+            # masked_text 未从 check_sensitive_info 传出，不能把原查询继续送去搜索。
+            return False, f"搜索被安全策略拒绝：{reason}", {"checks": checks}
 
         return True, "所有检查通过", {"checks": checks}
 

@@ -131,15 +131,22 @@ class ResearchState:
     fruitless_topics: Set[str] = field(default_factory=set)
     verification_map: Dict[str, SearchResult] = field(default_factory=dict)
     search_budget: int = 20
+    search_spent: int = 0
     _budget_lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def consume_budget(self, amount: int = 1) -> bool:
-        """原子操作：消耗search_budget，返回是否成功"""
+    def reserve_budget(self, amount: int = 1) -> int:
+        """原子预留至多 amount 次外部搜索，返回实际预留数量。"""
+        if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+            return 0
         with self._budget_lock:
-            if self.search_budget >= amount:
-                self.search_budget -= amount
-                return True
-            return False
+            reserved = min(amount, max(0, int(self.search_budget)))
+            self.search_budget -= reserved
+            self.search_spent += reserved
+            return reserved
+
+    def consume_budget(self, amount: int = 1) -> bool:
+        """兼容旧调用：正数可部分消费；0/负数拒绝，无余额时返回 False。"""
+        return self.reserve_budget(amount) > 0
 
     def has_budget(self) -> bool:
         """原子操作：检查是否有剩余预算"""
@@ -201,8 +208,13 @@ class FusionResearchBot:
         # 创建成本统计回调函数
         cost_callback = gui.add_search_cost if gui and hasattr(gui, 'add_search_cost') else None
 
-        # 搜索管理器注入路线
-        self.searcher = SearchManager(cfg, self.llm, cost_callback=cost_callback, route=route)
+        # 搜索管理器注入路线；预算状态先创建，再绑定给所有 multi_search 调用
+        search_budget = self.route_config.get("search_budget", cfg.get("max_search_budget", 20))
+        self.state = ResearchState(search_budget=search_budget)
+        self.searcher = SearchManager(
+            cfg, self.llm, cost_callback=cost_callback, route=route, budget=self.state,
+            on_reserve=self._on_search_reserved,
+        )
 
         self._task_id = ""
         # 任务状态持久化：核心阶段失败可恢复，不静默降级
@@ -223,10 +235,6 @@ class FusionResearchBot:
             llm=self.llm,
             cfg=cfg,
         )
-        # 搜索深度模式 — 标准收束/搜到极致
-        search_budget = self.route_config.get("search_budget", cfg.get("max_search_budget", 20))
-        self.state = ResearchState(search_budget=search_budget)
-
         self.raw_task: str = ""
         self.refined_task: str = ""
         self.topic_keywords: List[str] = []  # 任务主题词，用于素材相关性过滤
@@ -340,22 +348,25 @@ class FusionResearchBot:
             logger.info(f"[ClaimLedger] 搜索结果注册 {registered} 条声明（总计 {len(self.all_materials)} 条素材）")
 
     def _extract_report_claims(self):
-        """用 extract_claims_from_llm 从报告各章中提取声明
-
-        LLM 基于搜索结果生成的洞察，来源标记为 INFERRED。
-        """
+        """用确定性提取器从报告各章提取声明并注册到账本。"""
         if not _HAS_CLAIM_LEDGER or not self.claim_ledger:
+            self._report_claim_count = 0
             return
 
         from shared.claim_ledger import extract_claims_from_llm, ClaimStatus
 
+        # 重建前清除旧正文声明，避免恢复/重复执行时积累重复记录。
+        self.claim_ledger.remove_claims_by_writer_prefix("report.chapter_")
         total_extracted = 0
         skipped_ai = 0
+        eligible_chapters = 0
+        self._report_claim_count = 0
         for i, chapter in enumerate(self.chapters_md):
             # AI 训练知识章节没有外部来源，不计入无来源声明，避免门禁误伤
             if "【AI训练知识】" in chapter:
                 skipped_ai += 1
                 continue
+            eligible_chapters += 1
             claims = extract_claims_from_llm(
                 text=chapter,
                 writer=f"report.chapter_{i}",
@@ -367,6 +378,8 @@ class FusionResearchBot:
             # extract_claims_from_llm 内部已注册到 ledger
             total_extracted += len(claims)
 
+        self._report_claim_count = total_extracted
+        self._report_eligible_chapters = eligible_chapters
         if skipped_ai:
             logger.info(f"[ClaimLedger] 跳过 {skipped_ai} 个 AI 训练知识章节（无外部来源，不计入门禁）")
 
@@ -377,6 +390,35 @@ class FusionResearchBot:
                 details=f"从报告提取 {total_extracted} 条声明",
             )
             logger.info(f"[ClaimLedger] 从报告提取 {total_extracted} 条声明")
+
+    def _save_claim_ledger_snapshot(self):
+        if self._state_store and self.claim_ledger:
+            self._state_store.save_artifact("claims", self.claim_ledger.to_dict())
+
+    def _recover_report_claims_if_needed(self):
+        """writing 被跳过时，从恢复的章节幂等重建正文声明。"""
+        if not _HAS_CLAIM_LEDGER or not self.claim_ledger:
+            self._report_claim_count = 0
+            self._report_eligible_chapters = 0
+            return 0
+        store = self._state_store
+        if store and (store.is_stage_done("writing")
+                      or self._should_enter_v15_on_resume()
+                      or store.is_stage_done("v15")):
+            saved = store.load_artifact("claims") or {}
+            report_claims = [c for c in saved.get("claims", [])
+                             if str(c.get("writer", "")).startswith("report.chapter_")]
+            # 没有正文声明快照时必须重建；只有搜索声明不能视为已验证正文。
+            if not report_claims:
+                self._extract_report_claims()
+                self._save_claim_ledger_snapshot()
+            else:
+                self._report_claim_count = len(report_claims)
+            self._report_eligible_chapters = sum(
+                1 for chapter in self.chapters_md
+                if (chapter or "").strip() and "【AI训练知识】" not in chapter
+            )
+        return int(getattr(self, "_report_claim_count", 0) or 0)
 
     def _get_source_appendix(self) -> str:
         """构建来源追溯表（Markdown 格式），附加到最终报告"""
@@ -1072,8 +1114,7 @@ class FusionResearchBot:
             if not results:
                 logger.warning("[GPTR素材] 报告未产出与主题相关的素材（抓取页面可能为广告或无关内容）")
 
-            self.all_materials.extend(results)
-            self.memory.add_fast(results)
+            self._append_materials(results)
             for r in results[:10]:
                 self.state.add_confirmed(r)
 
@@ -1091,21 +1132,23 @@ class FusionResearchBot:
                 logger.debug(f"[Meili索引] 写入跳过: {e}")
 
         if self.search_batches:
-            # 批次搜索预算管控：每批消耗1个budget
+            # 预算按实际外部查询在 SearchManager 提交前逐条预留，不能按批数预扣。
             batch_count = len(self.search_batches)
             batch_results = []
-            if not self.state.consume_budget(batch_count):
+            if not self.state.has_budget():
                 self._batch_budget_skipped = True
-                logger.warning(f"[批次搜索] 预算不足(需{batch_count}，剩{self.state.search_budget})，跳过批次搜索")
+                logger.warning(
+                    f"[批次搜索] 搜索预算已耗尽，跳过{batch_count}个批次"
+                )
             else:
-                logger.info(f"[批次搜索] 执行{batch_count}个搜索批次，消耗{batch_count}预算(剩{self.state.search_budget})...")
+                logger.info(
+                    f"[批次搜索] 准备执行{batch_count}个搜索批次，"
+                    f"按实际查询预留预算(剩{self.state.search_budget})..."
+                )
                 batch_results = self.searcher.execute_search_batches(self.search_batches, max_iterations=int(self.cfg.get("max_iterations", 2)))
             if batch_results:
                 logger.info(f"[批次搜索] 补充 {len(batch_results)} 条素材")
-                self.all_materials.extend(batch_results)
-                logger.info(f"[诊断] 即将调用 memory.add_fast({len(batch_results)}条)...")
-                self.memory.add_fast(batch_results)
-                logger.info(f"[诊断] memory.add_fast 完成")
+                self._append_materials(batch_results)
                 # 批次搜索结果写入 Meilisearch
                 try:
                     from shared.search.adapters import MeiliAdapter
@@ -1149,13 +1192,11 @@ class FusionResearchBot:
             else:
                 storm_results = self.searcher.multi_search(qs, max_results=2, workers=4, aggressive=True)
                 if storm_results:
-                    self._charge_search(qs)
                     logger.info(
                         f"[STORM辩论] 执行{len(qs)}条查询，补充{len(storm_results)}条素材"
                         f"（预算剩{self.state.search_budget}）"
                     )
-                    self.all_materials.extend(storm_results)
-                    self.memory.add_fast(storm_results)
+                    self._append_materials(storm_results)
                 else:
                     logger.warning(f"[STORM辩论] 执行{len(qs)}条查询，无结果")
 
@@ -1354,18 +1395,22 @@ class FusionResearchBot:
         return coverage
 
     def _search_within_budget(self, queries, max_results=3, workers=3, limit=5):
-        """按剩余预算和单次上限截断查询；返回 (结果, 实际执行的查询列表)。"""
-        candidates = [q for q in queries if q]
-        qs = candidates[: min(max(0, limit), max(0, self.state.search_budget))]
+        """按单次上限截断候选；实际可发数量由 SearchManager 原子预留决定。"""
+        candidates = [q for q in queries if isinstance(q, str) and q.strip()]
+        # 这里只做候选裁剪和旧接口兼容；并发下的最终额度由 SearchManager 原子预留。
+        qs = candidates[:min(max(0, limit), max(0, self.state.search_budget))]
         if not qs:
-            logger.warning("[搜索] 预算已耗尽或查询为空，跳过本轮查询")
+            logger.warning("[搜索] 查询为空，跳过本轮查询")
             return [], []
         results = self.searcher.multi_search(qs, max_results=max_results, workers=workers)
-        logger.info(f"[搜索] 执行{len(qs)}条查询，命中{len(results or [])}条")
+        logger.info(f"[搜索] 提交{len(qs)}条候选查询，命中{len(results or [])}条")
         return results or [], qs
 
     def _charge_search(self, executed_queries) -> int:
-        """按实际执行的查询数扣预算；只在调用方确认命中后调用。"""
+        """未绑定 SearchManager 的旧替身兼容钩子；已统一预留时拒绝重复扣减。"""
+        searcher = getattr(self, "searcher", None)
+        if searcher is not None and getattr(searcher, "budget", None) is self.state:
+            return 0
         cost = min(len(executed_queries or []), self.state.search_budget)
         if cost and self.state.consume_budget(cost):
             return cost
@@ -1374,8 +1419,8 @@ class FusionResearchBot:
     def auto_supplement_for_gaps(self, coverage: Dict):
         """对覆盖度评估中标记为'空缺'的方向，自动生成补搜查询并执行。
 
-        与批次搜索、写章补搜共用同一个 search_budget，命中后才按实际
-        执行的查询数扣费。
+        与批次搜索、写章补搜共用同一个 search_budget；实际外部查询由
+        SearchManager 在提交前逐条预留，空结果和异常同样消耗。
         """
         # 受用户设置的自动补搜开关控制
         if not self.cfg.get("auto_supplement", False):
@@ -1399,17 +1444,14 @@ class FusionResearchBot:
 
         # 空缺方向>=3时，启用 search_density 多维度深挖
         if len(gap_items) >= 3:
-            density_budget = min(3, self.state.search_budget)
             logger.info(
                 f"[自动补搜] 发现{len(gap_items)}个空缺方向，启用搜索密度深挖"
-                f"(预算{density_budget}条)..."
+                f"(剩余预算{self.state.search_budget}条，按实际查询预留)..."
             )
             density_results = self.searcher.search_density(
                 gap_items, top_k=int(self.cfg.get("search_density_top_k", 10)))
             if density_results:
-                self.state.consume_budget(density_budget)
-                self.all_materials.extend(density_results)
-                self.memory.add_fast(density_results)
+                self._append_materials(density_results)
                 logger.info(
                     f"[搜索密度深挖] 补充{len(density_results)}条素材，预算剩余{self.state.search_budget}")
                 # 深挖后重新匹配章节素材
@@ -1423,9 +1465,7 @@ class FusionResearchBot:
             if self._material_relevant(m, self.refined_task)
         ]
         if supplement_results:
-            self._charge_search(executed_queries)
-            self.all_materials.extend(supplement_results)
-            self.memory.add_fast(supplement_results)
+            self._append_materials(supplement_results)
             logger.info(
                 f"[自动补搜] 补充{len(supplement_results)}条素材，预算剩余{self.state.search_budget}")
             # 补搜后立即重新匹配章节素材
@@ -1787,9 +1827,35 @@ class FusionResearchBot:
             ch["pages"] += 1
         return chapters
 
+    def _material_reference_id(self, ref):
+        """把大纲中的 1-based 展示序号或稳定 ID 解析为 material_id。"""
+        if isinstance(ref, str) and ref.startswith("mat_"):
+            if any(getattr(m, "material_id", "") == ref for m in self.all_materials):
+                return ref
+            return None
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            if 1 <= ref <= len(self.all_materials):
+                return getattr(self.all_materials[ref - 1], "material_id", "") or None
+        return None
+
+    def _normalize_outline_material_refs(self):
+        """将 LLM 生成的临时序号固化为稳定 ID；旧 ID 原样保留。"""
+        for chapter in self.outline.get("chapters", []):
+            ids = []
+            for ref in chapter.get("material_idxs", []) or []:
+                if isinstance(ref, str) and ref.startswith("mat_"):
+                    # 暂时无法在素材表解析的 ID 也保留，避免恢复时破坏性清空。
+                    material_id = ref
+                else:
+                    if isinstance(ref, str) and ref.strip().isdigit():
+                        ref = int(ref.strip())
+                    material_id = self._material_reference_id(ref)
+                if material_id and material_id not in ids:
+                    ids.append(material_id)
+            chapter["material_idxs"] = ids
+
     def _auto_assign_chapter_materials(self):
-        """Ollama向量搜索匹配素材→章节。通过 _mat_idx 直达 all_materials，
-        回退时用关键词匹配兜底。"""
+        """向量/关键词匹配素材到章节，保存稳定 material_id。"""
         if not self.all_materials:
             return
 
@@ -1809,17 +1875,16 @@ class FusionResearchBot:
             matched_idxs = []
             for r in results:
                 meta = r.get("meta", {})
-                # 优先用 _mat_idx 直达（Ollama向量搜索路径）
-                mat_idx = meta.get("_mat_idx")
-                if mat_idx is not None and 0 <= mat_idx < len(self.all_materials):
-                    matched_idxs.append(mat_idx + 1)  # 1-based
+                material_id = meta.get("material_id")
+                if material_id and any(m.material_id == material_id for m in self.all_materials):
+                    matched_idxs.append(material_id)
                     continue
-                # 回退：URL/标题匹配
+                # 回退：URL/标题匹配，不再信任可能过期的 _mat_idx。
                 r_url = meta.get("url", "")
                 r_title = meta.get("title", "")
-                for j, mat in enumerate(self.all_materials):
+                for mat in self.all_materials:
                     if (r_url and mat.url == r_url) or (r_title and mat.title == r_title):
-                        matched_idxs.append(j + 1)
+                        matched_idxs.append(mat.material_id)
                         break
 
             # 向量搜索无结果时，回退关键词匹配
@@ -1831,10 +1896,10 @@ class FusionResearchBot:
                     pt_kw = re.findall(r'[\u4e00-\u9fa5]{3,4}', pt)
                     search_keywords.extend(pt_kw[:3])
                 search_keywords = list(dict.fromkeys(search_keywords))[:12]
-                for j, mat in enumerate(self.all_materials):
+                for mat in self.all_materials:
                     mat_text = f"{mat.title} {mat.content[:500]}"
                     if sum(1 for kw in search_keywords if kw in mat_text) >= 1:
-                        matched_idxs.append(j + 1)
+                        matched_idxs.append(mat.material_id)
                 matched_idxs = matched_idxs[:8]
                 logger.info(f"[素材匹配] 第{idx+1}章关键词回退 {len(matched_idxs)}条")
 
@@ -2193,12 +2258,24 @@ class FusionResearchBot:
         return (meta.get("claim_nature") == CLAIM_SELF_PUBLISHED
                 or meta.get("source_type") == "promo")
 
-    @staticmethod
-    def _material_ref_no(meta: dict, fallback: int) -> int:
-        """写作引用编号：优先用 all_materials 全局序号，保证与参考文献一致。"""
-        idx = meta.get("_mat_idx")
-        if isinstance(idx, int) and idx >= 0:
-            return idx + 1
+    def _material_ref_no(self, meta: dict, fallback: int) -> int:
+        """按素材稳定 ID 解析当前展示编号，避免删除/过滤后旧编号串源。"""
+        material_id = meta.get("material_id")
+        if material_id:
+            for index, material in enumerate(getattr(self, "all_materials", [])):
+                current_id = (getattr(material, "material_id", "")
+                              if not isinstance(material, dict)
+                              else material.get("material_id", ""))
+                if current_id == material_id:
+                    return index + 1
+        url = meta.get("url", "")
+        if url:
+            for index, material in enumerate(getattr(self, "all_materials", [])):
+                current_url = (getattr(material, "url", "")
+                               if not isinstance(material, dict)
+                               else material.get("url", ""))
+                if current_url == url:
+                    return index + 1
         return fallback + 1
 
     @staticmethod
@@ -2375,7 +2452,7 @@ class FusionResearchBot:
         logger.info("[阶段6] 基于精化草稿扩写...")
         chapters = self.outline.get("chapters", [])
         # 断点恢复：已落盘的章节不再重写
-        existing = self._state_store.load_chapters(len(chapters)) if self._state_store else {}
+        existing = self._load_reusable_chapters(chapters) if self._state_store else {}
 
         def _w1(idx, ch):
             if idx in existing:
@@ -2384,7 +2461,16 @@ class FusionResearchBot:
             logger.info(f"--- 第{idx+1}/{len(chapters)}章：{ch['title']} ---")
             midx = ch.get("material_idxs", [])
             if midx:
-                tm = self.memory.get_by_ids([i-1 for i in midx if i > 0])
+                resolved_refs = []
+                for ref in midx:
+                    if isinstance(ref, str) and ref.startswith("mat_"):
+                        resolved_refs.append(ref)
+                    elif isinstance(ref, int) and ref > 0:
+                        # 兼容旧大纲的 1-based 展示序号；先转稳定 ID。
+                        material_id = self._material_reference_id(ref)
+                        if material_id:
+                            resolved_refs.append(material_id)
+                tm = self.memory.get_by_ids(resolved_refs)
             else:
                 q = f"{ch['title']} {' '.join(ch.get('points', []))}"
                 tm = self.memory.search(q, top_k=10)
@@ -2419,9 +2505,7 @@ class FusionResearchBot:
                             if self._material_relevant(m, self.refined_task)
                         ]
                         if supplement:
-                            self.all_materials.extend(supplement)
-                            self.memory.add_fast(supplement)
-                            self.state.consume_budget()
+                            self._append_materials(supplement)
                             tm = self.memory.search(f"{ch['title']} {' '.join(ch.get('points', []))}", top_k=10)
                             tm = [
                                 m for m in tm
@@ -2437,7 +2521,7 @@ class FusionResearchBot:
             elif not self.cfg.get("enable_expand_gap_fill", True) and len(tm) < expand_threshold:
                 logger.warning(f"[EXPAND] 第{idx+1}章素材不足({len(tm)})，但补搜开关已关闭")
 
-            # 首轮补搜仍为空：失败不扣预算，所以换搜索词再试（最多2条）
+            # 首轮补搜即使为空也已由 SearchManager 扣费；有余额时才换词再试。
             if not tm and self.cfg.get("enable_expand_gap_fill", True) and self.state.has_budget():
                 for alt_query in self._rewrite_chapter_queries(ch)[:2]:
                     if not self.state.has_budget():
@@ -2460,9 +2544,7 @@ class FusionResearchBot:
                         empty_attempts += 1
                         logger.info(f"[EXPAND] 替代查询仍无结果: {alt_query}")
                         continue
-                    self.all_materials.extend(supplement)
-                    self.memory.add_fast(supplement)
-                    self.state.consume_budget()
+                    self._append_materials(supplement)
                     tm = self.memory.search(f"{ch['title']} {' '.join(ch.get('points', []))}", top_k=10)
                     tm = [m for m in tm if self._material_has_content(m)]
                     logger.info(
@@ -2607,12 +2689,10 @@ class FusionResearchBot:
                             if self._material_relevant(m, self.refined_task)
                         ]
                         if got:
-                            self.state.consume_budget()
                             hits.extend(got)
                             break
                     if hits:
-                        self.all_materials.extend(hits)
-                        self.memory.add_fast(hits)
+                        self._append_materials(hits)
                         tm_new = self.memory.search(
                             f"{ch['title']} {' '.join(ch.get('points', []))}", top_k=10
                         )
@@ -2726,17 +2806,17 @@ class FusionResearchBot:
             logger.warning(f"[定向补搜] 预算不足，跳过（剩余{self.state.search_budget}）")
             return chapter_md
 
-        logger.info(f"[定向补搜] {chapter_title} 缺口{len(queries)}个，执行补搜（命中后才扣预算）")
+        logger.info(f"[定向补搜] {chapter_title} 缺口{len(queries)}个，执行补搜（提交前按查询扣预算）")
         new_mats = [
             m for m in (new_mats or [])
             if self._material_relevant(m, self.refined_task)
         ]
 
         if new_mats:
-            cost = self._charge_search(executed_queries)
-            logger.info(f"[定向补搜] 命中{len(new_mats)}条，消耗{cost}预算，剩余{self.state.search_budget}")
-            self.all_materials.extend(new_mats)
-            self.memory.add_fast(new_mats)
+            logger.info(
+                f"[定向补搜] 命中{len(new_mats)}条，剩余预算{self.state.search_budget}"
+            )
+            self._append_materials(new_mats)
 
             evidence = "\n".join([f"[{m.title}] {m.content[:400]}" for m in new_mats[:5]])
             rewrite_prompt = f"""【任务】用新素材补充本章缺失的数据和案例，保持原有结构
@@ -2796,9 +2876,7 @@ class FusionResearchBot:
             if self._material_relevant(m, self.refined_task)
         ]
         if extra_mats:
-            self._charge_search(executed_queries)
-            self.memory.add_fast(extra_mats)
-            self.all_materials.extend(extra_mats)
+            self._append_materials(extra_mats)
             evidence = "\n".join([f"[{m.title}] {m.content[:300]}" for m in extra_mats[:5]])
             # 优化润色prompt
             refine_prompt = f"""用新素材润色章节内容。
@@ -3087,9 +3165,7 @@ class FusionResearchBot:
                 if self._material_relevant(m, self.refined_task)
             ]
             if extra_mats:
-                self._charge_search(executed_queries)
-                self.memory.add_fast(extra_mats)
-                self.all_materials.extend(extra_mats)
+                self._append_materials(extra_mats)
 
         _nl = "\n"
         _extra = _nl.join([f"[{m.title}] {m.content[:300]}" for m in extra_mats[:5]])
@@ -3442,8 +3518,7 @@ class FusionResearchBot:
                         if self._material_relevant(m, self.refined_task)
                     ]
                     if results:
-                        self.state.consume_budget(1)
-                        self.all_materials.extend(results)
+                        self._append_materials(results)
                         logger.info(
                             f"[缺口补搜] 第{round_idx + 1}轮 '{query[:30]}' → 补充 {len(results)} 条"
                             f"（剩{self.state.search_budget}预算）"
@@ -3508,18 +3583,16 @@ class FusionResearchBot:
                 logger.info(f"[补搜] 关键词无结果: {keyword}")
                 continue
 
-            # 命中后才扣预算
-            self.state.consume_budget(1)
-            self.all_materials.extend(results)
-            self.memory.add_fast(results)
+            # 预算已在 multi_search 提交前扣除，命中后不得重复扣减。
+            self._append_materials(results)
             chapters = self.outline.get("chapters", [])
             if 0 <= chapter_idx < len(chapters):
                 if "material_idxs" not in chapters[chapter_idx]:
                     chapters[chapter_idx]["material_idxs"] = []
-                start_idx = max(1, len(self.all_materials) - len(results) + 1)
-                for i in range(start_idx, len(self.all_materials) + 1):
-                    if i not in chapters[chapter_idx]["material_idxs"]:
-                        chapters[chapter_idx]["material_idxs"].append(i)
+                for material in results:
+                    material_id = getattr(material, "material_id", "")
+                    if material_id and material_id not in chapters[chapter_idx]["material_idxs"]:
+                        chapters[chapter_idx]["material_idxs"].append(material_id)
             logger.info(f"[补搜] 命中{len(results)}条，已归入第{chapter_idx+1}章")
             return True
 
@@ -4725,10 +4798,10 @@ class FusionResearchBot:
         Returns:
             经安全清洗后的任务字符串
         """
-        # 输入安全清洗
+        # 输入安全清洗；BLOCK 必须中止，不能使用“已清洗”文本继续执行。
         try:
-            from shared.input_guard import sanitize_content
-            sanitized = sanitize_content(task)
+            from shared.input_guard import require_safe
+            sanitized = require_safe(task, context="content")
             if sanitized:
                 task = sanitized
                 self.raw_task = task
@@ -4799,6 +4872,59 @@ class FusionResearchBot:
                 logger.warning(f"[阶段降级] {label} 失败，记录后继续（非核心阶段）")
                 return None
 
+    def _pipeline_mode(self, mode: str = ""):
+        """持久化实际管线，避免把“检查过 V15 但回退常规”误判为 V15 完成。"""
+        if not self._state_store:
+            return
+        if mode:
+            self._state_store.data["pipeline_mode"] = mode
+            self._state_store._save()
+
+    def _should_enter_v15_on_resume(self) -> bool:
+        store = self._state_store
+        if not store or not store.is_stage_done("v15"):
+            return False
+        mode = store.data.get("pipeline_mode")
+        if mode:
+            return mode == "v15"
+        # 兼容旧状态：V15 不会进入 clarify/plan；常规任务此时已有这些阶段。
+        regular_started = any(store.is_stage_done(name) or store.data["stages"].get(name, {}).get("status") == "running"
+                              for name in ("clarify", "plan", "plan_confirm", "search"))
+        return not regular_started and bool(self.chapters_md)
+
+    def _load_persisted_chapters(self):
+        """从章节文件恢复完整列表，兼容 V15 未经 writing 阶段的产物。"""
+        store = self._state_store
+        if not store:
+            return []
+        manifest = store.load_artifact("chapter_manifest") or {}
+        entries = manifest.get("chapters", []) if isinstance(manifest, dict) else []
+        count = len(entries)
+        if not count:
+            # V15/旧任务没有 manifest：扫描实际存在的 01.md..99.md。
+            for index in range(100):
+                if not store.read_text(os.path.join("chapters", f"{index+1:02d}.md")).strip():
+                    if index > 0:
+                        break
+                    continue
+                count = max(count, index + 1)
+        if not count:
+            return []
+        loaded = store.load_chapters(count)
+        return [loaded.get(i, "") for i in range(count)]
+
+    def _outline_version(self) -> str:
+        """当前章节结构版本；只比较标题与稳定素材分配，不比较正文。"""
+        import hashlib
+        payload = []
+        for chapter in (self.outline or {}).get("chapters", []) or []:
+            payload.append({
+                "title": chapter.get("title", ""),
+                "material_idxs": chapter.get("material_idxs", []) or [],
+            })
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
     def _snapshot_pipeline(self):
         if not self._state_store:
             return
@@ -4816,14 +4942,101 @@ class FusionResearchBot:
             "material_assessment": self._material_assessment,
             "chapters_md": self.chapters_md,
             "search_budget": self.state.search_budget,
+            "search_budget_limit": getattr(self.state, "search_budget", 0)
+                                     + getattr(self.state, "search_spent", 0),
+            "search_spent": getattr(self.state, "search_spent", 0),
+            "report_claim_count": getattr(self, "_report_claim_count", 0),
+            "outline_hash": self._outline_version(),
         })
 
     def _save_materials(self):
-        if not self._state_store:
+        if not getattr(self, "_state_store", None):
             return
         self._state_store.save_artifact("materials", [
             m.to_dict() if hasattr(m, "to_dict") else m for m in self.all_materials
         ])
+
+    @staticmethod
+    def _material_keys(material):
+        if isinstance(material, dict):
+            mid = material.get("material_id", "")
+            url = material.get("url", "")
+            title = material.get("title", "")
+        else:
+            mid = getattr(material, "material_id", "")
+            url = getattr(material, "url", "")
+            title = getattr(material, "title", "")
+        keys = set()
+        if mid:
+            keys.add(f"id:{mid}")
+        if url:
+            keys.add(f"url:{url.strip()}")
+        if not url and title:
+            keys.add(f"title:{title.strip()}")
+        return keys
+
+    def _append_materials(self, results):
+        """去重后追加素材、更新记忆库并立即保存；返回真正新增项。"""
+        existing = set()
+        for material in self.all_materials:
+            existing.update(self._material_keys(material))
+        added = []
+        for material in results or []:
+            keys = self._material_keys(material)
+            if not keys or keys & existing:
+                continue
+            existing.update(keys)
+            added.append(material)
+        if not added:
+            return []
+        self.all_materials.extend(added)
+        if getattr(self, "memory", None) is not None:
+            self.memory.add_fast(added)
+        self._save_materials()
+        return added
+
+    def _on_search_reserved(self, query: str):
+        self._persist_budget_state(query)
+
+    def _persist_budget_state(self, query: str = ""):
+        """每次搜索预留后持久化已消费额度，避免崩溃把预算回滚。"""
+        if not self._state_store:
+            return
+        try:
+            # 先取得任务写入锁，再读预算，保证后落盘的快照不会更旧。
+            with self._state_store._lock:
+                with self.state._budget_lock:
+                    if query:
+                        self.state.searched_queries.add(normalize_query(query))
+                    snapshot = {
+                        "limit": self.state.search_budget + self.state.search_spent,
+                        "spent": self.state.search_spent,
+                        "remaining": self.state.search_budget,
+                        "searched_queries": sorted(self.state.searched_queries),
+                    }
+                self._state_store.save_artifact("budget", snapshot)
+        except Exception:
+            logger.debug("[任务状态] 预算快照保存失败", exc_info=True)
+
+    def _restore_budget_state(self, snap):
+        budget = self._state_store.load_artifact("budget") if self._state_store else None
+        if budget:
+            spent = int(budget.get("spent", 0) or 0)
+            limit = int(budget.get("limit", spent + budget.get("remaining", 0)) or 0)
+            self.state.search_spent = max(self.state.search_spent, spent)
+            self.state.search_budget = max(0, limit - spent)
+        if not snap:
+            return
+        # pipeline 快照可能比独立 budget 产物更新或更旧；取较高已消费值。
+        snap_spent = int(snap.get("search_spent", 0) or 0)
+        if snap_spent > self.state.search_spent:
+            self.state.search_spent = snap_spent
+            original_limit = int(snap.get(
+                "search_budget_limit",
+                snap.get("search_budget", self.state.search_budget + snap_spent)))
+            self.state.search_budget = max(0, original_limit - snap_spent)
+        elif not budget and "search_budget" in snap and not snap_spent:
+            self.state.search_budget = int(snap["search_budget"])
 
     def _restore_from_state(self):
         """恢复上次失败的现场：属性快照 + 素材库。"""
@@ -4836,8 +5049,19 @@ class FusionResearchBot:
                 setattr(self, field, snap[field])
         self.report_title = snap.get("report_title", getattr(self, "report_title", "调研报告"))
         self._material_assessment = snap.get("material_assessment") or {}
-        if "search_budget" in snap:
-            self.state.search_budget = int(snap["search_budget"])
+        self._restore_budget_state(snap)
+        budget_snapshot = store.load_artifact("budget") or {}
+        restored_queries = budget_snapshot.get("searched_queries") or []
+        if restored_queries:
+            self.state.searched_queries.update(str(q) for q in restored_queries)
+            if getattr(self, "searcher", None) is not None:
+                self.searcher.searched_queries.update(restored_queries)
+        self._report_claim_count = int(snap.get("report_claim_count", 0) or 0)
+
+        # 章节文件可能比 pipeline 快照更新（writing/quality 已提交但快照未更新）。
+        persisted_chapters = self._load_persisted_chapters()
+        if persisted_chapters and any((c or "").strip() for c in persisted_chapters):
+            self.chapters_md = persisted_chapters
 
         mats = store.load_artifact("materials") or []
         if mats:
@@ -4867,8 +5091,60 @@ class FusionResearchBot:
     def _persist_chapters(self):
         if not self._state_store:
             return
+        import hashlib
         self._state_store.save_chapters(self.chapters_md)
         self._state_store.save_text("report.md", "\n\n".join(self.chapters_md))
+        outline_hash = self._outline_version()
+        outline_titles = [c.get("title", "") for c in self.outline.get("chapters", [])]
+        entries = []
+        for index, text in enumerate(self.chapters_md):
+            if not (text or "").strip():
+                continue
+            title = outline_titles[index] if index < len(outline_titles) else ""
+            entries.append({
+                "index": index,
+                "file": f"chapters/{index+1:02d}.md",
+                "title": title,
+                "outline_hash": outline_hash,
+                "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            })
+        self._state_store.save_artifact("chapter_manifest", {
+            "outline_hash": outline_hash,
+            "chapters": entries,
+        })
+
+    def _load_reusable_chapters(self, chapters):
+        """只复用与当前大纲版本/标题/正文哈希一致的章节。"""
+        store = self._state_store
+        if not store:
+            return {}
+        import hashlib
+        existing = store.load_chapters(len(chapters))
+        manifest = store.load_artifact("chapter_manifest") or {}
+        expected_hash = self._outline_version()
+        entries = {int(e.get("index", -1)): e
+                   for e in manifest.get("chapters", []) if isinstance(e, dict)}
+        reusable = {}
+        for index, text in existing.items():
+            title = chapters[index].get("title", "")
+            entry = entries.get(index)
+            if entry:
+                if entry.get("outline_hash") != expected_hash:
+                    continue
+                if entry.get("title", "") != title:
+                    continue
+                actual_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                if entry.get("sha256") != actual_hash:
+                    continue
+            else:
+                # 旧版本没有清单：至少确认章节标题仍出现在正文中。
+                normalized_title = re.sub(r"\s+", "", title or "")
+                normalized_text = re.sub(r"\s+", "", text[:500])
+                if normalized_title and normalized_title not in normalized_text:
+                    logger.warning(f"[恢复] 第{index+1}章标题与旧正文不符，将重新生成")
+                    continue
+            reusable[index] = text
+        return reusable
 
     # ============================================================
     # run() 拆分的私有步骤方法
@@ -5177,7 +5453,14 @@ class FusionResearchBot:
         # 确定性质量门禁：无来源/推断/被质疑/过时
         if getattr(self, "_quality_gate", None):
             try:
-                gate = self._quality_gate.run_gate()
+                gate = self._quality_gate.run_gate(
+                    expected_content_present=bool(getattr(
+                        self, "_report_eligible_chapters",
+                        sum(1 for c in self.chapters_md
+                            if (c or "").strip() and "【AI训练知识】" not in c)
+                    )),
+                    extracted_claim_count=getattr(self, "_report_claim_count", None),
+                )
                 self._last_gate_result = gate
                 if self.event_log:
                     self.event_log.log(
@@ -5259,7 +5542,9 @@ class FusionResearchBot:
 
         # 初始化声明账本和事件日志（每个任务独立）
         if _HAS_CLAIM_LEDGER:
-            self.claim_ledger = ClaimLedger(project_id=self._task_id)
+            saved_claims = self._state_store.load_artifact("claims") if self._state_store else None
+            self.claim_ledger = (ClaimLedger.from_dict(saved_claims, project_id=self._task_id)
+                                 if saved_claims else ClaimLedger(project_id=self._task_id))
             self.event_log = EventLog(project_id=self._task_id)
             self._quality_gate = QualityGate(self.claim_ledger)
             self.event_log.log("task_start", "init", details=f"任务: {task[:80]}")
@@ -5271,8 +5556,24 @@ class FusionResearchBot:
             task = prepared
         self._snapshot_pipeline()
 
-        if await self._run_stage("v15", lambda: self._step_v15_deep_mode(task)):
-            # 超深度路径也需要把章节/素材/账本交给 GUI，否则交付编译拿不到数据
+        v15_resume = self._should_enter_v15_on_resume()
+        v15_result = None if v15_resume else await self._run_stage(
+            "v15", lambda: self._step_v15_deep_mode(task))
+        if v15_result:
+            self._pipeline_mode("v15")
+        elif self._state_store and not self._state_store.data.get("pipeline_mode"):
+            self._pipeline_mode("regular")
+        if v15_resume or v15_result:
+            # 恢复已完成的 V15 时不能落入常规管线；先确保章节和账本可用。
+            if not self.chapters_md:
+                self.chapters_md = self._load_persisted_chapters()
+            if not self.outline.get("chapters"):
+                recovered = self._state_store.load_artifact("pipeline") or {}
+                self.outline = recovered.get("outline") or self.outline
+            self._save_materials()
+            self._persist_chapters()
+            self._recover_report_claims_if_needed()
+            await self._run_stage("quality", lambda: self._step_quality_check(), critical=False)
             await self._run_stage("output", lambda: self._step_output_to_gui())
             self._state_store.complete()
             return  # 模式已处理
@@ -5302,6 +5603,7 @@ class FusionResearchBot:
             "outline",
             lambda: self._set_material_assessment(self._step_outline_iteration()),
         )
+        self._normalize_outline_material_refs()
         self._save_materials()
         self._snapshot_pipeline()
 
@@ -5318,10 +5620,20 @@ class FusionResearchBot:
             "outline_confirm",
             lambda: self._step_outline_interaction(self._material_assessment),
         )
-
-        await self._run_stage("writing", lambda: self._step_write_and_polish())
-        self._persist_chapters()
+        # 用户可能在确认阶段改结构/补搜；必须先保存新版本，再提交 writing 状态。
+        self._normalize_outline_material_refs()
+        self._save_materials()
         self._snapshot_pipeline()
+
+        writing_done = bool(self._state_store and self._state_store.is_stage_done("writing"))
+        await self._run_stage("writing", lambda: self._step_write_and_polish())
+        if writing_done and not self.chapters_md:
+            self.chapters_md = self._load_persisted_chapters()
+        self._persist_chapters()
+        self._save_claim_ledger_snapshot()
+        self._snapshot_pipeline()
+        self._recover_report_claims_if_needed()
+        self._save_claim_ledger_snapshot()
 
         # 质量检查为非核心阶段，失败会记录但不阻断交付
         await self._run_stage("quality", lambda: self._step_quality_check(), critical=False)

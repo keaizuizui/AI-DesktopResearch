@@ -1285,7 +1285,8 @@ class ResearchGUI:
                 f.write(f"# 用户反馈\n\n{feedback}\n\n# 整理后的策略\n\n{strategy}\n")
             self._safe_ui(lambda: self.set_status(f"策略已保存：{path}"))
         except Exception as e:
-            self._safe_ui(lambda: messagebox.showerror("策略保存失败", str(e)))
+            error_text = str(e)
+            self._safe_ui(lambda: messagebox.showerror("策略保存失败", error_text))
 
 
 # ============================================================

@@ -5,6 +5,7 @@ GPT-Researcher Service HTTP 客户端
 """
 import asyncio
 import logging
+import os
 import time
 from typing import Optional, Dict, Any
 
@@ -22,15 +23,24 @@ class GPTResearcherClient:
     通过 HTTP 请求与 GPT-Researcher Service 通信。
     """
     
-    def __init__(self, base_url: str = "http://127.0.0.1:8000/api/v1"):
+    def __init__(self, base_url: str = "http://127.0.0.1:8000/api/v1",
+                 api_token: Optional[str] = None):
         self.base_url = base_url.rstrip("/")
+        self.api_token = os.getenv("GPTR_API_TOKEN", "") if api_token is None else api_token
         self.timeout = httpx.Timeout(connect=10.0, read=600.0, write=10.0, pool=10.0)
         self._client: Optional[httpx.AsyncClient] = None
-    
+
+    def _default_headers(self) -> Dict[str, str]:
+        return {"X-API-Token": self.api_token} if self.api_token else {}
+
     async def _get_client(self) -> httpx.AsyncClient:
         """获取或创建 HTTP 客户端"""
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(base_url=self.base_url, timeout=self.timeout)
+            self._client = httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=self.timeout,
+                headers=self._default_headers(),
+            )
         return self._client
     
     async def close(self):
@@ -77,39 +87,53 @@ class GPTResearcherClient:
         logger.info(f"[GPTR Client] 任务已提交: {task_id}")
         
         # 轮询等待结果（用单调时钟覆盖 HTTP 请求耗时）
-        poll_interval = 3
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            await asyncio.sleep(min(poll_interval, remaining))
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            
-            try:
-                resp = await asyncio.wait_for(
-                    client.get(f"/research/{task_id}"),
-                    timeout=remaining,
-                )
-            except asyncio.TimeoutError:
-                break
-            resp.raise_for_status()
-            task = resp.json()
-            
-            status = task["status"]
-            if status == "completed":
-                elapsed = timeout - max(0.0, deadline - time.monotonic())
-                logger.info(f"[GPTR Client] 任务完成: {task_id}, 耗时 {elapsed:.0f}s")
-                return task["result"]
-            elif status in ("failed", "timeout", "cancelled"):
-                error = task.get("error", "未知错误")
-                logger.error(f"[GPTR Client] 任务失败: {task_id}, 原因: {error}")
-                raise RuntimeError(f"GPT-Researcher 任务失败: {error}")
-            # running / pending → 继续等待
-        
+        try:
+            poll_interval = 3
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(poll_interval, remaining))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+
+                try:
+                    resp = await asyncio.wait_for(
+                        client.get(f"/research/{task_id}"),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError:
+                    break
+                resp.raise_for_status()
+                task = resp.json()
+
+                status = task["status"]
+                if status == "completed":
+                    elapsed = timeout - max(0.0, deadline - time.monotonic())
+                    logger.info(f"[GPTR Client] 任务完成: {task_id}, 耗时 {elapsed:.0f}s")
+                    return task["result"]
+                elif status in ("failed", "timeout", "cancelled"):
+                    error = task.get("error", "未知错误")
+                    logger.error(f"[GPTR Client] 任务失败: {task_id}, 原因: {error}")
+                    raise RuntimeError(f"GPT-Researcher 任务失败: {error}")
+                # running / pending → 继续等待
+        except (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException) as exc:
+            await self._best_effort_cancel(task_id)
+            if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
+                raise TimeoutError(f"GPT-Researcher 任务超时: {task_id}") from exc
+            raise
+
+        await self._best_effort_cancel(task_id)
         raise TimeoutError(f"GPT-Researcher 任务超时: {task_id}")
+
+    async def _best_effort_cancel(self, task_id: str):
+        """取消请求本身也必须有短截止时间，不能拖长调用方总超时。"""
+        try:
+            await asyncio.wait_for(self.cancel(task_id), timeout=3.0)
+        except Exception:
+            logger.debug("[GPTR Client] 超时后的远端取消失败: %s", task_id)
     
     async def submit_async(
         self,

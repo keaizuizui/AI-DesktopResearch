@@ -6,7 +6,7 @@
 """
 
 import os
-import re, time, asyncio, json, atexit
+import re, time, asyncio, json, atexit, threading
 from typing import List, Dict, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
@@ -473,10 +473,13 @@ def _repair_mojibake(text: str) -> str:
 
 
 class GPTRResearcherAdapter:
-    def __init__(self, cfg: dict, llm: LLMClient, gptr_retriever: str = "deepseek"):
+    def __init__(self, cfg: dict, llm: LLMClient, gptr_retriever: str = "deepseek",
+                 budget=None):
         self.cfg = cfg
         self.llm = llm
         self.gptr_retriever = gptr_retriever  # 动态 retriever
+        # 仅约束 GPTR 失败后的 DeepSeek 直连回退；HTTP 主研究内部查询数不可知。
+        self.budget = budget
         self.last_call_failed: bool = False  # GPTR+DeepSeek均失败标志
         # GPT-Researcher Service 地址（微服务化）
         self._gptr_base_url = cfg.get("gptr_service_url", "http://127.0.0.1:8000/api/v1")
@@ -703,6 +706,14 @@ class GPTRResearcherAdapter:
             self.cfg.get("search_api_endpoint", ""),
         )
         for q in queries:
+            if self.budget is not None:
+                if hasattr(self.budget, "reserve_budget"):
+                    reserved = self.budget.reserve_budget(1)
+                else:
+                    reserved = 1 if self.budget.consume_budget(1) else 0
+                if not reserved:
+                    logger.warning("[DeepSeek回退] 搜索预算耗尽，停止后续回退查询")
+                    break
             try:
                 all_res.extend(adapter.search(q, 3))
             except Exception as e:
@@ -920,12 +931,17 @@ def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str
 
 
 class SearchManager:
-    def __init__(self, cfg: dict, llm: LLMClient, cost_callback=None, route: str = "deepseek_standard"):
+    def __init__(self, cfg: dict, llm: LLMClient, cost_callback=None,
+                 route: str = "deepseek_standard", budget=None, on_reserve=None):
         self.cfg = cfg
         self.llm = llm
         self.searched_queries: set = set()
+        self._query_lock = threading.RLock()
         self.cost_callback = cost_callback  # 成本统计回调函数
         self._search_count = 0  # 搜索次数统计
+        # 可选 ResearchState（或等价预算对象）；None 表示不限制，保持旧调用兼容。
+        self.budget = budget
+        self.on_reserve = on_reserve
 
         # 路由配置
         self.route = route
@@ -958,7 +974,7 @@ class SearchManager:
 
         self.scorer = SearchScorer(llm, cfg)
         self.enhancer = PlaywrightEnhancer(cfg.get("enable_browser_enhance", False), cfg)
-        self.gptr = GPTRResearcherAdapter(cfg, llm, self.gptr_retriever)
+        self.gptr = GPTRResearcherAdapter(cfg, llm, self.gptr_retriever, budget=budget)
 
     def _report_cost(self, num_calls: int = 1):
         """报告搜索成本"""
@@ -974,10 +990,43 @@ class SearchManager:
         return normalize_query(query) in self.searched_queries
 
     def mark_searched(self, query: str):
-        self.searched_queries.add(normalize_query(query))
+        with self._query_lock:
+            self.searched_queries.add(normalize_query(query))
+
+    def _reserve_external_search(self, query: str) -> bool:
+        """去重、预算预留与标记已搜必须在同一临界区，防止并发超发。
+
+        预算在外部适配器调用前扣除；之后的空结果、异常均不退还。
+        未绑定 budget 时不做额度限制，但仍记录已搜查询。
+        """
+        normalized = normalize_query(query)
+        with self._query_lock:
+            if normalized in self.searched_queries:
+                return False
+            budget = self.budget
+            if budget is not None:
+                if hasattr(budget, "reserve_budget"):
+                    reserved = budget.reserve_budget(1)
+                else:
+                    # 兼容只实现 consume_budget 的轻量预算对象。
+                    reserved = 1 if budget.consume_budget(1) else 0
+                if not reserved:
+                    return False
+            self.searched_queries.add(normalized)
+            callback = self.on_reserve
+        if callback:
+            try:
+                callback(query)
+            except Exception:
+                logger.debug("[搜索预算] 预留后持久化回调失败", exc_info=True)
+        return True
 
     def search(self, query: str, max_results: int = 5, score_results: bool = True,
                enhance_top: int = 0, aggressive: bool = False) -> List[SearchResult]:
+        if not isinstance(query, str) or not query.strip():
+            logger.info("[空查询跳过] 不调用搜索适配器，不消耗预算")
+            return []
+
         # Agent 安全管控检查
         if _SECURITY_AVAILABLE:
             try:
@@ -989,24 +1038,38 @@ class SearchManager:
             except Exception as e:
                 logger.debug(f"[AgentSecurity] 检查异常: {e}")
 
-        if self.should_skip(query):
-            logger.info(f"[去重跳过] {query}")
-            return []
-
-        # 超长查询多为任务原文碎片，缓存结果不可靠，直接走真实搜索
-        cached_results = self.cache.get(query) if len(query) <= 50 else None
+        # 缓存读取发生在去重和预算预留之前：命中缓存没有外部搜索请求，
+        # 同一会话的重复查询也应返回缓存结果，而不是被去重成空列表。
+        # 超长查询多为任务原文碎片，缓存结果不可靠，直接走真实搜索。
+        cache_context = {
+            "adapters": [getattr(a, "name", type(a).__name__) for a in self.adapters],
+            "max_results": int(max_results),
+            "score_results": bool(score_results and self.llm.available),
+            "aggressive": bool(aggressive),
+        }
+        cached_results = (self.cache.get(query, context=cache_context)
+                          if len(query) <= 50 else None)
         if cached_results is not None:
-            # 缓存命中，将dict转换回SearchResult
             results = [SearchResult.from_dict(r) for r in cached_results][:max_results]
             logger.info(f"[缓存命中] {query[:50]}... ({len(results)}条结果)")
             return results
 
+        with self._query_lock:
+            already_searched = self.should_skip(query)
+        if already_searched:
+            logger.info(f"[去重跳过] {query}")
+            return []
+
+        original_query = query
         current_year = datetime.now().year
         if not re.search(r'20\d{2}', query):
             query = f"{current_year}年 {query}"
 
-        self.mark_searched(query)
-        # 报告搜索成本（每次search调用算作1次API调用）
+        if not self._reserve_external_search(query):
+            logger.info(f"[去重或预算不足跳过] {query[:80]}")
+            return []
+
+        # 预留成功即视为即将发生一次外部查询；后续空结果/异常不退费。
         self._report_cost(1)
         all_results: List[SearchResult] = []
 
@@ -1065,7 +1128,7 @@ class SearchManager:
         # 保存到缓存（将SearchResult序列化为dict）
         if deduped:
             cache_data = [r.to_dict() for r in deduped]
-            self.cache.set(query, cache_data)
+            self.cache.set(original_query, cache_data, context=cache_context)
 
         # 按请求上限截断，避免适配器返回超过 max_results 条（缓存保留完整集）
         return deduped[:max_results]

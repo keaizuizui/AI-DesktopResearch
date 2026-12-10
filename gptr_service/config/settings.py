@@ -43,6 +43,8 @@ class ServiceConfig:
     host: str = "127.0.0.1"
     port: int = 8000
     max_concurrent_tasks: int = 3
+    max_pending_tasks: int = 100
+    max_batch_tasks: int = 20
     task_timeout: int = 600
     keepalive_interval: int = 30
     log_level: str = "INFO"
@@ -90,6 +92,8 @@ class ConfigManager:
         self.service.host = svc_cfg.get("host", self.service.host)
         self.service.port = svc_cfg.get("port", self.service.port)
         self.service.max_concurrent_tasks = svc_cfg.get("max_concurrent_tasks", self.service.max_concurrent_tasks)
+        self.service.max_pending_tasks = svc_cfg.get("max_pending_tasks", self.service.max_pending_tasks)
+        self.service.max_batch_tasks = svc_cfg.get("max_batch_tasks", self.service.max_batch_tasks)
         self.service.task_timeout = svc_cfg.get("task_timeout", self.service.task_timeout)
         self.service.min_report_chars = svc_cfg.get("min_report_chars", self.service.min_report_chars)
 
@@ -135,6 +139,10 @@ class ConfigManager:
         self.service.host = os.getenv("SERVICE_HOST") or os.getenv("GPTR_HOST", self.service.host)
         self.service.port = int(os.getenv("SERVICE_PORT") or os.getenv("GPTR_PORT", self.service.port))
         self.service.max_concurrent_tasks = int(os.getenv("MAX_CONCURRENT_TASKS", self.service.max_concurrent_tasks))
+        self.service.max_pending_tasks = max(0, int(os.getenv(
+            "GPTR_MAX_PENDING_TASKS", self.service.max_pending_tasks)))
+        self.service.max_batch_tasks = max(1, int(os.getenv(
+            "GPTR_MAX_BATCH_TASKS", self.service.max_batch_tasks)))
 
         # 本地 embedding 开关与模型
         host = os.getenv("OLLAMA_BASE_URL") or os.getenv("OLLAMA_HOST", self.ollama.host)

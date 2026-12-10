@@ -58,7 +58,7 @@ def encrypt_api_key(plain_text: str) -> str:
             # 解密成功，说明已是密文，直接返回避免双重加密
             logger.warning("[加密] 检测到输入已是密文，跳过重复加密")
             return plain_text
-        except (cryptography.fernet.InvalidToken, Exception) as e:
+        except Exception as e:
             logger.debug("解密检测失败（明文输入），继续加密: %s", e)
     try:
         key = _get_encryption_key()
@@ -553,6 +553,17 @@ def load_config(preset: str = None) -> dict:
                 cfg.update(loaded)
         except Exception as e:
             logger.warning(f"配置读取失败: {e}，使用默认配置")
+    # 兼容历史明文；密文由 LLMClient 使用时解密，搜索 Key 在此统一解密。
+    for key in ("llm_api_key", "search_api_key"):
+        if cfg.get(key):
+            try:
+                cfg[key] = decrypt_api_key(cfg[key])
+            except Exception:
+                pass
+    if not cfg["llm_api_key"]:
+        cfg["llm_api_key"] = os.environ.get("OPENAI_API_KEY", "")
+    if not cfg["search_api_key"]:
+        cfg["search_api_key"] = os.environ.get("DEEPSEEK_API_KEY", "")
     if not cfg["output_dir"]:
         cfg["output_dir"] = os.path.join(os.path.expanduser("~"), "Desktop", "docs")
     return cfg
@@ -560,8 +571,17 @@ def load_config(preset: str = None) -> dict:
 def save_config(cfg: dict) -> bool:
     path = get_config_path()
     try:
+        to_save = dict(cfg)
+        for key in ("llm_api_key", "search_api_key"):
+            value = to_save.get(key)
+            if value:
+                to_save[key] = encrypt_api_key(decrypt_api_key(value))
         with open(path, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            json.dump(to_save, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
         return True
     except Exception as e:
         logger.error(f"配置保存失败: {e}")
@@ -573,16 +593,20 @@ def apply_config_to_env(cfg: dict):
     不再生成.env文件，避免配置双轨制。GPTR微服务通过环境变量读取配置。
     如果未来GPTR微服务支持直接接收config dict，可进一步简化。
     """
-    # API Key直接存入（GPTR微服务需要）
-    os.environ["OPENAI_API_KEY"] = cfg.get("llm_api_key", "")
-    os.environ["OPENAI_API_BASE"] = cfg.get("llm_base_url", "")
-    os.environ["OPENAI_BASE_URL"] = cfg.get("llm_base_url", "")
+    # API Key 解密后传入当前进程/本地 GPTR 服务；不用空配置覆盖环境兜底。
+    llm_key = decrypt_api_key(cfg.get("llm_api_key", "")) or os.environ.get("OPENAI_API_KEY", "")
+    search_key = (decrypt_api_key(cfg.get("search_api_key", ""))
+                  or llm_key or os.environ.get("DEEPSEEK_API_KEY", ""))
+    base_url = cfg.get("llm_base_url", "") or os.environ.get("OPENAI_BASE_URL", "")
+    os.environ["OPENAI_API_KEY"] = llm_key
+    os.environ["OPENAI_API_BASE"] = base_url
+    os.environ["OPENAI_BASE_URL"] = base_url
     os.environ["SMART_LLM"] = f"{cfg.get('llm_provider', 'openai')}:{cfg.get('plan_model', '')}"
     os.environ["FAST_LLM"] = f"{cfg.get('llm_provider', 'openai')}:{cfg.get('write_model', '')}"
     os.environ["STRATEGIC_LLM"] = f"{cfg.get('llm_provider', 'openai')}:{cfg.get('plan_model', '')}"
     os.environ["RETRIEVER"] = "deepseek"
     os.environ["SEARCH_PROVIDER"] = "deepseek"
-    os.environ["DEEPSEEK_API_KEY"] = cfg.get("search_api_key", "") or cfg.get("llm_api_key", "")
+    os.environ["DEEPSEEK_API_KEY"] = search_key
     os.environ["DEEPSEEK_SEARCH_ENDPOINT"] = cfg.get(
         "search_api_endpoint", "https://api.deepseek.com/v1/tools/search"
     )

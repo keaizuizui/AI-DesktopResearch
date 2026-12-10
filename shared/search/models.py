@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from enum import Enum
+import uuid
 from typing import Any, Dict, List, Optional, Union
 
 
@@ -77,8 +78,11 @@ class SearchResult:
     query: str = ""                   # 该结果来自哪条搜索查询
     claim_nature: str = ""            # 企业自述 / 第三方数据 / ""（未判定）
     source_group: str = ""            # 同品牌软文合并后的信源组标识
+    material_id: str = ""             # 任务内稳定身份，不随列表去重/过滤变化
 
     def __post_init__(self):
+        if not self.material_id:
+            self.material_id = f"mat_{uuid.uuid4().hex}"
         if not self.snippet and self.content:
             self.snippet = self.content[:200]
         if not self.searched_at:

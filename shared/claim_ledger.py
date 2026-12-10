@@ -107,6 +107,11 @@ class GateResult:
     disputed_claims: List[Claim] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     summary: str = ""
+    claim_count: int = 0
+    extracted_claim_count: Optional[int] = None
+    claims_required: bool = False
+    no_claims: bool = False
+    missing_claims: bool = False
 
 
 # ============================================================
@@ -207,6 +212,18 @@ class ClaimLedger:
             claim.source_id = source_id
             claim.updated_at = time.time()
 
+    def remove_claims_by_writer_prefix(self, prefix: str) -> int:
+        """移除某类写入者的声明，供恢复时幂等重建；保留其他阶段声明。"""
+        removed = 0
+        for claim_id, claim in list(self._claims.items()):
+            if not claim.writer.startswith(prefix):
+                continue
+            self._claims.pop(claim_id, None)
+            if self._field_index.get(claim.field_name) == claim_id:
+                self._field_index.pop(claim.field_name, None)
+            removed += 1
+        return removed
+
     def get_all_claims(self, status: ClaimStatus = None) -> List[Claim]:
         """获取所有声明"""
         claims = list(self._claims.values())
@@ -238,11 +255,10 @@ class ClaimLedger:
         Path(filepath).write_text(self.to_json(), encoding="utf-8")
 
     @classmethod
-    def load(cls, filepath: str, project_id: str = "default") -> "ClaimLedger":
-        """从文件加载"""
+    def from_dict(cls, data: Dict, project_id: str = "default") -> "ClaimLedger":
+        """从字典恢复账本，保留原 claim_id 与字段索引。"""
         ledger = cls(project_id=project_id)
-        data = json.loads(Path(filepath).read_text(encoding="utf-8"))
-        for c_dict in data.get("claims", []):
+        for c_dict in (data or {}).get("claims", []):
             claim = Claim(
                 claim_id=c_dict["claim_id"],
                 claim_type=ClaimType(c_dict["claim_type"]),
@@ -259,6 +275,12 @@ class ClaimLedger:
             ledger._claims[claim.claim_id] = claim
             ledger._field_index[claim.field_name] = claim.claim_id
         return ledger
+
+    @classmethod
+    def load(cls, filepath: str, project_id: str = "default") -> "ClaimLedger":
+        """从 JSON 文件恢复账本。"""
+        data = json.loads(Path(filepath).read_text(encoding="utf-8"))
+        return cls.from_dict(data, project_id=project_id)
 
 
 # ============================================================
@@ -299,15 +321,37 @@ class QualityGate:
         return [c for c in self.ledger.get_all_claims()
                 if c.status == ClaimStatus.DISPUTED]
 
-    def run_gate(self, max_age_days: int = 365) -> GateResult:
+    def run_gate(
+        self,
+        max_age_days: int = 365,
+        require_claims: bool = False,
+        expected_content_present: Optional[bool] = None,
+        extracted_claim_count: Optional[int] = None,
+    ) -> GateResult:
         """运行完整门控检查
 
         声明分三档：
         - 无来源（UNSUPPORTED）：没有 [n] 或编号越界
         - 数值未命中（INFERRED + number_miss）：有 [n]，但声明里的数值没在素材原文找到
         - 被质疑（DISPUTED）
+
+        require_claims=True 时，空账本不通过；expected_content_present=True
+        等价于 require_claims=True，False/None 不改变旧的空账本默认行为。
+        extracted_claim_count 可传入本轮正文提取数；为 0 时即使账本中已有
+        搜索结果声明，也按“正文未提取到声明”处理。
         """
+        if expected_content_present is True:
+            require_claims = True
         all_claims = self.ledger.get_all_claims()
+        no_claims = not all_claims
+        if extracted_claim_count is None:
+            extraction_empty = no_claims
+        else:
+            try:
+                extraction_empty = int(extracted_claim_count) <= 0
+            except (TypeError, ValueError):
+                extraction_empty = no_claims
+        missing_claims = bool(require_claims and extraction_empty)
         no_source = [c for c in all_claims if c.status == ClaimStatus.UNSUPPORTED]
         number_miss = [c for c in all_claims
                        if c.status == ClaimStatus.INFERRED and c.meta.get("number_miss")]
@@ -317,6 +361,9 @@ class QualityGate:
         disputed = self.find_disputed()
 
         warnings = []
+        if missing_claims:
+            warning = "正文存在但未提取到声明，来源与数值均未验证"
+            warnings.append(warning)
         if no_source:
             warnings.append(f"有 {len(no_source)} 个声明无来源")
         if number_miss:
@@ -328,11 +375,16 @@ class QualityGate:
         if disputed:
             warnings.append(f"有 {len(disputed)} 个声明被后续校验质疑")
 
-        passed = not no_source and not number_miss and not disputed
-        summary = "通过" if passed else (
-            f"不通过（{len(no_source)} 无来源, "
-            f"{len(number_miss)} 数值未命中, {len(disputed)} 被质疑）"
-        )
+        passed = not missing_claims and not no_source and not number_miss and not disputed
+        if missing_claims:
+            summary = "不通过（正文存在但未提取到声明，来源与数值均未验证）"
+        elif passed:
+            summary = "通过"
+        else:
+            summary = (
+                f"不通过（{len(no_source)} 无来源, "
+                f"{len(number_miss)} 数值未命中, {len(disputed)} 被质疑）"
+            )
 
         return GateResult(
             passed=passed,
@@ -342,6 +394,11 @@ class QualityGate:
             disputed_claims=disputed,
             warnings=warnings,
             summary=summary,
+            claim_count=len(all_claims),
+            extracted_claim_count=extracted_claim_count,
+            claims_required=bool(require_claims),
+            no_claims=no_claims,
+            missing_claims=missing_claims,
         )
 
     def build_source_appendix(self, limit: int = 50) -> str:
@@ -507,17 +564,47 @@ _GENERIC_METRIC_PATTERNS = [
 ]
 
 
-def _claim_source_from_citation(sentence: str, materials: List[Any]):
-    """从句子里的 [n] 解析素材来源，返回 (编号, URL, 等级, 声明性质, 标题, 正文)。"""
-    m = re.search(r'\[(\d+)\]', sentence or "")
-    if not m:
-        return 0, "", "", "", "", ""
-    idx = int(m.group(1))
-    if not materials:
-        return idx, f"引用编号[{idx}]（素材表未加载）", "", "", "", ""
-    if idx < 1 or idx > len(materials):
-        return idx, f"引用编号[{idx}]越界", "", "", "", ""
-    mat = materials[idx - 1]
+_CITATION_RE = re.compile(r'\[(\d+|mat_[A-Za-z0-9_-]+)\]')
+_FACT_BOUNDARY_RE = re.compile(r'[，,；;。！？!?\n]')
+_ATTRIBUTION_CLAUSE_RE = re.compile(
+    r'^\s*(?:'
+    r'据.*|根据.*|依据.*|按照.*|援引.*|引自.*|综合.*|'
+    r'(?:公开)?(?:资料|报道|报告|研究|数据|统计|调查).*'
+    r')\s*$'
+)
+
+
+def _material_field(mat: Any, name: str, default: Any = "") -> Any:
+    if isinstance(mat, dict):
+        return mat.get(name, default)
+    return getattr(mat, name, default)
+
+
+def _find_material_by_id(material_id: str, materials: List[Any]):
+    for position, material in enumerate(materials or [], start=1):
+        if _material_field(material, "material_id", "") == material_id:
+            return position, material
+    return None
+
+
+def _citation_source_at_index(idx: int, materials: List[Any]):
+    """解析展示编号或稳定 material_id，返回六元组。"""
+    if isinstance(idx, str) and idx.startswith("mat_"):
+        found = _find_material_by_id(idx, materials or [])
+        if found is None:
+            return idx, f"素材ID[{idx}]不存在", "", "", "", ""
+        position, mat = found
+        idx = position
+    else:
+        try:
+            idx = int(idx)
+        except (TypeError, ValueError):
+            return idx, f"引用编号[{idx}]无效", "", "", "", ""
+        if not materials:
+            return idx, f"引用编号[{idx}]（素材表未加载）", "", "", "", ""
+        if idx < 1 or idx > len(materials):
+            return idx, f"引用编号[{idx}]越界", "", "", "", ""
+        mat = materials[idx - 1]
     if isinstance(mat, dict):
         url = mat.get("url", "") or mat.get("title", "")
         tier = mat.get("tier", "") or mat.get("grade", "")
@@ -532,6 +619,126 @@ def _claim_source_from_citation(sentence: str, materials: List[Any]):
         content = getattr(mat, "content", "") or ""
     return (idx, str(url or ""), str(getattr(tier, "value", tier) or ""),
             str(nature or ""), str(title or ""), str(content or ""))
+
+
+def _claim_anchor_span(sentence: str, claim_value: str):
+    """定位声明值；引用插在数值中间时退化为首个同值数字锚点。"""
+    if not claim_value:
+        return None
+    start = sentence.find(claim_value)
+    if start >= 0:
+        return start, start + len(claim_value)
+
+    claim_numbers = _extract_number_tokens(claim_value)
+    if not claim_numbers:
+        return None
+    target_number = claim_numbers[0][0]
+    for match in _NUM_TOKEN_RE.finditer(sentence):
+        try:
+            matched_number = float(_normalize_numeric_text(match.group(1)))
+            if matched_number == target_number:
+                return match.span()
+        except ValueError:
+            continue
+    return None
+
+
+def _citation_indices_for_claim(sentence: str, claim_value: str = "") -> List:
+    """返回当前事实附近的一组相邻引用编号。
+
+    不传 claim_value 时保留旧行为：取句子中的第一个编号。传入后，只在
+    当前数值所在的逗号/句号片段内选择距离最近的相邻引用组，避免把句首
+    或前一事实的编号绑定给后一个数值。
+    """
+    text = sentence or ""
+    matches = list(_CITATION_RE.finditer(text))
+    if not matches:
+        return []
+    if not claim_value:
+        raw = matches[0].group(1)
+        return [raw if raw.startswith("mat_") else int(raw)]
+
+    anchor = _claim_anchor_span(text, claim_value)
+    if anchor is None:
+        # 无法定位时维持旧的兼容行为，不凭空丢弃原有引用。
+        raw = matches[0].group(1)
+        return [raw if raw.startswith("mat_") else int(raw)]
+    anchor_start, anchor_end = anchor
+
+    clause_start = 0
+    previous_clause_start = 0
+    for boundary in _FACT_BOUNDARY_RE.finditer(text[:anchor_start]):
+        previous_clause_start = clause_start
+        clause_start = boundary.end()
+    clause_end = len(text)
+    boundary_after = _FACT_BOUNDARY_RE.search(text[anchor_end:])
+    if boundary_after:
+        clause_end = anchor_end + boundary_after.start()
+
+    local = [m for m in matches
+             if m.start() >= clause_start and m.end() <= clause_end]
+    if not local:
+        # 允许“事实。[1]”：句号后的相邻引用仍属于刚结束的事实片段。
+        following = [m for m in matches
+                     if m.start() >= clause_end
+                     and not text[clause_end:m.start()].strip(" \t。！？!?")]
+        if following:
+            local = following[:1]
+    if not local and clause_start > 0:
+        # 兼容“据[1]，……”这类句首归因；只回溯无事实内容的归因从句。
+        prefix = text[previous_clause_start:clause_start]
+        prefix_without_citations = _CITATION_RE.sub("", prefix).strip(
+            " \t，,；;。！？!?\n"
+        )
+        if _ATTRIBUTION_CLAUSE_RE.fullmatch(prefix_without_citations):
+            local = [m for m in matches
+                     if previous_clause_start <= m.start()
+                     and m.end() <= clause_start]
+        elif clause_start > anchor_start or text[clause_start - 1:clause_start] in "。！？!?":
+            # 兼容“事实。[1]”：引用位于句末标点之后，仍归属前一事实。
+            previous = [m for m in matches if m.end() <= clause_start]
+            if previous:
+                local = previous[-1:]
+    if not local:
+        return []
+
+    groups = []
+    current = [local[0]]
+    for match in local[1:]:
+        if not text[current[-1].end():match.start()].strip():
+            current.append(match)
+        else:
+            groups.append(current)
+            current = [match]
+    groups.append(current)
+
+    def _distance(group):
+        first, last = group[0], group[-1]
+        if last.end() <= anchor_start:
+            return anchor_start - last.end()
+        if first.start() >= anchor_end:
+            return first.start() - anchor_end
+        return 0
+
+    best = min(groups, key=_distance)
+    return [m.group(1) if m.group(1).startswith("mat_") else int(m.group(1))
+            for m in best]
+
+
+def _claim_source_from_citation(
+    sentence: str,
+    materials: List[Any],
+    claim_value: str = "",
+):
+    """从句子里的 [n] 解析素材来源，返回 (编号, URL, 等级, 声明性质, 标题, 正文)。
+
+    claim_value 为空时兼容旧行为，始终取第一个编号；否则取该声明值所属
+    事实片段的引用组中的第一个编号。多引用核验由提取流程另行执行。
+    """
+    indices = _citation_indices_for_claim(sentence or "", claim_value)
+    if not indices:
+        return 0, "", "", "", "", ""
+    return _citation_source_at_index(indices[0], materials or [])
 
 
 def extract_claims_from_llm(
@@ -558,27 +765,51 @@ def extract_claims_from_llm(
     _token_cache: Dict[int, List[tuple]] = {}
 
     def _register(field: str, value: str, claim_type: ClaimType, sentence: str, origin: str):
-        idx, source, tier, nature, title, content = _claim_source_from_citation(
-            sentence, materials or [])
+        indices = _citation_indices_for_claim(sentence, value)
+        resolved = [_citation_source_at_index(idx, materials or []) for idx in indices]
+        valid = [item for item in resolved
+                 if item[0] and item[1] and not any(marker in item[1] for marker in
+                    ("越界", "未加载", "不存在", "无效"))]
+        invalid = [item for item in resolved if item not in valid]
+
+        verified = []
+        missed = []
+        selected = None
         number_miss = False
-        if idx and source and "越界" not in source and "未加载" not in source:
-            # 编号有效只是第一步：数值还必须能在素材原文里找到
-            if not (content or "").strip():
-                number_ok = True
-            else:
-                if idx not in _token_cache:
-                    _token_cache[idx] = _extract_number_tokens(content)
-                number_ok = _numbers_match_tokens(value, _token_cache[idx])
-            if number_ok:
+        if valid:
+            # 同一事实后的相邻 [1][2] 是候选来源，逐一核验而非只看第一个。
+            for item in valid:
+                idx, _, _, _, _, content = item
+                if not (content or "").strip():
+                    number_ok = True
+                else:
+                    if idx not in _token_cache:
+                        _token_cache[idx] = _extract_number_tokens(content)
+                    number_ok = _numbers_match_tokens(value, _token_cache[idx])
+                if number_ok:
+                    verified.append(idx)
+                    if selected is None:
+                        selected = item
+                else:
+                    missed.append(idx)
+
+            if verified:
                 status = ClaimStatus.SUPPORTED
             else:
                 status = ClaimStatus.INFERRED
                 number_miss = True
+                selected = valid[0]
+            idx, source, tier, nature, title, content = selected
             source_id = f"material:{idx}"
         else:
             status = ClaimStatus.UNSUPPORTED
             source_id = ""
+            if resolved:
+                idx, source, tier, nature, title, content = resolved[0]
+            else:
+                idx, source, tier, nature, title, content = (0, "", "", "", "", "")
             source = source or default_source or "报告未标注引用"
+
         claims.append(ledger.register_claim(
             field_name=field,
             value=value,
@@ -589,6 +820,10 @@ def extract_claims_from_llm(
             status=status,
             meta={
                 "citation_index": idx,
+                "citation_indices": indices,
+                "verified_citation_indices": verified,
+                "number_miss_citation_indices": missed,
+                "invalid_citation_indices": [item[0] for item in invalid],
                 "source_grade": tier,
                 "claim_nature": nature,
                 "source_title": title,
@@ -602,12 +837,21 @@ def extract_claims_from_llm(
     body = text
     if json_match:
         body = text[:json_match.start()] + text[json_match.end():]
-    for sentence in re.split(r'(?<=[。！？；\n])', body):
+    raw_sentences = re.split(r'(?<=[。！？；\n])', body)
+    sentences = []
+    for part in raw_sentences:
+        # “事实。[1]”会在句号后切开；只含引用的片段应并回前一事实。
+        if (sentences and re.fullmatch(r'(?:\s*\[(?:\d+|mat_[A-Za-z0-9_-]+)\])+\s*',
+                                       part or "")):
+            sentences[-1] += part
+        else:
+            sentences.append(part)
+    for sentence in sentences:
         if len(claims) >= max_claims:
             break
         if not sentence.strip():
             continue
-        clean = re.sub(r'\[\d+\]', '', sentence)
+        clean = _CITATION_RE.sub("", sentence)
         for pattern in _GENERIC_METRIC_PATTERNS:
             for match in re.findall(pattern, clean):
                 if len(claims) >= max_claims:

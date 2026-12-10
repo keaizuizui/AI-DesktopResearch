@@ -8,7 +8,9 @@
 
 import json
 import logging
+import ntpath
 import os
+import re
 import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -32,10 +34,41 @@ STAGE_LABELS = {
     "output": "输出报告",
 }
 
-# 配置里不落盘的敏感字段
-_SECRET_MARKERS = ("key", "token", "secret", "password", "cookie")
+# 配置里不落盘的敏感字段。key 单独做边界匹配，避免误删 key_points/monkey。
+_SECRET_MARKERS = ("token", "secret", "password", "cookie", "authorization")
+_OMIT = object()
 
 _STATE_DIRNAME = "任务状态"
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _validate_task_id(task_id: str) -> str:
+    """任务 ID 只能是单层目录名，同时拦截 POSIX/Windows 分隔符与绝对路径。"""
+    if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
+        raise ValueError(f"非法任务 ID: {task_id!r}")
+    return task_id
+
+
+def _resolve_contained_path(base_dir: str, rel_path: str, label: str) -> str:
+    """解析最终路径，并确保其真实位置仍在 base_dir 内（含符号链接）。"""
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise ValueError(f"非法{label}路径: {rel_path!r}")
+    if (os.path.isabs(rel_path) or ntpath.isabs(rel_path)
+            or ntpath.splitdrive(rel_path)[0]):
+        raise ValueError(f"{label}不能使用绝对路径或驱动器路径: {rel_path!r}")
+    # 同时按两种平台的分隔符解释，避免跨平台构造的 ..\ 路径被当作普通文件名。
+    rel_path = rel_path.replace("/", os.sep).replace("\\", os.sep)
+
+    base_real = os.path.realpath(base_dir)
+    path = os.path.join(base_real, rel_path)
+    path_real = os.path.realpath(path)
+    try:
+        contained = os.path.commonpath([base_real, path_real]) == base_real
+    except ValueError:
+        contained = False
+    if not contained or path_real == base_real:
+        raise ValueError(f"{label}路径越出任务目录: {rel_path!r}")
+    return path_real
 
 
 def stage_label(name: str) -> str:
@@ -69,15 +102,49 @@ def _atomic_write_text(path: str, text: str):
     os.replace(tmp, path)
 
 
+def _is_secret_config_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    lowered = key.lower()
+    normalized = re.sub(r"[^a-z0-9]+", "", lowered)
+    if any(marker in normalized for marker in _SECRET_MARKERS):
+        return True
+    # key 必须是独立末段：key、api_key、llm-key、privateKey、apikey。
+    # key_points/keyPoints/key_findings/monkey 等前置或嵌入用法不在此列。
+    camel_spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", key)
+    segments = re.findall(r"[a-z0-9]+", camel_spaced.lower())
+    return normalized.endswith("apikey") or bool(
+        segments and segments[-1] == "key"
+    )
+
+
+def _clean_config_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        clean = {}
+        for k, v in value.items():
+            if _is_secret_config_key(k):
+                continue
+            cleaned = _clean_config_value(v)
+            if cleaned is not _OMIT:
+                clean[k] = cleaned
+        return clean
+    if isinstance(value, list):
+        return [v for item in value
+                if (v := _clean_config_value(item)) is not _OMIT]
+    if isinstance(value, tuple):
+        # JSON 不区分 tuple/list；沿用原行为，落盘后为数组。
+        return tuple(v for item in value
+                     if (v := _clean_config_value(item)) is not _OMIT)
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return _OMIT
+
+
 def safe_config_snapshot(cfg: Dict) -> Dict:
-    """只保留可用于恢复的配置，API Key 等敏感项不落盘。"""
-    clean = {}
-    for k, v in (cfg or {}).items():
-        if any(marker in k.lower() for marker in _SECRET_MARKERS):
-            continue
-        if isinstance(v, (str, int, float, bool, list, dict)) or v is None:
-            clean[k] = v
-    return clean
+    """递归保留可恢复配置；凭据键（含嵌套容器内）不落盘。"""
+    if not isinstance(cfg, dict):
+        return {}
+    return _clean_config_value(cfg)
 
 
 class TaskStateStore:
@@ -85,10 +152,16 @@ class TaskStateStore:
 
     def __init__(self, root_dir: str, task_id: str, task_text: str = "",
                  config: Optional[Dict] = None):
-        self.task_id = task_id
+        self.task_id = _validate_task_id(task_id)
+        self._state_root = os.path.realpath(
+            os.path.join(root_dir or ".", _STATE_DIRNAME)
+        )
         self.task_dir = os.path.join(root_dir or ".", _STATE_DIRNAME, task_id)
+        self._task_dir_real = _resolve_contained_path(
+            self._state_root, task_id, "任务目录"
+        )
         self.state_path = os.path.join(self.task_dir, "task.json")
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._had_state = os.path.exists(self.state_path)
         self.data = self._load() or {
             "task_id": task_id,
@@ -114,17 +187,29 @@ class TaskStateStore:
             return None
         try:
             with open(self.state_path, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
         except Exception as e:
-            logger.warning(f"[任务状态] 读取失败 {self.state_path}: {e}")
-            return None
+            logger.error(f"[任务状态] 文件损坏或无法读取，拒绝覆盖 {self.state_path}: {e}")
+            raise ValueError(
+                f"任务状态文件损坏或无法读取，拒绝自动覆盖: {self.state_path}"
+            ) from e
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"任务状态文件格式非法（顶层必须是对象），拒绝自动覆盖: {self.state_path}"
+            )
+        return data
 
     def _save(self):
         with self._lock:
             self.data["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             try:
-                _atomic_write_json(self.state_path, self.data)
-            except Exception as e:
+                state_path = _resolve_contained_path(
+                    self._current_task_dir(), "task.json", "状态文件")
+                _atomic_write_json(state_path, self.data)
+            except (ValueError, OSError) as e:
+                # 路径越界属于程序/环境异常，不能只警告后继续假装状态已保存。
+                if isinstance(e, ValueError):
+                    raise
                 logger.warning(f"[任务状态] 写入失败 {self.state_path}: {e}")
 
     @property
@@ -214,15 +299,37 @@ class TaskStateStore:
         self.data["report_path"] = path or ""
         self._save()
 
+    def _current_task_dir(self) -> str:
+        """返回初始化时的真实任务目录，并拒绝运行期被替换成外部链接。"""
+        current_real = os.path.realpath(os.path.join(self._state_root, self.task_id))
+        if current_real != self._task_dir_real:
+            raise ValueError(f"任务目录已被替换为外部路径: {self.task_dir}")
+        return self._task_dir_real
+
     # ---------- 产物 ----------
     def save_artifact(self, name: str, data: Any):
+        path = self._artifact_path(name)
         try:
-            _atomic_write_json(os.path.join(self.task_dir, "artifacts", f"{name}.json"), data)
+            _atomic_write_json(path, data)
         except Exception as e:
             logger.warning(f"[任务状态] 保存产物 {name} 失败: {e}")
 
+    def _artifact_path(self, name: str) -> str:
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"非法产物名称: {name!r}")
+        filename = f"{name}.json"
+        task_dir_real = self._current_task_dir()
+        # 第一层限制在 artifacts 内（防 ../task.json）；第二层限制在任务目录内
+        # （防 artifacts 自身被替换为指向任务外的符号链接）。
+        _resolve_contained_path(
+            os.path.join(task_dir_real, "artifacts"), filename, "产物"
+        )
+        return _resolve_contained_path(
+            task_dir_real, os.path.join("artifacts", filename), "产物"
+        )
+
     def load_artifact(self, name: str) -> Any:
-        path = os.path.join(self.task_dir, "artifacts", f"{name}.json")
+        path = self._artifact_path(name)
         if not os.path.exists(path):
             return None
         try:
@@ -233,13 +340,14 @@ class TaskStateStore:
             return None
 
     def save_text(self, rel_path: str, text: str):
+        path = _resolve_contained_path(self._current_task_dir(), rel_path, "文本")
         try:
-            _atomic_write_text(os.path.join(self.task_dir, rel_path), text)
+            _atomic_write_text(path, text)
         except Exception as e:
             logger.warning(f"[任务状态] 保存文本 {rel_path} 失败: {e}")
 
     def read_text(self, rel_path: str) -> str:
-        path = os.path.join(self.task_dir, rel_path)
+        path = _resolve_contained_path(self._current_task_dir(), rel_path, "文本")
         if not os.path.exists(path):
             return ""
         try:

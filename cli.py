@@ -10,19 +10,36 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 RESEARCH_DIR = ROOT / "调研工具"
-if not RESEARCH_DIR.exists():
-    fallback = os.environ.get("XIAOZUI_RESEARCH_DIR", "")
-    if not fallback:
-        raise SystemExit(
-            "找不到调研工具目录：请在仓库根目录运行 python cli.py，"
-            "或设置 XIAOZUI_RESEARCH_DIR 指向源码目录")
-    RESEARCH_DIR = Path(fallback)
+PACKAGED_MODE = not RESEARCH_DIR.is_dir()
+if PACKAGED_MODE:
+    # wheel 将无 __init__.py 的中文目录映射为 research_tool；其模块沿用
+    # 顶层 import（config/engine/search），因此把映射目录加入 sys.path。
+    try:
+        import research_tool as _research_tool_pkg
+    except ImportError:
+        _research_tool_pkg = None
+    if _research_tool_pkg is not None:
+        package_file = getattr(_research_tool_pkg, "__file__", None)
+        if package_file:
+            RESEARCH_DIR = Path(package_file).resolve().parent
+        else:
+            # research_tool 没有 __init__.py，安装后是 namespace package。
+            RESEARCH_DIR = Path(next(iter(_research_tool_pkg.__path__))).resolve()
+    else:
+        fallback = os.environ.get("XIAOZUI_RESEARCH_DIR", "")
+        if not fallback:
+            raise SystemExit(
+                "找不到调研工具目录：请重新安装完整 wheel，或设置 "
+                "XIAOZUI_RESEARCH_DIR 指向源码目录")
+        RESEARCH_DIR = Path(fallback)
 sys.path.insert(0, str(RESEARCH_DIR))
 
 from config import load_config, apply_config_to_env  # noqa: E402
@@ -73,18 +90,53 @@ def collect_metrics(bot, elapsed: float) -> dict:
     }
 
 
+def _new_task_id() -> str:
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    return f"cli_{stamp}_{uuid.uuid4().hex[:10]}"
+
+
+def _safe_path_part(value: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "question")).strip("._")
+    return cleaned[:80] or "question"
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("必须是正整数") from exc
+    if number <= 0:
+        raise argparse.ArgumentTypeError("必须是正整数（不能为 0 或负数）")
+    return number
+
+
 def run_single(task: str, cfg: dict, deliver: bool = True) -> dict:
-    """跑一个任务并返回指标；交付失败只记录，不掩盖调研结果。"""
-    apply_config_to_env(cfg)
+    """跑一个任务并返回指标；交付失败只记录，不掩盖调研结果。
+
+    每次普通 CLI 运行都使用新 task_id，避免 engine 按秒生成的 ID 撞车并恢复
+    旧状态。只有调用方显式提供 resume_task_id 时才允许续跑。
+    """
+    run_cfg = dict(cfg)
+    resume_id = str(run_cfg.get("resume_task_id") or "").strip()
+    if resume_id:
+        run_cfg["task_id"] = resume_id
+    else:
+        run_cfg.pop("resume_task_id", None)
+        run_cfg["task_id"] = _new_task_id()
+
+    apply_config_to_env(run_cfg)
     started = time.time()
-    bot = FusionResearchBot(cfg, gui=None)
+    bot = FusionResearchBot(run_cfg, gui=None)
     asyncio.run(bot.run(task))
     metrics = collect_metrics(bot, round(time.time() - started, 1))
     metrics["task"] = task
+    metrics["task_id"] = run_cfg["task_id"]
     metrics["report_title"] = getattr(bot, "report_title", "")
+    metrics["run_completed"] = True
+    metrics["report_delivered"] = False if deliver else None
     if deliver:
         try:
-            compiler = DeliverableCompiler(cfg["output_dir"], cfg, bot.llm)
+            compiler = DeliverableCompiler(run_cfg["output_dir"], run_cfg, bot.llm)
             path = compiler.compile_word(
                 bot.report_title,
                 bot.chapters_md,
@@ -93,13 +145,14 @@ def run_single(task: str, cfg: dict, deliver: bool = True) -> dict:
                 coverage_notes=getattr(bot, "_coverage_notes", None),
             )
             metrics["report_path"] = str(path)
+            metrics["report_delivered"] = True
         except Exception as e:
             metrics["deliver_error"] = f"{type(e).__name__}: {e}"
     return metrics
 
 
 def _require_key(cfg: dict) -> bool:
-    if cfg.get("llm_api_key"):
+    if cfg.get("llm_api_key") or os.environ.get("OPENAI_API_KEY"):
         return True
     print("未配置 llm_api_key。请先在 GUI 的【配置】中保存，或设置 research_config.json。")
     return False
@@ -117,9 +170,13 @@ def cmd_run(args) -> int:
         return 0
     if not _require_key(cfg):
         return 2
+    if args.resume_task_id:
+        cfg["resume_task_id"] = args.resume_task_id
+    else:
+        cfg.pop("resume_task_id", None)
     metrics = run_single(args.task, cfg, deliver=not args.no_deliver)
     print(json.dumps(metrics, ensure_ascii=False, indent=2))
-    return 0
+    return 1 if metrics.get("deliver_error") else 0
 
 
 def _load_questions(path: str) -> list:
@@ -129,6 +186,26 @@ def _load_questions(path: str) -> list:
         data = data.get("questions", [])
     if not isinstance(data, list) or not data:
         raise SystemExit("题库格式错误：需要非空数组或 {\"questions\": [...]}")
+
+    # 在 --only/--limit 筛选前校验全部条目，避免坏题被截掉后误报通过。
+    seen_ids = set()
+    for index, question in enumerate(data, start=1):
+        if not isinstance(question, dict):
+            raise SystemExit(f"题库第 {index} 条格式错误：应为对象")
+        qid = str(question.get("id") or f"Q{index}").strip()
+        question["id"] = qid
+        task = question.get("task")
+        if qid in seen_ids:
+            raise SystemExit(f"题库第 {index} 条 id 重复：{qid}")
+        seen_ids.add(qid)
+        if not isinstance(task, str) or not task.strip():
+            raise SystemExit(f"题库第 {index} 条（{qid}）缺少非空 task")
+        if question.get("pages") is not None:
+            try:
+                if int(question["pages"]) <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise SystemExit(f"题库第 {index} 条（{qid}）pages 必须为正整数")
     return data
 
 
@@ -137,18 +214,22 @@ def _write_summary(results_dir: Path, run_id: str, results: list):
         f"# 评测结果 {run_id}",
         "",
         f"- 题目数：{len(results)}",
-        f"- 成功：{sum(1 for r in results if r.get('ok'))}",
+        f"- 执行完成：{sum(1 for r in results if r.get('run_completed'))}",
+        f"- 报告交付：{sum(1 for r in results if r.get('report_delivered') is True)}",
+        f"- 门禁通过：{sum(1 for r in results if r.get('gate_passed') is True)}",
         "",
-        "| ID | 状态 | 耗时(s) | 素材 | 声明 | 支持率 | 门禁 | 成本估算 |",
-        "|---|---|---|---|---|---|---|---|",
+        "| ID | 执行 | 交付 | 耗时(s) | 素材 | 声明 | 支持率 | 门禁 | 成本估算 |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
         m = r.get("metrics", {})
+        delivered = r.get("report_delivered")
         lines.append(
-            f"| {r['id']} | {'OK' if r.get('ok') else 'FAIL'} | "
+            f"| {r['id']} | {'完成' if r.get('run_completed') else '失败'} | "
+            f"{'成功' if delivered is True else '失败' if delivered is False else '未要求'} | "
             f"{m.get('elapsed_sec', '—')} | {m.get('materials', '—')} | "
             f"{m.get('claims_total', '—')} | {m.get('support_ratio', '—')} | "
-            f"{'通过' if m.get('gate_passed') else '不通过' if m.get('gate_passed') is False else '—'} | "
+            f"{'通过' if r.get('gate_passed') else '不通过' if r.get('gate_passed') is False else '—'} | "
             f"{m.get('cost_estimated', '—')} |"
         )
     (results_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -175,14 +256,21 @@ def cmd_eval(args) -> int:
     if not _require_key(cfg):
         return 2
 
-    run_id = time.strftime("%Y%m%d_%H%M%S")
-    results_dir = Path(args.results_dir) / run_id
-    results_dir.mkdir(parents=True, exist_ok=True)
+    run_id = time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+    results_dir = Path(args.results_dir).expanduser().resolve() / run_id
+    results_dir.mkdir(parents=True, exist_ok=False)
 
     results = []
-    for q in questions:
-        qid = q.get("id") or f"Q{len(results) + 1}"
+    for index, q in enumerate(questions, start=1):
+        qid = q["id"]
         local_cfg = dict(cfg)
+        # output_dir 同时承载 task_state、调试产物与 .cache 搜索缓存；
+        # 每题独立目录即可隔离状态，且无需修改 engine。
+        question_dir = results_dir / "cases" / f"{index:03d}_{_safe_path_part(qid)}"
+        question_dir.mkdir(parents=True, exist_ok=False)
+        local_cfg["output_dir"] = str(question_dir)
+        local_cfg.pop("task_id", None)
+        local_cfg.pop("resume_task_id", None)
         if q.get("pages") and not args.pages:
             local_cfg["max_pages"] = int(q["pages"])
         if q.get("mode") and not args.mode:
@@ -190,18 +278,44 @@ def cmd_eval(args) -> int:
         print(f"[评测] {qid} 开始：{q.get('task')}")
         try:
             metrics = run_single(q["task"], local_cfg, deliver=not args.no_deliver)
-            results.append({"id": qid, "ok": True, "metrics": metrics})
+            report_delivered = metrics.get("report_delivered")
+            if report_delivered is None and not args.no_deliver:
+                # 兼容旧调用方/测试替身：有交付路径且无交付异常才算成功。
+                report_delivered = bool(metrics.get("report_path")) and not metrics.get("deliver_error")
+            record = {
+                "id": qid,
+                "ok": True,
+                "run_completed": True,
+                "report_delivered": report_delivered,
+                "gate_passed": metrics.get("gate_passed"),
+                "metrics": metrics,
+            }
+            if metrics.get("deliver_error"):
+                record["ok"] = False
+                record["deliver_error"] = metrics["deliver_error"]
+            results.append(record)
             print(f"[评测] {qid} 完成：素材 {metrics['materials']} 条，"
                   f"声明 {metrics['claims_total']} 条，支持率 {metrics['support_ratio']}")
         except Exception as e:
-            results.append({"id": qid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+            results.append({
+                "id": qid,
+                "ok": False,
+                "run_completed": False,
+                "report_delivered": False,
+                "gate_passed": None,
+                "error": f"{type(e).__name__}: {e}",
+            })
             print(f"[评测] {qid} 失败：{type(e).__name__}: {e}")
 
     (results_dir / "metrics.json").write_text(
         json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     _write_summary(results_dir, run_id, results)
     print(f"评测完成：{results_dir}")
-    return 0 if all(r.get("ok") for r in results) else 1
+    execution_or_delivery_failed = any(not r.get("ok") for r in results)
+    gate_failed = bool(args.fail_on_gate) and any(
+        r.get("gate_passed") is False for r in results
+    )
+    return 1 if execution_or_delivery_failed or gate_failed else 0
 
 
 def main(argv=None) -> int:
@@ -217,15 +331,32 @@ def main(argv=None) -> int:
     p_run = sub.add_parser("run", parents=[common], help="运行单个调研任务")
     p_run.add_argument("task", help="调研任务文本")
     p_run.add_argument("--no-deliver", action="store_true", help="不生成 Word 交付物")
+    p_run.add_argument("--resume-task-id", default=None, help="显式恢复指定任务 ID；默认总是新任务")
     p_run.add_argument("--dry-run", action="store_true", help="只打印配置，不调用模型")
     p_run.set_defaults(func=cmd_run)
 
     p_eval = sub.add_parser("eval", parents=[common], help="运行评测题库")
-    p_eval.add_argument("--questions", default=str(ROOT / "eval" / "questions.json"))
-    p_eval.add_argument("--limit", type=int, default=None)
+    default_questions = ROOT / "eval" / "questions.json"
+    if PACKAGED_MODE:
+        try:
+            import xiaozui_eval as _eval_pkg
+            _eval_paths = list(getattr(_eval_pkg, "__path__", []))
+            if _eval_paths:
+                default_questions = Path(_eval_paths[0]) / "questions.json"
+        except ImportError:
+            pass
+    p_eval.add_argument("--questions", default=str(default_questions))
+    p_eval.add_argument("--limit", type=_positive_int, default=None)
     p_eval.add_argument("--only", default=None, help="只跑指定 id，逗号分隔")
-    p_eval.add_argument("--results-dir", default=str(ROOT / "eval" / "results"))
+    default_results = (
+        Path.cwd() / "eval-results" if PACKAGED_MODE else ROOT / "eval" / "results"
+    )
+    p_eval.add_argument("--results-dir", default=str(default_results))
     p_eval.add_argument("--no-deliver", action="store_true")
+    p_eval.add_argument(
+        "--fail-on-gate", action="store_true",
+        help="存在 gate_passed=false 时返回非零；默认只报告，不改变质量门禁语义",
+    )
     p_eval.add_argument("--dry-run", action="store_true")
     p_eval.set_defaults(func=cmd_eval)
 

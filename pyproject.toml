@@ -24,11 +24,34 @@ dependencies = [
     "PyYAML>=6.0",
     "python-dotenv>=1.0",
     "cryptography>=42.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
 ]
 
 [project.scripts]
 xiaozui-research = "cli:main"
 
 [tool.setuptools]
-# CLI 依赖仓库内的 调研工具 目录，当前仅支持 pip install -e .
+# 桌面 CLI 以顶层模块 cli.py 暴露；中文源码目录映射为 research_tool。
+# 显式列出包，避免依赖 调研工具/eval 是否有 __init__.py。
 py-modules = ["cli"]
+packages = [
+    "research_tool",
+    "shared",
+    "shared.billing",
+    "shared.search",
+    "gptr_service",
+    "gptr_service.api",
+    "gptr_service.core",
+    "gptr_service.config",
+    "xiaozui_eval",
+]
+
+[tool.setuptools.package-dir]
+research_tool = "调研工具"
+xiaozui_eval = "eval"
+
+[tool.setuptools.package-data]
+research_tool = ["*.json"]
+"shared.search" = ["*.json"]
+xiaozui_eval = ["questions.json"]

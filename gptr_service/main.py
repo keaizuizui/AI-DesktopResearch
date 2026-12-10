@@ -14,19 +14,29 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
-# 添加项目路径
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# 脚本式启动需要服务目录中的顶层 api/core/config；包模式必须避免污染
+# 桌面 CLI 的同名顶层 config 模块。
+_SERVICE_DIR = os.path.dirname(os.path.abspath(__file__))
+if not __package__:
+    sys.path.insert(0, _SERVICE_DIR)
 # 添加 third_party/gpt_researcher（完整补丁版源码带你的修改）
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'third_party', 'gpt_researcher'))
+sys.path.insert(0, os.path.join(_SERVICE_DIR, '..', 'third_party', 'gpt_researcher'))
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from api.routes import router
-from core.queue import queue
-from core.worker import worker
-from core.keepalive import keepalive, system_keepalive
-from config.settings import config
+if __package__:
+    from .api.routes import router, validate_bind_security
+    from .core.queue import queue
+    from .core.worker import worker
+    from .core.keepalive import keepalive, system_keepalive
+    from .config.settings import config
+else:
+    from api.routes import router, validate_bind_security
+    from core.queue import queue
+    from core.worker import worker
+    from core.keepalive import keepalive, system_keepalive
+    from config.settings import config
 
 
 # 配置日志
@@ -54,13 +64,27 @@ async def lifespan(app: FastAPI):
     logger.info("GPT-Researcher Service 启动中...")
     logger.info("=" * 50)
     
+    # 明确加载服务目录 .env；不依赖调用方当前工作目录。
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(os.path.join(_SERVICE_DIR, ".env"), override=False)
+    except ImportError:
+        pass
+
     # 加载配置
     config.from_env()
+    validate_bind_security(config.service.host)
     config.apply_to_env()
-    queue.configure(config.service.max_concurrent_tasks)
+    queue.configure(
+        config.service.max_concurrent_tasks,
+        max_pending=config.service.max_pending_tasks,
+    )
 
     # 探测本地 embedding 能力，自动确定安全分块长度（失败则降级为词面筛选）
-    from core.embedding_check import probe_embedding
+    if __package__:
+        from .core.embedding_check import probe_embedding
+    else:
+        from core.embedding_check import probe_embedding
     probe = await probe_embedding(config.ollama.host, config.ollama.model, config.ollama.enabled)
     if not probe["enabled"]:
         # 同步回配置，避免任务级 apply_to_env() 又把 embedding 打开
@@ -139,11 +163,17 @@ async def root():
 
 if __name__ == "__main__":
     import uvicorn
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(os.path.join(_SERVICE_DIR, ".env"), override=False)
+    except ImportError:
+        pass
 
     # 绑定端口前先加载 .env/环境变量，避免 SERVICE_PORT 被忽略
     config.from_env()
+    validate_bind_security(config.service.host)
     uvicorn.run(
-        "main:app",
+        "gptr_service.main:app" if __package__ else "main:app",
         host=config.service.host,
         port=config.service.port,
         log_level=config.service.log_level.lower(),

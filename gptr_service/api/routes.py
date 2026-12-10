@@ -2,23 +2,83 @@
 """
 FastAPI 路由定义
 """
+import hmac
+import ipaddress
 import logging
+import os
 import time
 from typing import List, Optional
 from datetime import datetime
 
-from fastapi import APIRouter, HTTPException, BackgroundTasks
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Depends, Request
 from pydantic import BaseModel, Field
 
-from core.queue import queue, TaskStatus, TaskPriority, ResearchTask
-from core.worker import worker
-from core.keepalive import keepalive
-from config.settings import config
+if __package__ and __package__.split(".")[0] == "gptr_service":
+    from ..core.queue import queue, TaskStatus, TaskPriority, ResearchTask, QueueFullError
+    from ..core.worker import worker
+    from ..core.keepalive import keepalive
+    from ..config.settings import config
+else:  # 兼容从 gptr_service 目录直接启动
+    from core.queue import queue, TaskStatus, TaskPriority, ResearchTask, QueueFullError
+    from core.worker import worker
+    from core.keepalive import keepalive
+    from config.settings import config
 
 
-router = APIRouter()
 logger = logging.getLogger("api")
 SERVICE_STARTED_AT = time.time()
+LOOPBACK_HOSTS = {"localhost"}
+
+
+def _configured_api_token() -> str:
+    return os.getenv("GPTR_API_TOKEN", "")
+
+
+def _is_loopback_host(host: str) -> bool:
+    host = (host or "").strip().lower()
+    if host in LOOPBACK_HOSTS:
+        return True
+    try:
+        return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_bind_security(host: str):
+    """无令牌时只允许本机绑定，避免把无认证研究接口暴露到网络。"""
+    if not _configured_api_token() and not _is_loopback_host(host):
+        raise RuntimeError(
+            "未设置 GPTR_API_TOKEN 时，SERVICE_HOST/GPTR_HOST 必须为 loopback "
+            "（127.0.0.1、::1 或 localhost）；非 loopback 绑定请先设置 GPTR_API_TOKEN"
+        )
+
+
+async def require_api_token(request: Request):
+    """除公开健康检查外的 API 均要求 X-API-Token。"""
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", "")
+    if route_path.rstrip("/") in ("/health", "/api/v1/health"):
+        return
+    expected = _configured_api_token()
+    supplied = request.headers.get("X-API-Token", "")
+    if expected:
+        if hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")):
+            return
+        raise HTTPException(
+            status_code=401,
+            detail="无效或缺失的 X-API-Token",
+            headers={"WWW-Authenticate": "X-API-Token"},
+        )
+    client_host = request.client.host if request.client else ""
+    if _is_loopback_host(client_host):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="未配置 GPTR_API_TOKEN 时仅允许本机客户端访问",
+    )
+
+
+router = APIRouter(dependencies=[Depends(require_api_token)])
 
 
 # ============ 请求/响应模型 ============
@@ -89,15 +149,18 @@ async def submit_research(request: ResearchRequest, background_tasks: Background
         raise HTTPException(status_code=400, detail="callback_url 暂不支持，请使用任务状态轮询")
     
     priority = TaskPriority(request.priority)
-    task_id = await queue.submit(
-        query=request.query,
-        report_type=request.report_type,
-        tone=request.tone,
-        config=request.config,
-        priority=priority,
-        timeout=request.timeout,
-        callback_url=request.callback_url
-    )
+    try:
+        task_id = await queue.submit(
+            query=request.query,
+            report_type=request.report_type,
+            tone=request.tone,
+            config=request.config,
+            priority=priority,
+            timeout=request.timeout,
+            callback_url=request.callback_url
+        )
+    except QueueFullError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     
     logger.info(f"[API] 提交任务 {task_id}")
     
@@ -112,7 +175,15 @@ async def submit_research(request: ResearchRequest, background_tasks: Background
 async def submit_batch_research(request: BatchResearchRequest):
     """批量提交研究任务"""
     keepalive.record_request()
-    
+
+    if not request.tasks:
+        raise HTTPException(status_code=400, detail="tasks 不能为空")
+    if len(request.tasks) > config.service.max_batch_tasks:
+        raise HTTPException(
+            status_code=400,
+            detail=f"单批最多提交 {config.service.max_batch_tasks} 个任务",
+        )
+
     task_ids = []
     responses = []
     
@@ -120,18 +191,29 @@ async def submit_batch_research(request: BatchResearchRequest):
     for task_req in request.tasks:
         if task_req.callback_url:
             raise HTTPException(status_code=400, detail="callback_url 暂不支持，请使用任务状态轮询")
-    
+
+    pending_count = len(queue.get_pending_tasks())
+    capacity = max(0, queue.max_pending - pending_count)
+    if len(request.tasks) > capacity:
+        raise HTTPException(
+            status_code=429,
+            detail=f"等待队列剩余容量为 {capacity}，本批 {len(request.tasks)} 个任务无法全部接纳",
+        )
+
     for task_req in request.tasks:
         priority = TaskPriority(task_req.priority)
-        task_id = await queue.submit(
-            query=task_req.query,
-            report_type=task_req.report_type,
-            tone=task_req.tone,
-            config=task_req.config,
-            priority=priority,
-            timeout=task_req.timeout,
-            callback_url=task_req.callback_url
-        )
+        try:
+            task_id = await queue.submit(
+                query=task_req.query,
+                report_type=task_req.report_type,
+                tone=task_req.tone,
+                config=task_req.config,
+                priority=priority,
+                timeout=task_req.timeout,
+                callback_url=task_req.callback_url
+            )
+        except QueueFullError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
         task_ids.append(task_id)
         responses.append(ResearchResponse(
             task_id=task_id,
@@ -217,35 +299,10 @@ async def list_tasks(status: Optional[str] = None, limit: int = 50):
     ]
 
 
-@router.get("/health", response_model=ServiceStatusResponse)
+@router.get("/health")
 async def health_check():
-    """健康检查端点"""
-    uptime = time.time() - SERVICE_STARTED_AT
-    
-    all_tasks = queue.get_all_tasks()
-    running = len([t for t in all_tasks if t.status == TaskStatus.RUNNING])
-    pending = len([t for t in all_tasks if t.status == TaskStatus.PENDING])
-    completed = len([t for t in all_tasks if t.status == TaskStatus.COMPLETED])
-    failed = len([t for t in all_tasks if t.status == TaskStatus.FAILED])
-    
-    return ServiceStatusResponse(
-        status="healthy",
-        uptime=uptime,
-        tasks={
-            "total": len(all_tasks),
-            "running": running,
-            "pending": pending,
-            "completed": completed,
-            "failed": failed
-        },
-        config={
-            "max_concurrent": config.service.max_concurrent_tasks,
-            "task_timeout": config.service.task_timeout,
-            "llm_smart_model": config.llm.smart_model,
-            "llm_fast_model": config.llm.fast_model,
-            "search_provider": config.search.provider
-        }
-    )
+    """公开健康检查：只暴露进程存活状态，不泄露配置、任务或模型信息。"""
+    return {"status": "healthy"}
 
 
 @router.post("/config/reload")
@@ -255,7 +312,10 @@ async def reload_config():
     
     config.from_env()
     config.apply_to_env()
-    queue.configure(config.service.max_concurrent_tasks)
+    queue.configure(
+        config.service.max_concurrent_tasks,
+        max_pending=config.service.max_pending_tasks,
+    )
     
     return {
         "status": "success",

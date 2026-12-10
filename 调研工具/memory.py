@@ -327,9 +327,11 @@ class HybridMemoryStore:
             texts.append(r.fact_card)
             meta = r.to_dict()
             metas.append(meta)
-        # 标注在 all_materials 中的索引，供 _auto_assign 直接取用
+        # _mat_idx 仅作兼容提示；material_id 才是跨删除/恢复的稳定身份。
         base_idx = len(self._all_metas)
         for i, meta in enumerate(metas):
+            if not meta.get("material_id"):
+                meta["material_id"] = f"mat_legacy_{base_idx + i}"
             meta["_mat_idx"] = base_idx + i
         self.vector_store.add(texts, metas)
         raw_texts = [f"{r.title} {r.content[:800]}" for r in results]
@@ -355,9 +357,11 @@ class HybridMemoryStore:
             texts.append(r.fact_card)
             meta = r.to_dict()
             metas.append(meta)
-        # 标注在 all_materials 中的索引，供 _auto_assign 直接取用
+        # _mat_idx 仅作兼容提示；material_id 才是跨删除/恢复的稳定身份。
         base_idx = len(self._all_metas)
         for i, meta in enumerate(metas):
+            if not meta.get("material_id"):
+                meta["material_id"] = f"mat_legacy_{base_idx + i}"
             meta["_mat_idx"] = base_idx + i
         self.vector_store.add(texts, metas)
         raw_texts = [f"{r.title} {r.content[:800]}" for r in results]
@@ -402,12 +406,20 @@ class HybridMemoryStore:
         items.sort(key=lambda x: x["score"], reverse=True)
         return items[:top_k]
 
-    def get_by_ids(self, idxs: List[int]) -> List[Dict]:
-        """按0-based索引列表获取素材（write_chapters中已做i-1转换）"""
+    def get_by_ids(self, idxs: List) -> List[Dict]:
+        """优先按 material_id 获取；旧的 0-based 整数索引仅作兼容回退。"""
         results = []
         for idx in idxs:
-            if 0 <= idx < len(self._all_metas):
-                results.append({"meta": self._all_metas[idx], "text": "", "score": 1.0})
+            meta = None
+            if isinstance(idx, str) and idx.startswith("mat_"):
+                meta = next((m for m in self._all_metas
+                             if m.get("material_id") == idx), None)
+            elif isinstance(idx, int):
+                # 旧调用方传 0-based；新大纲若传 1-based，由 engine 负责转换。
+                if 0 <= idx < len(self._all_metas):
+                    meta = self._all_metas[idx]
+            if meta is not None:
+                results.append({"meta": meta, "text": "", "score": 1.0})
         return results
 
     def clear(self):
