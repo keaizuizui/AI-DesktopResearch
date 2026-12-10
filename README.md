@@ -1,4 +1,4 @@
-# 小醉桌面研究 v1.2
+# 小醉桌面研究 v1.2.1
 
 > 让AI成为代码的粘合剂，一条受控的工程流水线：人负责需求，AI负责提问、规划、写作和复核，代码负责边界、预算、证据和交付。
 
@@ -203,7 +203,7 @@ notepad 调研工具\research_config.json
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `llm_api_key` | 是 | DeepSeek Key；GUI 保存后写入 `research_config.json` |
+| `llm_api_key` | 是 | DeepSeek Key；GUI 保存后加密写入 `research_config.json`，也可用 `OPENAI_API_KEY` 注入 |
 | `llm_base_url` | 是 | 默认 DeepSeek；兼容 OpenAI 协议的服务可替换 |
 | `plan_model` / `write_model` | 是 | 规划与写作模型；默认 `deepseek-v4-flash`，可换成账号可用模型 |
 | `search_api_key` | 否 | DeepSeek 搜索 Key；留空时复用 `llm_api_key` |
@@ -218,7 +218,9 @@ GUI 的【配置】页与这些字段一一对应。保存后，配置会同步�
 
 GPTR 服务无需单独填 Key：调研工具提交任务时会把 `llm_api_key` 透传给服务。只有手动启动 `gptr_service` 并绕过 GUI 直接调用 API 时，才需要复制 `gptr_service/.env.example` 为 `.env` 并填写。
 
-`research_config.json` 已被 `.gitignore` 忽略，不会进入仓库。不要提交真实 Key。
+`research_config.json` 已被 `.gitignore` 忽略，不会进入仓库。v1.2.1 起，GUI 保存的 Key 会使用本机随机密钥加密，密钥保存在 `~/.xiaozui_enc_key`；请同时备份该密钥，丢失后已加密配置无法解密。历史明文配置仍可读取，并在下次保存时自动加密。不要提交真实 Key。
+
+GPTR 服务默认仅监听 `127.0.0.1`，本机访问无需 token。若配置 `GPTR_API_TOKEN`，桌面端进程也需要设置同一个值；将服务暴露到非本机地址前必须设置该 token。
 
 ### 4. 运行
 
@@ -405,7 +407,13 @@ AI-DesktopResearch/
 
 ## 测试
 
-在 `调研工具` 目录下：
+v1.2.1 起可在仓库根目录统一运行离线回归：
+
+```bash
+python -m pytest -q
+```
+
+也可在 `调研工具` 目录分别运行历史脚本：
 
 ```powershell
 python test_guards.py
@@ -414,7 +422,7 @@ python test_engine.py --quick
 python -m unittest test_audit_fixes -v
 ```
 
-四套测试默认使用 mock 数据，不调用真实 API、不启动 Ollama、不访问网络。完整测试和真实端到端调研需要配置 Key 与本机服务。
+新增的 `tests/` 覆盖预算、恢复、素材身份、引用归因、缓存、输入防护、GPTR 服务和 CLI。默认使用 mock/临时状态，不调用真实 API、不启动 Ollama、不访问网络。完整真实端到端调研需要配置 Key 与本机服务；`test_broad_research.py` 是手动实时脚本，不属于默认离线测试。
 
 评测脚手架与单元测试分开：题库、指标口径和运行方式见 [eval/README.md](eval/README.md)。默认先跑 2–3 题验证链路，不承诺开箱即跑完 20 题。
 

@@ -132,7 +132,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="GPT-Researcher Service",
     description="统一 GPT-Researcher 微服务 - 支持并行调研、超时控制、故障恢复",
-    version="1.0.0",
+    version="1.2.1",
     lifespan=lifespan
 )
 
@@ -155,7 +155,7 @@ async def root():
     """根路径"""
     return {
         "service": "GPT-Researcher Service",
-        "version": "1.0.0",
+        "version": "1.2.1",
         "docs": "/docs",
         "health": "/api/v1/health"
     }
