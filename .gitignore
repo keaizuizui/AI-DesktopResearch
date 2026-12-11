@@ -10,8 +10,9 @@ __pycache__/
 .venv/
 venv/
 
-# 运行时产物
+# 运行时产物与用户上传的审查资料
 output/
+.uploads/
 cache/
 gptr_service/cache/
 uploads/temp/
