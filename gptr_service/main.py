@@ -136,7 +136,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="GPT-Researcher Service",
     description="统一 GPT-Researcher 微服务 - 支持并行调研、超时控制、故障恢复",
-    version="1.2.1",
+    version="1.2.2",
     lifespan=lifespan
 )
 
