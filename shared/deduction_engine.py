@@ -222,9 +222,12 @@ def _build_filter_result(
 
     must_ask = []
     inferable = []
+    unresolved_count = 0
     for record, item in pairs:
         original_question = record["question"]
-        if item.get("must_ask") and item.get("gain_level") != "low":
+        gain_level = item.get("gain_level", "")
+        if item.get("must_ask") and gain_level != "low":
+            unresolved_count += 1
             q_text = (item.get("refined_question")
                       or item.get("original_question")
                       or original_question)
@@ -234,13 +237,30 @@ def _build_filter_result(
                     "gain_level": item.get("gain_level", "medium"),
                     "reason": item.get("reason", ""),
                 })
-        elif item.get("can_infer"):
+        elif item.get("can_infer") is True:
             inferable.append({
                 "original_question": original_question,
                 "method": item.get("infer_method", ""),
                 "reason": item.get("reason", ""),
             })
-        # 已覆盖但既非可推理也非必问（low gain）→ 沿用旧语义直接丢弃。
+        elif (gain_level == "low"
+              and item.get("can_infer") is False
+              and item.get("must_ask") is False):
+            # 明确低增益、既不可推断也不必问：沿用旧的丢弃契约。
+            continue
+        else:
+            # 已配对不代表已有结论。空分析、缺失判断及中高增益的模糊项
+            # 都不能被当成“全部可推断”，安全保留为待澄清问题。
+            unresolved_count += 1
+            q_text = (item.get("refined_question")
+                      or item.get("original_question")
+                      or original_question)
+            if str(q_text or "").strip():
+                must_ask.append({
+                    "question": q_text,
+                    "gain_level": gain_level or "high",
+                    "reason": item.get("reason") or "推演未给出明确可推断结论，安全保留为必问",
+                })
 
     for record in uncovered:
         if not record["question"]:
@@ -254,6 +274,9 @@ def _build_filter_result(
     gain_order = {"high": 0, "medium": 1, "low": 2}
     must_ask.sort(key=lambda q: gain_order.get(q.get("gain_level", "low"), 2))
     coverage_complete = not uncovered
+    # 在 max_keep 截断前记录未决结论；max_keep=0 也不能把它们伪装成已解决。
+    has_unresolved = unresolved_count > 0 or bool(uncovered)
+    all_could_infer = coverage_complete and unresolved_count == 0
     if coverage_complete:
         # 正常完整分析保持原有 max_keep 行为；覆盖不全时不得再把遗漏项截掉。
         must_ask = must_ask[:max_keep]
@@ -262,8 +285,6 @@ def _build_filter_result(
     uncovered_question_ids = [
         r["question_id"] for r in uncovered if r["question_id"]
     ]
-    has_unresolved = bool(must_ask) or bool(uncovered_questions)
-    all_could_infer = coverage_complete and not must_ask
 
     return {
         "must_ask": must_ask,

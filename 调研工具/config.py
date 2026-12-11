@@ -855,10 +855,13 @@ class LLMClient:
         )
 
 def normalize_query(q: str) -> str:
-    """查询去重身份：只归一大小写、空白与标点，保留年份/季度/日期/口径词。"""
-    q = unicodedata.normalize("NFKC", str(q or "")).lower()
-    q = re.sub(r'[^\u4e00-\u9fa5a-z0-9]+', '', q)
-    return q.strip()
+    """查询去重身份；与 shared.search.cache.normalize_query 完全一致。
+
+    保留 Unicode 文字/数字、数学与货币符号，以及小数点/日期连字符等
+    会改变数值或实体含义的字符；纯标点/空串保留原始身份。
+    """
+    from shared.search.cache import normalize_query as _normalize_query
+    return _normalize_query(q)
 
 def current_year_anchor() -> str:
     return datetime.now().strftime('%Y年%m月%d日')

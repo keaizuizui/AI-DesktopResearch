@@ -88,11 +88,26 @@ class GPTResearcherClient:
         task_id = resp.json()["task_id"]
         logger.info(f"[GPTR Client] 任务已提交: {task_id}")
 
-        # 轮询等待结果（用单调时钟覆盖 HTTP 请求耗时）
+        # 轮询等待结果（用单调时钟覆盖 HTTP 请求耗时）。
+        # timeout 是“开始研究后”的执行预算，不能从 submit 起就吃掉完整的
+        # 服务端排队预算；总兜底仍有上限，避免 queue_timeout=0/轮询异常时
+        # 无限等待。服务端默认 queue_timeout=1800；显式 0（不限制排队）在
+        # 客户端仍使用同一保守兜底值。
         remote_terminal = False
         try:
             poll_interval = 3
-            deadline = time.monotonic() + timeout
+            execution_budget = max(0.0, float(timeout))
+            if execution_budget <= 0:
+                total_budget = 0.0
+            else:
+                if queue_timeout is None:
+                    queue_budget = 1800.0
+                else:
+                    queue_budget = max(0.0, float(queue_timeout)) or 1800.0
+                # 轮询间隔 + 少量 HTTP/调度余量；执行超时本身仍由服务端判定。
+                total_budget = execution_budget + queue_budget + poll_interval + 5.0
+            submitted_at = time.monotonic()
+            deadline = submitted_at + total_budget
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -114,7 +129,7 @@ class GPTResearcherClient:
 
                 status = task["status"]
                 if status == "completed":
-                    elapsed = timeout - max(0.0, deadline - time.monotonic())
+                    elapsed = time.monotonic() - submitted_at
                     logger.info(f"[GPTR Client] 任务完成: {task_id}, 耗时 {elapsed:.0f}s")
                     return task["result"]
                 elif status in ("failed", "timeout", "queue_timeout", "cancelled"):

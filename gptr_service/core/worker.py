@@ -149,7 +149,12 @@ class GPTRWorker:
         return await self._execute(task)
 
     async def execute(self, task: ResearchTask) -> str:
-        """串行执行含进程环境修改的完整研究过程。"""
+        """串行执行含进程环境修改的完整研究过程。
+
+        独立调用（非 queue observer）也遵守同一隔离原则：超时/取消只改变
+        任务状态，不直接取消仍可能阻塞在 to_thread 中的底层执行；必须等
+        _execute 退出并由其上下文管理器恢复环境后，才释放执行锁。
+        """
         async with self._execution_lock:
             validate_task_llm_config(task.config)
             task.status = TaskStatus.RUNNING
@@ -157,7 +162,44 @@ class GPTRWorker:
                 import time
                 task.started_at = time.time()
             timeout = float(task.timeout or config.service.task_timeout or 600)
-            return await asyncio.wait_for(self._execute(task), timeout=timeout)
+            actual = asyncio.create_task(self._execute(task))
+            timed_out = False
+            cancelled = False
+            try:
+                if timeout > 0:
+                    await asyncio.wait_for(asyncio.shield(actual), timeout=timeout)
+                else:
+                    await asyncio.shield(actual)
+            except asyncio.TimeoutError:
+                timed_out = True
+                task.status = TaskStatus.TIMEOUT
+                task.error = "Task execution timeout"
+            except asyncio.CancelledError:
+                cancelled = True
+                task.status = TaskStatus.CANCELLED
+                task.error = "Task was cancelled"
+            except Exception:
+                # 让 actual 结束并消费异常，最后由 actual.result() 原样抛出。
+                pass
+
+            # observer 被取消/超时不影响 actual；重复取消也不能提前离开。
+            while not actual.done():
+                try:
+                    await asyncio.shield(actual)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            try:
+                actual.exception()
+            except (asyncio.CancelledError, Exception):
+                pass
+
+            if cancelled:
+                raise asyncio.CancelledError()
+            if timed_out:
+                raise asyncio.TimeoutError("Task execution timeout")
+            return actual.result()
 
     async def _execute(self, task: ResearchTask) -> str:
         """

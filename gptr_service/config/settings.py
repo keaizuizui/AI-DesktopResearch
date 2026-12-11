@@ -92,6 +92,8 @@ class SearchConfig:
     provider: str = "deepseek"
     deepseek_api_key: str = ""
     deepseek_endpoint: str = "https://api.deepseek.com/v1/tools/search"
+    # 兼容旧部署：仅在显式开关下允许全局 LLM Key 兼作搜索 Key。
+    deepseek_fallback_to_llm: bool = False
     max_results_per_query: int = 10
     max_scraper_workers: int = 15
 
@@ -123,7 +125,8 @@ _MANAGED_ENV_KEYS = {
     "OPENAI_API_KEY", "LLM_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "LLM_BASE_URL",
     "SMART_LLM", "SMART_LLM_MODEL", "FAST_LLM", "FAST_LLM_MODEL",
     "STRATEGIC_LLM", "LLM_PROVIDER", "TEMPERATURE",
-    "DEEPSEEK_API_KEY", "SEARCH_PROVIDER", "RETRIEVER", "DEEPSEEK_SEARCH_ENDPOINT",
+    "DEEPSEEK_API_KEY", "GPTR_DEEPSEEK_FALLBACK_TO_LLM",
+    "SEARCH_PROVIDER", "RETRIEVER", "DEEPSEEK_SEARCH_ENDPOINT",
     "MAX_SEARCH_RESULTS_PER_QUERY", "MAX_SCRAPER_WORKERS", "MAX_ITERATIONS",
     "SERVICE_HOST", "GPTR_HOST", "SERVICE_PORT", "GPTR_PORT",
     "MAX_CONCURRENT_TASKS", "GPTR_MAX_PENDING_TASKS", "GPTR_MAX_BATCH_TASKS",
@@ -282,8 +285,14 @@ class ConfigManager:
         else:
             self.llm.fast_model = fast_llm or self.llm.fast_model
 
-        # 搜索 Key 独立于 LLM Key；仅在显式配置搜索变量时读取。
-        self.search.deepseek_api_key = os.getenv("DEEPSEEK_API_KEY") or self.llm.api_key
+        # 搜索 Key 默认独立于 LLM Key。旧部署如需复用全局 LLM Key，必须显式开启；
+        # 任务级 LLM Key 永远不会进入这里（任务覆盖只写 OPENAI_API_KEY）。
+        self.search.deepseek_fallback_to_llm = os.getenv(
+            "GPTR_DEEPSEEK_FALLBACK_TO_LLM", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        self.search.deepseek_api_key = os.getenv("DEEPSEEK_API_KEY") or (
+            self.llm.api_key if self.search.deepseek_fallback_to_llm else ""
+        )
         self.search.deepseek_endpoint = os.getenv("DEEPSEEK_SEARCH_ENDPOINT", self.search.deepseek_endpoint)
         self.search.provider = os.getenv("SEARCH_PROVIDER") or os.getenv("RETRIEVER", self.search.provider)
         self.search.max_results_per_query = max(1, int(os.getenv(
@@ -328,6 +337,9 @@ class ConfigManager:
             "RETRIEVER": self.search.provider,
             "SEARCH_PROVIDER": self.search.provider,
             "DEEPSEEK_API_KEY": self.search.deepseek_api_key,
+            "GPTR_DEEPSEEK_FALLBACK_TO_LLM": (
+                "1" if self.search.deepseek_fallback_to_llm else "0"
+            ),
             "DEEPSEEK_SEARCH_ENDPOINT": self.search.deepseek_endpoint,
             "OLLAMA_BASE_URL": self.ollama.host,
             "OLLAMA_MODEL": self.ollama.model,

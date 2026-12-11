@@ -240,18 +240,26 @@ class TaskQueue:
             self._cancel_queue_timer(task_id)
             task.status = TaskStatus.CANCELLED
             task.error = "Task was cancelled"
+            task.stage = "cancelled"
+            if task.completed_at is None:
+                task.completed_at = time.time()
             self._finalize(task)
+            # runner 可能正阻塞在执行锁上；取消 observer 会让它放弃等锁。
+            # 若它已进入 actual，取消不会传播给 actual，隔离仍由 observer 保证。
             runner = self._running.get(task_id)
             if runner is not None and not runner.done():
                 runner.cancel()
             return True
-        
+
         if task.status == TaskStatus.RUNNING and task_id in self._running:
-            self._cancel_queue_timer(task_id)
-            self._running[task_id].cancel()
-            task.status = TaskStatus.CANCELLED
+            self._mark_observer_cancelled(task)
+            runner = self._running[task_id]
+            if not runner.done():
+                # 只取消 observer 的超时等待，不取消底层 actual；API 立即显示
+                # cancelled，但执行槽位要等同步线程/研究协程真正退出才释放。
+                runner.cancel()
             return True
-        
+
         return False
     
     def _queue_deadline_expired(self, task: ResearchTask) -> bool:
@@ -280,27 +288,112 @@ class TaskQueue:
         task.started_at = time.time()
         task.stage = "initializing"
 
-    async def _run_with_timeout(self, task: ResearchTask, worker_func):
-        """获得执行锁后才标记 started 并启动研究超时。"""
-        owner = getattr(worker_func, "__self__", None)
-        lock = getattr(owner, "_execution_lock", None)
-        unlocked = getattr(owner, "execute_unlocked", None)
-        if lock is not None and unlocked is not None:
-            async with lock:
-                if self._shutdown or task.status != TaskStatus.PENDING:
-                    return
-                if self._expire_before_start(task):
-                    return
-                validate_task_llm_config(task.config)
-                self._mark_running(task)
-                return await asyncio.wait_for(unlocked(task), timeout=task.timeout)
+    async def _run_locked(self, task: ResearchTask, worker_func, started):
+        """真正执行研究的独立任务。
 
+        它单独持有 worker 的环境/执行锁；队列 observer 的超时或取消不会
+        取消它。这样 requests/retriever/scraper 所在的同步 to_thread 仍在
+        运行时，锁和 os.environ 都不会被提前释放/恢复。
+        """
+        try:
+            owner = getattr(worker_func, "__self__", None)
+            lock = getattr(owner, "_execution_lock", None)
+            unlocked = getattr(owner, "execute_unlocked", None)
+            if lock is not None and unlocked is not None:
+                async with lock:
+                    return await self._run_after_lock(
+                        task, worker_func, unlocked, started
+                    )
+            return await self._run_after_lock(task, worker_func, None, started)
+        finally:
+            # “已开始”也包含在拿锁/校验阶段就结束，避免 observer 空等。
+            if not started.done():
+                started.set_result(True)
+
+    async def _run_after_lock(self, task, worker_func, unlocked, started):
         if self._shutdown or task.status != TaskStatus.PENDING:
             return
         if self._expire_before_start(task):
             return
+        validate_task_llm_config(task.config)
         self._mark_running(task)
-        return await asyncio.wait_for(worker_func(task), timeout=task.timeout)
+        if not started.done():
+            started.set_result(True)
+        if float(task.timeout or 0) <= 0:
+            # 已获得锁但尚未开始研究；无需再启动一个必然立即超时的协程。
+            raise asyncio.TimeoutError("Task execution timeout")
+        if unlocked is not None:
+            return await unlocked(task)
+        return await worker_func(task)
+
+    def _mark_execution_timeout(self, task: ResearchTask):
+        if task.status != TaskStatus.RUNNING:
+            return
+        task.status = TaskStatus.TIMEOUT
+        task.error = "Task execution timeout"
+        task.stage = "timeout"
+        if task.completed_at is None:
+            task.completed_at = time.time()
+        self._cancel_queue_timer(task.task_id)
+
+    def _mark_observer_cancelled(self, task: ResearchTask):
+        if task.status == TaskStatus.PENDING:
+            task.status = TaskStatus.CANCELLED
+            task.error = "Task was cancelled"
+        elif task.status == TaskStatus.RUNNING:
+            task.status = TaskStatus.CANCELLED
+            task.error = "Task was cancelled"
+            task.stage = "cancelled"
+        if task.status == TaskStatus.CANCELLED:
+            if task.completed_at is None:
+                task.completed_at = time.time()
+            self._cancel_queue_timer(task.task_id)
+
+    @staticmethod
+    def _consume_actual_exception(actual: asyncio.Task):
+        if not actual.done():
+            return
+        try:
+            actual.exception()
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    def _apply_actual_outcome(self, task: ResearchTask, actual: asyncio.Task):
+        """仅在任务尚无终态时把底层执行结果写回；超时/取消状态不可覆盖。"""
+        try:
+            result = actual.result()
+        except asyncio.TimeoutError:
+            self._mark_execution_timeout(task)
+            return
+        except asyncio.CancelledError:
+            self._mark_observer_cancelled(task)
+            return
+        except Exception as exc:
+            if task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+                task.status = TaskStatus.FAILED
+                task.error = str(exc)
+                task.stage = "failed"
+            return
+        if task.status == TaskStatus.RUNNING:
+            task.result = result
+            task.status = TaskStatus.COMPLETED
+            task.stage = "completed"
+        elif task.status == TaskStatus.PENDING and self._shutdown:
+            task.status = TaskStatus.CANCELLED
+            task.error = "Task was cancelled"
+
+    async def _wait_actual_completion(self, actual: asyncio.Task):
+        """等待底层任务真正结束；observer 再次被取消也不会取消 actual。"""
+        while not actual.done():
+            try:
+                await asyncio.shield(actual)
+            except asyncio.CancelledError:
+                # 取消的是 observer 的等待，不是受 shield 保护的 actual。
+                # 必须继续等待，否则信号量会在同步线程仍运行时释放。
+                continue
+            except Exception:
+                break
+        self._consume_actual_exception(actual)
 
     async def _expire_queued_task(self, task_id: str):
         """排队/等待执行锁截止；此时尚未开始研究，不能记为 running timeout。"""
@@ -315,6 +408,8 @@ class TaskQueue:
                 return
             runner = self._running.get(task_id)
             if runner is not None and not runner.done():
+                # 仅可能正在等执行锁/启动前校验；observer 退出后 actual 会
+                # 因 task 已不是 PENDING 而不开始研究。
                 runner.cancel()
         except asyncio.CancelledError:
             raise
@@ -337,34 +432,65 @@ class TaskQueue:
         timer.add_done_callback(_on_timer_done)
 
     async def _execute_task(self, task: ResearchTask, worker_func):
-        """执行单个任务（信号量槽位由 start_worker 预留）。"""
+        """observer：管理超时/取消状态，并等待底层执行真正退出。
+
+        信号量槽位只在本函数 finally 释放，因此超时/取消后、同步线程
+        仍未结束时，start_worker 不会领取下一任务。
+        """
+        actual = None
         try:
             if self._shutdown or task.status != TaskStatus.PENDING:
                 return
 
+            started = asyncio.get_running_loop().create_future()
+            actual = asyncio.create_task(
+                self._run_locked(task, worker_func, started)
+            )
+
+            # 等执行锁不算研究超时；队列 deadline 仍由排队定时器/锁前检查负责。
+            while not started.done():
+                try:
+                    await asyncio.shield(started)
+                except asyncio.CancelledError:
+                    # 若已开始，走下方“取消后继续等 actual”的统一路径；
+                    # 若尚未开始，取消 observer 并放弃等待锁。
+                    self._mark_observer_cancelled(task)
+                    if not started.done():
+                        raise
+
+            if task.status != TaskStatus.RUNNING:
+                # 锁前被 queue_timeout/cancel/shutdown 终止；actual 会因
+                # 状态检查直接返回，不接触 researcher。若 actual 是在锁前
+                # 校验（如凭据策略）失败，则把 PENDING 落为 FAILED。
+                await self._wait_actual_completion(actual)
+                self._apply_actual_outcome(task, actual)
+                return
+
+            timeout = float(task.timeout or 0)
             try:
-                result = await self._run_with_timeout(task, worker_func)
-                if task.status == TaskStatus.PENDING:
-                    return
-                if task.status == TaskStatus.RUNNING:
-                    task.result = result
-                    task.status = TaskStatus.COMPLETED
+                if timeout > 0:
+                    await asyncio.wait_for(asyncio.shield(actual), timeout=timeout)
+                else:
+                    await asyncio.shield(actual)
             except asyncio.TimeoutError:
-                if task.status == TaskStatus.RUNNING:
-                    task.status = TaskStatus.TIMEOUT
-                    task.error = "Task execution timeout"
+                # 只标记 timeout；wait_for 取消的是 shield 外层，actual 仍运行。
+                self._mark_execution_timeout(task)
             except asyncio.CancelledError:
-                if task.status == TaskStatus.PENDING:
-                    task.status = TaskStatus.CANCELLED
-                    task.error = "Task was cancelled"
-                elif task.status == TaskStatus.RUNNING:
-                    task.status = TaskStatus.CANCELLED
-                    task.error = "Task was cancelled"
-                # queue_timeout 已由排队定时器写明原因，保留原状态。
-            except Exception as e:
-                if task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
-                    task.status = TaskStatus.FAILED
-                    task.error = str(e)
+                self._mark_observer_cancelled(task)
+                # 不 re-raise：继续等待 actual，finally 才能安全释放槽位。
+            except Exception:
+                # 异常由下方 actual.result() 统一落盘。
+                pass
+
+            # 无论超时、取消还是正常结束，都必须等底层协程/线程真正退出。
+            await self._wait_actual_completion(actual)
+            self._apply_actual_outcome(task, actual)
+        except asyncio.CancelledError:
+            # 仅可能发生在“尚未开始/锁前取消”路径；若 actual 已创建，
+            # 仍尽力等待它结束，避免它之后拿到锁与下一任务重叠。
+            if actual is not None and not actual.done():
+                await self._wait_actual_completion(actual)
+            raise
         finally:
             self._running.pop(task.task_id, None)
             self._finalize(task)

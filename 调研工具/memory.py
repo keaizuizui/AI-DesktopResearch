@@ -423,36 +423,67 @@ class HybridMemoryStore:
         self.add_fast(list(results or []))
 
     def search(self, query: str, top_k: int = 10, vector_weight: float = 0.7) -> List[Dict]:
-        vec_results = self.vector_store.search(query, top_k=top_k * 2)
-        bm25_results = self.bm25_store.search(query, top_k=top_k * 2)
+        if top_k <= 0:
+            return []
+        top_k = int(top_k)
+        tombstoned = getattr(self, "_tombstoned_ids", set())
 
-        fused = {}
-        for item in vec_results:
-            key = item["meta"].get("url", "") + item["meta"].get("title", "")
-            if not key:
-                key = hash(item["text"])
-            fused[key] = {
-                "score": item["score"] * vector_weight,
-                "text": item["text"],
-                "meta": item["meta"],
-            }
+        def _active(item):
+            return self._meta_material_id(item.get("meta", {})) not in tombstoned
 
-        for item in bm25_results:
-            key = item["meta"].get("url", "") + item["meta"].get("title", "")
-            if not key:
-                key = hash(item["text"])
-            if key in fused:
-                fused[key]["score"] += item["score"] * (1 - vector_weight)
-            else:
+        def _fuse(vec_results, bm25_results):
+            fused = {}
+            for item in vec_results:
+                key = item["meta"].get("url", "") + item["meta"].get("title", "")
+                if not key:
+                    key = hash(item["text"])
                 fused[key] = {
-                    "score": item["score"] * (1 - vector_weight),
+                    "score": item["score"] * vector_weight,
                     "text": item["text"],
                     "meta": item["meta"],
                 }
 
-        tombstoned = getattr(self, "_tombstoned_ids", set())
-        items = [item for item in fused.values()
-                 if self._meta_material_id(item.get("meta", {})) not in tombstoned]
+            for item in bm25_results:
+                key = item["meta"].get("url", "") + item["meta"].get("title", "")
+                if not key:
+                    key = hash(item["text"])
+                if key in fused:
+                    fused[key]["score"] += item["score"] * (1 - vector_weight)
+                else:
+                    fused[key] = {
+                        "score": item["score"] * (1 - vector_weight),
+                        "text": item["text"],
+                        "meta": item["meta"],
+                    }
+            return fused
+
+        # 存储接口不支持按 material_id 过滤，因此逐步扩大候选窗口，直到
+        # 融合后有足够 active 结果或确认底层候选已耗尽。不能只取 top_k*2
+        # 后过滤，否则前几条墓碑会挤掉后面的有效素材。
+        candidate_k = top_k * 2
+        all_active = []
+        previous_keys = None
+        while True:
+            vec_results = self.vector_store.search(query, top_k=candidate_k) or []
+            bm25_results = self.bm25_store.search(query, top_k=candidate_k) or []
+            fused = _fuse(vec_results, bm25_results)
+            all_active = [item for item in fused.values() if _active(item)]
+            if len(all_active) >= top_k:
+                break
+
+            # 两路返回数量都未达到请求窗口，说明已无更多候选。
+            if len(vec_results) < candidate_k and len(bm25_results) < candidate_k:
+                break
+            # 某个实现忽略 top_k 时，候选集合不再增长也应终止。
+            fused_keys = set(fused)
+            if fused_keys == previous_keys:
+                break
+            previous_keys = fused_keys
+            candidate_k *= 2
+            if candidate_k > 100000:
+                break
+
+        items = all_active
         if not items:
             return []
         max_score = max(i["score"] for i in items)

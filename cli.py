@@ -294,6 +294,8 @@ def run_single(task: str, cfg: dict, deliver: bool = True) -> dict:
         search_budget=run_cfg.get("max_search_budget"),
         search_budget_explicit=budget_explicit,
     )
+    # 在 run 前显式声明；构造后赋值也兼容保留旧构造签名的 bot/测试替身。
+    bot.delivery_required = deliver
     try:
         asyncio.run(bot.run(task))
     except Exception as exc:
@@ -312,6 +314,18 @@ def run_single(task: str, cfg: dict, deliver: bool = True) -> dict:
     metrics["report_title"] = getattr(bot, "report_title", "")
     metrics["run_completed"] = True
     metrics["report_delivered"] = False if deliver else None
+    if not deliver:
+        # --no-deliver 明确只要求引擎完成；即使恢复的是待 Word 交付任务，
+        # 也不能在状态库中留下虚假的未完成项。
+        complete_without_delivery = getattr(
+            bot, "mark_engine_completed_without_delivery", None)
+        if callable(complete_without_delivery):
+            complete_without_delivery()
+        else:
+            store = getattr(bot, "_state_store", None)
+            complete = getattr(store, "complete", None)
+            if callable(complete):
+                complete()
     if deliver:
         try:
             compiler = DeliverableCompiler(run_cfg["output_dir"], run_cfg, bot.llm)

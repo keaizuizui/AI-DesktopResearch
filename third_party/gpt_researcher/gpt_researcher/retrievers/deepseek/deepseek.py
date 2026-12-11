@@ -17,11 +17,14 @@ class DeepSeekSearch:
     def __init__(self, query, query_domains=None):
         self.query = query
         self.query_domains = query_domains or None
-        self.api_key = (
-            os.environ.get("DEEPSEEK_API_KEY")
-            or os.environ.get("LLM_API_KEY")
-            or os.environ.get("OPENAI_API_KEY", "")
-        )
+        # 搜索凭据默认只取 DEEPSEEK_API_KEY。尤其不能回退 OPENAI_API_KEY：
+        # 服务执行任务时该变量可能是任务自带的第三方 LLM Key。
+        self.api_key = os.environ.get("DEEPSEEK_API_KEY", "")
+        if not self.api_key and os.environ.get(
+            "GPTR_DEEPSEEK_FALLBACK_TO_LLM", "0"
+        ).strip().lower() in ("1", "true", "yes", "on"):
+            # 仅兼容显式启用的旧式全局 LLM_API_KEY；仍不读取 OPENAI_API_KEY。
+            self.api_key = os.environ.get("LLM_API_KEY", "")
         self.endpoint = os.environ.get(
             "DEEPSEEK_SEARCH_ENDPOINT",
             "https://api.deepseek.com/v1/tools/search",

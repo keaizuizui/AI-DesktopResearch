@@ -45,6 +45,9 @@ gptr = [
     "langchain-classic>=0.1",
     "langchain-text-splitters>=0.3",
     "langchain-openai>=0.2",
+    # 默认 EMBEDDING=ollama:<model>，Memory 构造时需要该 provider 包；
+    # 仅实例化客户端，不要求本机 Ollama 服务在研究开始前可用。
+    "langchain-ollama>=0.2",
     "arxiv>=2.1",
     "pdfplumber>=0.11",
     "psutil>=5.9",

@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import threading
 import unicodedata
 from dataclasses import asdict
@@ -23,6 +22,38 @@ from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+# v2：保留 +/-、小数点、货币/数学符号及所有 Unicode 文字；旧磁盘条目
+# 的 normalized_query 由旧算法生成，不能直接当作当前键使用。
+CACHE_KEY_VERSION = 2
+
+
+def normalize_query(query: str) -> str:
+    """统一查询身份：归一大小写、空白与句读，保留语义字符。
+
+    所有 Unicode 字母/数字均保留（例如日文），数学/货币符号以及小数点、
+    连字符、百分号等可能改变数值含义的标点也保留。归一后为空时使用原始
+    文本作为身份，避免纯标点/空查询碰撞。
+    """
+    original = unicodedata.normalize("NFKC", str(query or "")).lower().strip()
+    # 只丢弃明确的句末/分隔标点；其余标点（#、&、%、+、-、小数点、
+    # 斜杠、引号、括号等）可能属于型号、技术名、精确匹配或数值口径。
+    formatting_marks = set("，。！？!?；;、…")
+    kept = []
+    for index, char in enumerate(original):
+        if char.isspace() or char in formatting_marks:
+            continue
+        if char == ",":
+            previous = original[index - 1] if index else ""
+            following = original[index + 1] if index + 1 < len(original) else ""
+            # 普通中文/英文逗号是分隔符；数字间逗号可能是千分位/小数口径。
+            if not (previous.isdigit() and following.isdigit()):
+                continue
+        kept.append(char)
+    normalized = "".join(kept)
+    if normalized:
+        return normalized
+    return f"\x1eraw:{original}" if original else "\x1eempty"
+
 
 @dataclass
 class CacheEntry:
@@ -32,6 +63,7 @@ class CacheEntry:
     results: List[Dict]
     cached_at: str
     hit_count: int = 0
+    context_key: str = ""
 
 
 class SearchCache:
@@ -77,17 +109,27 @@ class SearchCache:
         except (TypeError, ValueError):
             return repr(sorted(context.items(), key=lambda item: str(item[0])))
 
-    def _cache_key(self, query: str, context: Optional[Dict] = None) -> str:
+    def _cache_key(self, query: str, context: Optional[Dict] = None,
+                   context_key: Optional[str] = None) -> str:
         normalized = self._normalize(query)
-        context_key = self._context_key(context)
+        if context_key is None:
+            context_key = self._context_key(context)
         if not context_key:
             return normalized
         return f"{normalized}\x1f{context_key}"
 
+    def _versioned_key(self, query: str, context: Optional[Dict] = None,
+                       context_key: Optional[str] = None) -> str:
+        """当前算法的磁盘/内存键；版本前缀隔离未来的算法变更。"""
+        return (
+            f"v{CACHE_KEY_VERSION}\x1f"
+            f"{self._cache_key(query, context, context_key)}"
+        )
+
     def get(self, query: str, context: Optional[Dict] = None) -> Optional[List[Dict]]:
         if not self.enabled:
             return None
-        normalized = self._cache_key(query, context)
+        normalized = self._versioned_key(query, context)
         with self._lock:
             entry = self._cache.get(normalized)
             if entry:
@@ -104,7 +146,8 @@ class SearchCache:
     def set(self, query: str, results: List[Dict], context: Optional[Dict] = None):
         if not self.enabled or not results:
             return
-        normalized = self._cache_key(query, context)
+        context_key = self._context_key(context)
+        normalized = self._versioned_key(query, context_key=context_key)
         with self._lock:
             if len(self._cache) >= self.max_items:
                 self._evict_oldest()
@@ -113,6 +156,7 @@ class SearchCache:
                 normalized_query=normalized,
                 results=results,
                 cached_at=datetime.now().isoformat(),
+                context_key=context_key,
             )
             if self._cache_dir:
                 # 锁内生成一致快照；_save_to_disk 负责临时文件 + os.replace。
@@ -141,19 +185,8 @@ class SearchCache:
                 f.unlink()
 
     def _normalize(self, query: str) -> str:
-        """
-        查询归一化（用于缓存键匹配）。
-
-        只做大小写、空白和标点归一。预测/现状/前景/历史/同比/环比、
-        年份、季度和日期都可能改变结果，保守保留，避免错误合并。
-        """
-        original = unicodedata.normalize("NFKC", str(query or "")).lower().strip()
-        # 只去除空白和标点，不删除任何中文、字母或数字。
-        q = re.sub(r"[^\u4e00-\u9fa5a-z0-9]", "", original)
-        if q:
-            return q
-        # 归一化后为空时保留原始查询身份，避免所有无意义查询共用一个空键。
-        return f"\x1eraw:{original}" if original else "\x1eempty"
+        """查询归一化；与调研工具 config.normalize_query 保持同一规则。"""
+        return normalize_query(query)
 
     def _evict_oldest(self):
         if not self._cache:
@@ -165,7 +198,11 @@ class SearchCache:
         if not self._cache_dir:
             return
         try:
-            data = {"saved_at": datetime.now().isoformat(), "entries": [asdict(e) for e in self._cache.values()]}
+            data = {
+                "saved_at": datetime.now().isoformat(),
+                "key_version": CACHE_KEY_VERSION,
+                "entries": [asdict(e) for e in self._cache.values()],
+            }
             cache_file = self._cache_dir / "search_cache.json"
             tmp_file = self._cache_dir / "search_cache.json.tmp"
             with open(tmp_file, "w", encoding="utf-8") as f:
@@ -184,9 +221,20 @@ class SearchCache:
             if not f.exists():
                 return
             data = json.loads(f.read_text(encoding="utf-8"))
+            # 无版本号的 v1 文件一律不载入：旧 normalized_query 可能已吞掉
+            # 符号/小数/非中文，无法可靠判断其真实查询上下文。
+            if data.get("key_version") != CACHE_KEY_VERSION:
+                logger.info("[SearchCache] 忽略旧版本/无版本缓存文件")
+                return
             for e_data in data.get("entries", []):
                 entry = CacheEntry(**e_data)
+                expected_key = self._versioned_key(
+                    entry.query, context_key=entry.context_key
+                )
+                if entry.normalized_query != expected_key:
+                    logger.warning("[SearchCache] 忽略键身份不一致的缓存条目")
+                    continue
                 if datetime.now() - datetime.fromisoformat(entry.cached_at) < self.ttl:
-                    self._cache[entry.normalized_query] = entry
+                    self._cache[expected_key] = entry
         except Exception as e:
             logger.warning(f"[SearchCache] 加载失败: {e}")

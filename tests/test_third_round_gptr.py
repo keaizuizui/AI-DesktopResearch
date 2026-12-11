@@ -331,14 +331,24 @@ def test_reload_rebuilds_from_startup_snapshot(monkeypatch, tmp_path):
     assert "LLM_BASE_URL" not in os.environ
 
 
-def test_global_search_key_falls_back_to_llm_only_when_unset(monkeypatch):
+def test_global_search_key_falls_back_to_llm_only_with_explicit_switch(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "global-llm")
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.delenv("GPTR_DEEPSEEK_FALLBACK_TO_LLM", raising=False)
     config.reset()
 
     config.from_env()
 
+    # 安全默认：全局 LLM Key 不得隐式成为搜索凭据。
+    assert config.search.deepseek_api_key == ""
+
+    monkeypatch.setenv("GPTR_DEEPSEEK_FALLBACK_TO_LLM", "1")
+    config.from_env()
     assert config.search.deepseek_api_key == "global-llm"
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "explicit-search")
+    config.from_env()
+    assert config.search.deepseek_api_key == "explicit-search"
 
 
 def test_reload_preserves_embedding_probe_disabled_state(monkeypatch):

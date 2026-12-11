@@ -674,15 +674,29 @@ def _numbers_match(claim_value: str, material_text: str) -> bool:
     return _numbers_match_tokens(claim_value, _extract_number_tokens(material_text))
 
 
+# 提取与数值比对共用同一套分类器单位，避免新增币种/数量单位后漏登记。
+_CURRENCY_UNIT_RE = "|".join(
+    sorted(_CURRENCY_SIGNATURES, key=len, reverse=True)
+)
+_QUANTITY_UNIT_RE = "|".join(
+    sorted(_QUANTITY_SIGNATURES, key=len, reverse=True)
+)
+_COVERED_METRIC_UNIT_RE = "|".join(
+    f"(?:{unit})" for unit in (
+        _CURRENCY_UNIT_RE, _QUANTITY_UNIT_RE, "年",
+    )
+)
+
 _GENERIC_METRIC_PATTERNS = [
-    # 金额（含亿/万/千与常见货币）
-    r'(?:约|近|超过|不足|超|突破|达到)?\s*\d+(?:\.\d+)?\s*(?:亿|万|千)?\s*(?:元|美元|人民币|港元)',
+    # 金额（含亿/万/千与分类器支持的常见货币）
+    rf'(?:约|近|超过|不足|超|突破|达到)?\s*\d+(?:\.\d+)?\s*'
+    rf'(?:亿|万|千)?\s*(?:{_CURRENCY_UNIT_RE})',
     # 省略“元”的量级金额：9999亿 / 50万（排除年份和其他已被覆盖的单位）
-    r'\d+(?:\.\d+)?\s*(?:亿|万|千)(?!\s*(?:年|元|美元|人民币|港元|家|人|个|台|店|门店|所|例|项|倍|小时|天|个月|岁))',
+    rf'\d+(?:\.\d+)?\s*(?:亿|万|千)(?!\s*(?:{_COVERED_METRIC_UNIT_RE}))',
     # 百分比与百分比区间
     r'\d+(?:\.\d+)?\s*%\s*(?:[-~～至—–]\s*\d+(?:\.\d+)?\s*%)?',
     # 数量、门店、人群、时长（长单位放前面，避免“个月/家门店”被截断）
-    r'\d+(?:\.\d+)?\s*(?:亿|万|千)?\s*(?:家门店|个月|门店|小时|家|人|个|台|店|所|例|项|倍|天|岁)',
+    rf'(?<!第)\d+(?:\.\d+)?\s*(?:亿|万|千)?\s*(?:{_QUANTITY_UNIT_RE})',
     # 排名
     r'第\s*\d+\s*[名位]',
 ]
@@ -781,28 +795,8 @@ def _claim_anchor_span(sentence: str, claim_value: str):
     return None
 
 
-def _citation_indices_for_claim(sentence: str, claim_value: str = "") -> List:
-    """返回当前事实附近的一组相邻引用编号。
-
-    不传 claim_value 时保留旧行为：取句子中的第一个编号。传入后，只在
-    当前数值所在的逗号/句号片段内选择距离最近的相邻引用组，避免把句首
-    或前一事实的编号绑定给后一个数值。
-    """
-    text = sentence or ""
-    matches = list(_CITATION_RE.finditer(text))
-    if not matches:
-        return []
-    if not claim_value:
-        raw = matches[0].group(1)
-        return [raw if raw.startswith("mat_") else int(raw)]
-
-    anchor = _claim_anchor_span(text, claim_value)
-    if anchor is None:
-        # 无法定位时维持旧的兼容行为，不凭空丢弃原有引用。
-        raw = matches[0].group(1)
-        return [raw if raw.startswith("mat_") else int(raw)]
-    anchor_start, anchor_end = anchor
-
+def _claim_clause_bounds(text: str, anchor_start: int, anchor_end: int):
+    """返回声明锚点所在事实片段的起点、终点及前一片段起点。"""
     clause_start = 0
     previous_clause_start = 0
     for boundary in _FACT_BOUNDARY_RE.finditer(text[:anchor_start]):
@@ -812,6 +806,39 @@ def _citation_indices_for_claim(sentence: str, claim_value: str = "") -> List:
     boundary_after = _FACT_BOUNDARY_RE.search(text[anchor_end:])
     if boundary_after:
         clause_end = anchor_end + boundary_after.start()
+    return previous_clause_start, clause_start, clause_end
+
+
+def _citation_indices_for_claim(
+    sentence: str,
+    claim_value: str = "",
+    anchor_span: tuple = None,
+) -> List:
+    """返回当前事实附近的一组相邻引用编号。
+
+    不传 claim_value 时保留旧行为：取句子中的第一个编号。传入后，只在
+    当前数值所在的逗号/句号片段内选择距离最近的相邻引用组，避免把句首
+    或前一事实的编号绑定给后一个数值。anchor_span 供提取流程区分同值的
+    多个出现位置，避免总定位到第一个数值。
+    """
+    text = sentence or ""
+    matches = list(_CITATION_RE.finditer(text))
+    if not matches:
+        return []
+    if not claim_value and anchor_span is None:
+        raw = matches[0].group(1)
+        return [raw if raw.startswith("mat_") else int(raw)]
+
+    anchor = anchor_span or _claim_anchor_span(text, claim_value)
+    if anchor is None:
+        # 无法定位时维持旧的兼容行为，不凭空丢弃原有引用。
+        raw = matches[0].group(1)
+        return [raw if raw.startswith("mat_") else int(raw)]
+    anchor_start, anchor_end = anchor
+
+    previous_clause_start, clause_start, clause_end = _claim_clause_bounds(
+        text, anchor_start, anchor_end
+    )
 
     local = [m for m in matches
              if m.start() >= clause_start and m.end() <= clause_end]
@@ -899,11 +926,16 @@ def extract_claims_from_llm(
 
     claims: List[Claim] = []
     seen = set()
+    body_values = set()
 
     _token_cache: Dict[int, List[tuple]] = {}
 
-    def _register(field: str, value: str, claim_type: ClaimType, sentence: str, origin: str):
-        indices = _citation_indices_for_claim(sentence, value)
+    def _register(field: str, value: str, claim_type: ClaimType, sentence: str,
+                  origin: str, anchor_span: tuple = None, indices: List = None):
+        if indices is None:
+            indices = _citation_indices_for_claim(
+                sentence, value, anchor_span=anchor_span
+            )
         resolved = [_citation_source_at_index(idx, materials or []) for idx in indices]
         valid = [item for item in resolved
                  if item[0] and item[1] and not any(marker in item[1] for marker in
@@ -1001,19 +1033,68 @@ def extract_claims_from_llm(
             break
         if not sentence.strip():
             continue
-        clean = _CITATION_RE.sub("", sentence)
+        # 记录清理后字符在原句中的位置，确保同值的不同出现位置不会都
+        # 定位到第一个数字，也能分别取得各自相邻的引用组。
+        clean_parts = []
+        clean_positions = []
+        cursor = 0
+        for citation_match in _CITATION_RE.finditer(sentence):
+            clean_parts.append(sentence[cursor:citation_match.start()])
+            clean_positions.extend(range(cursor, citation_match.start()))
+            cursor = citation_match.end()
+        clean_parts.append(sentence[cursor:])
+        clean_positions.extend(range(cursor, len(sentence)))
+        clean = "".join(clean_parts)
+        accepted_spans = []
+
         for pattern in _GENERIC_METRIC_PATTERNS:
-            for match in re.findall(pattern, clean):
+            for match in re.finditer(pattern, clean):
                 if len(claims) >= max_claims:
                     break
-                value = match.strip()
-                if not value or value in seen:
+                raw_value = match.group(0)
+                value = raw_value.strip()
+                if not value:
                     continue
                 if re.fullmatch(r'20\d{2}\s*年?', value):
                     continue
-                seen.add(value)
+                leading = len(raw_value) - len(raw_value.lstrip())
+                trailing = len(raw_value) - len(raw_value.rstrip())
+                clean_start = match.start() + leading
+                clean_end = match.end() - trailing
+                if clean_start >= len(clean_positions) or clean_end <= clean_start:
+                    continue
+                # “第20名/第 20 位”由排名模式整体提取，数量模式不要再
+                # 从数字尾部截出“0名”或重复的“20名”。
+                if (re.search(r"[名位]$", value)
+                        and re.search(r"第\s*\d*(?:\.\d+)?\s*$",
+                                      clean[:clean_start])):
+                    continue
+                # 同一数字的长单位优先（如“20人民币”不能再生成“20人”），
+                # 但逗号分隔的不同事实即使相邻也仍可分别提取。
+                if any(start <= clean_start and clean_end <= end
+                       and (start, end) != (clean_start, clean_end)
+                       for start, end in accepted_spans):
+                    continue
+                anchor_span = (
+                    clean_positions[clean_start],
+                    clean_positions[clean_end - 1] + 1,
+                )
+                _, clause_start, _ = _claim_clause_bounds(sentence, *anchor_span)
+                fact_anchor = sentence[clause_start:anchor_span[0]]
+                indices = _citation_indices_for_claim(
+                    sentence, value, anchor_span=anchor_span
+                )
+                # 同一句/事实锚点、同值、同引用组的重复匹配才去重；
+                # 不同事实中的相同数值必须分别登记并暴露各自非法引用。
+                dedup_key = (sentence, fact_anchor, value, tuple(indices))
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                body_values.add(value)
+                accepted_spans.append((clean_start, clean_end))
                 _register(f"report_metric:{writer}:{len(claims)}", value,
-                          ClaimType.METRIC, sentence, "text")
+                          ClaimType.METRIC, sentence, "text",
+                          anchor_span=anchor_span, indices=indices)
             if len(claims) >= max_claims:
                 break
 
@@ -1029,7 +1110,7 @@ def extract_claims_from_llm(
                     if not sval or len(sval) > 200:
                         continue
                     field = f"report_field:{writer}:{key}"
-                    if field in seen or sval in seen:
+                    if field in seen or sval in seen or sval in body_values:
                         continue
                     seen.add(field)
                     seen.add(sval)

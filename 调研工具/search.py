@@ -821,6 +821,35 @@ class GPTRResearcherAdapter:
             for r in all_res
         ])
 
+    @staticmethod
+    async def _cancel_unfinished_parallel_tasks(client, task_ids, results_map):
+        """best-effort 取消未进入终态的并行任务，避免等待结束后留下孤儿。
+
+        已完成/失败/超时/取消（results_map 中包括 None）的任务不再发 DELETE。
+        单个取消最多等待 3 秒，任何取消异常都不得覆盖主流程结果或原始异常。
+        """
+        unfinished = [tid for tid in task_ids if tid not in results_map]
+        if not unfinished:
+            return
+
+        async def cancel_one(tid):
+            try:
+                await asyncio.wait_for(client.cancel(tid), timeout=3)
+                logger.info(f"[GPTR并行] 已请求取消未完成任务: {tid}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.debug(f"[GPTR并行] 取消任务失败（忽略）: {tid}: {e}")
+
+        try:
+            await asyncio.gather(
+                *(cancel_one(tid) for tid in unfinished),
+                return_exceptions=True,
+            )
+        except asyncio.CancelledError:
+            logger.warning("[GPTR并行] 调用方取消中断了远端任务取消等待")
+            raise
+
     async def conduct_research_parallel(self, plan_text: str, refined_task: str,
                                          max_queries: int = 3) -> str:
         """并行GPTR搜索——基于Plan方向拆分子查询，并行提交，合并结果。
@@ -867,19 +896,26 @@ class GPTRResearcherAdapter:
         # 阶段1: 异步提交所有任务（只提交不等待）
         task_timeout = int(self.cfg.get("gptr_task_timeout", 600))
         task_ids = []
-        for q in sub_queries:
-            try:
-                tid = await client.submit_async(
-                    query=q[:400],
-                    report_type=self.cfg.get("report_type", "research_report"),
-                    tone=self.cfg.get("report_tone", "Objective"),
-                    config=self._gptr_request_config(),
-                    timeout=task_timeout,
-                )
-                task_ids.append(tid)
-                logger.info(f"[GPTR并行] 子查询已提交: {tid}")
-            except Exception as e:
-                logger.warning(f"[GPTR并行] 提交失败（已跳过）: {e}")
+        try:
+            for q in sub_queries:
+                try:
+                    tid = await client.submit_async(
+                        query=q[:400],
+                        report_type=self.cfg.get("report_type", "research_report"),
+                        tone=self.cfg.get("report_tone", "Objective"),
+                        config=self._gptr_request_config(),
+                        timeout=task_timeout,
+                    )
+                    task_ids.append(tid)
+                    logger.info(f"[GPTR并行] 子查询已提交: {tid}")
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"[GPTR并行] 提交失败（已跳过）: {e}")
+        except BaseException:
+            # 提交阶段被取消/出现非普通异常时，已创建的任务同样不能遗留。
+            await self._cancel_unfinished_parallel_tasks(client, task_ids, {})
+            raise
 
         if not task_ids:
             logger.warning("[GPTR并行] 所有子查询提交均失败，降级到DeepSeek搜索")
@@ -891,24 +927,38 @@ class GPTRResearcherAdapter:
         elapsed = 0
         results_map = {}  # task_id -> result
 
-        while elapsed < max_wait and len(results_map) < len(task_ids):
-            await asyncio.sleep(poll_interval)
-            elapsed += poll_interval
+        try:
+            while elapsed < max_wait and len(results_map) < len(task_ids):
+                await asyncio.sleep(poll_interval)
+                elapsed += poll_interval
 
-            for tid in task_ids:
-                if tid in results_map:
-                    continue
-                try:
-                    status = await client.get_status(tid)
-                    if status.get("status") == "completed":
-                        results_map[tid] = _repair_mojibake(status.get("result", ""))
-                        logger.info(f"[GPTR并行] 子查询完成: {tid} ({elapsed}s)")
-                    elif status.get("status") in ("failed", "timeout", "cancelled"):
-                        error = status.get("error", "未知错误")
-                        logger.warning(f"[GPTR并行] 子查询失败: {tid}, 原因: {error}")
-                        results_map[tid] = None  # 标记为失败
-                except Exception as e:
-                    logger.debug(f"[GPTR并行] 轮询异常: {tid}: {e}")
+                for tid in task_ids:
+                    if tid in results_map:
+                        continue
+                    try:
+                        status = await client.get_status(tid)
+                        remote_status = status.get("status")
+                        if remote_status == "completed":
+                            results_map[tid] = _repair_mojibake(status.get("result", ""))
+                            logger.info(f"[GPTR并行] 子查询完成: {tid} ({elapsed}s)")
+                        elif remote_status in (
+                            "failed", "timeout", "queue_timeout", "cancelled"
+                        ):
+                            error = status.get("error", "未知错误")
+                            logger.warning(
+                                f"[GPTR并行] 子查询终态失败: {tid}, "
+                                f"状态: {remote_status}, 原因: {error}"
+                            )
+                            results_map[tid] = None  # 标记为失败/已终态
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.debug(f"[GPTR并行] 轮询异常: {tid}: {e}")
+        finally:
+            # 正常收齐、等待超时、轮询异常或调用方取消都必须清理未终态任务。
+            await self._cancel_unfinished_parallel_tasks(
+                client, task_ids, results_map
+            )
 
         # 收集成功结果
         valid_results = [r for r in results_map.values() if r and len(r.strip()) > 50]
@@ -1072,8 +1122,9 @@ class SearchManager:
         if self.cost_callback:
             try:
                 self.cost_callback(num_calls)
-            except (TypeError, ValueError) as e:
-                # 回调函数调用失败，记录日志但不中断搜索
+            except Exception as e:
+                # 成本统计是旁路：任意回调异常都不得中断已预留的真实搜索，
+                # 也不能让调用方误以为请求未发出而重试/重复预留。
                 logger.warning(f"[成本回调失败] {e}")
 
     def should_skip(self, query: str) -> bool:

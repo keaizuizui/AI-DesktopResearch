@@ -848,6 +848,8 @@ class ResearchGUI:
                 search_budget=self.config.get("max_search_budget"),
                 search_budget_explicit=True,
             )
+            # 在 run 前声明 GUI 必然编译 Word；构造后赋值兼容旧 bot 签名。
+            self.bot.delivery_required = True
             asyncio.run(self.bot.run())
             if not self._chapters_md and getattr(self.bot, "chapters_md", None):
                 self._chapters_md = self.bot.chapters_md
@@ -941,7 +943,9 @@ class ResearchGUI:
                     or getattr(bot, "_engine_output_completed", False)
                     or (getattr(bot, "chapters_md", None)
                         and getattr(bot, "_state_store", None)
-                        and bot._state_store.is_stage_done("output"))):
+                        and (bot._state_store.is_stage_done("output")
+                             or (bot._state_store.data.get("status") == "running"
+                                 and bot._state_store.data.get("current_stage") == "output")))):
                 if hasattr(bot, "mark_output_failed"):
                     bot.mark_output_failed(e)
                 elif getattr(bot, "_state_store", None):

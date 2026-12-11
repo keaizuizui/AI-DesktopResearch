@@ -194,12 +194,19 @@ class ResearchState:
 
 
 class FusionResearchBot:
+    # 兼容绕过 __init__ 的测试/恢复替身；正常实例由构造参数显式覆盖。
+    delivery_required = False
+
     def __init__(self, cfg: dict, gui=None, route: str = "deepseek_standard",
                  clarify_callback=None,  # 澄清自动回答回调
                  on_first_batch_done=None,  # 第一轮搜索完成回调
-                 search_budget=None, search_budget_explicit=None):
+                 search_budget=None, search_budget_explicit=None,
+                 delivery_required=False):
         self.cfg = cfg
         self.gui = gui
+        # 直接使用 engine 的旧调用方默认只要求研究/写作完成；GUI 和需要
+        # Word 的 CLI 必须显式传入 True，引擎才会把交付前状态保留为可重试。
+        self.delivery_required = bool(delivery_required)
         self.clarify_callback = clarify_callback  # 调研翻译器的自动回答回调
         self.on_first_batch_done = on_first_batch_done  # 信源截取回调
         self.llm = LLMClient(cfg)
@@ -3874,6 +3881,36 @@ class FusionResearchBot:
         if store:
             store.fail_stage("output", error)
 
+    def _finish_engine_run(self):
+        """研究/写作/质量结束后，按调用方是否还要求 Word 决定完成边界。"""
+        store = getattr(self, "_state_store", None)
+        if not store:
+            return
+        if self.delivery_required:
+            # output 阶段已 done，但 Word 尚未编译/确认。重开 output 并保留
+            # running，使进程在 GUI/CLI 编译前后退出仍能被启动恢复发现。
+            output_stage = store.data.setdefault("stages", {}).setdefault("output", {})
+            output_stage["status"] = "running"
+            output_stage.pop("error", None)
+            store.data["status"] = "running"
+            store.data["current_stage"] = "output"
+            store.data["error"] = ""
+            store._save()
+            return
+        store.complete()
+
+    def mark_engine_completed_without_delivery(self):
+        """调用方明确不需要 Word（如 CLI --no-deliver）时结束任务。"""
+        self.delivery_required = False
+        store = getattr(self, "_state_store", None)
+        if not store:
+            return
+        output_stage = store.data.get("stages", {}).get("output")
+        if isinstance(output_stage, dict):
+            output_stage.pop("error", None)
+        store.finish_stage("output")
+        store.complete()
+
     def mark_output_delivered(self, report_path: str = ""):
         """实际交付成功后调用；run() 内的 complete 仅代表引擎阶段完成。"""
         store = getattr(self, "_state_store", None)
@@ -5961,10 +5998,25 @@ class FusionResearchBot:
                          or self._should_enter_v15_on_resume())
                     and bool(self.chapters_md)
                 )
-                if (data.get("status") == "completed" and self.chapters_md) or output_failed:
+                # 兼容 output 已 finish、待交付 running 标记尚未落盘的极小
+                # 崩溃窗口；只对要求 Word 的本次运行开放，避免误跳研究。
+                output_awaiting_delivery = (
+                    self.delivery_required
+                    and data.get("status") == "running"
+                    and self._state_store.is_stage_done("output")
+                    and (self._state_store.is_stage_done("writing")
+                         or self._should_enter_v15_on_resume())
+                    and bool(self.chapters_md)
+                )
+                if ((data.get("status") == "completed" and self.chapters_md)
+                        or output_failed or output_awaiting_delivery):
                     # 不调用 _run_stage，避免重开/重复执行研究阶段；磁盘上的
                     # output failed 保持到实际 Word/GUI 交付成功后再 mark。
                     self.output_only_resume = True
+                    if self.delivery_required and data.get("status") != "failed":
+                        # 旧版/--no-deliver 的 completed 以及 output 刚 done 的
+                        # 中断现场，都重开为待 Word；failed 保留到本次重试结果。
+                        self._finish_engine_run()
                     self._restore_delivery_context()
                     if self.event_log:
                         self.event_log.log(
@@ -6002,7 +6054,7 @@ class FusionResearchBot:
             self._recover_report_claims_if_needed()
             await self._run_stage("quality", lambda: self._step_quality_check(), critical=False)
             await self._run_stage("output", lambda: self._step_output_to_gui())
-            self._state_store.complete()
+            self._finish_engine_run()
             return  # 模式已处理
 
         await self._run_stage("clarify", lambda: self._step_clarify(task))
@@ -6066,5 +6118,5 @@ class FusionResearchBot:
         await self._run_stage("quality", lambda: self._step_quality_check(), critical=False)
 
         await self._run_stage("output", lambda: self._step_output_to_gui())
-        self._state_store.complete()
-        logger.info(f"[任务状态] 任务完成：{effective_id}")
+        self._finish_engine_run()
+        logger.info(f"[任务状态] 引擎阶段完成：{effective_id}")
