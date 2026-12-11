@@ -6,17 +6,27 @@
 """
 
 import os, sys, json, re, time, logging
+import unicodedata
 from typing import List, Dict, Optional, Any
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from enum import Enum
 from v15_3_config import SOURCE_CREDIBILITY
-from base64 import b64encode, b64decode
+from base64 import b64encode, b64decode, urlsafe_b64decode
 from cryptography.fernet import Fernet
 
 from openai import OpenAI
 
 # ---------- API Key 加密工具 ----------
+_ENCRYPTED_KEY_PREFIX = "enc:v1:"
+# 按配置文件路径记录解密失败及其加载时的运行时兜底值，避免把内部字段写进 CLI 输出。
+_CONFIG_DECRYPTION_FAILURES: Dict[str, Dict[str, Dict[str, str]]] = {}
+
+
+class ConfigDecryptionError(RuntimeError):
+    """可识别的已加密配置解密失败；调用方不得把密文当明文继续使用。"""
+
+
 def _get_encryption_key() -> bytes:
     """从环境变量获取或生成加密密钥
     
@@ -41,50 +51,62 @@ def _get_encryption_key() -> bytes:
         pass
     return key_bytes
 
+def _looks_like_fernet_token(value: str) -> bool:
+    """只识别结构完整的 Fernet token，避免把普通长明文误判成密文。"""
+    raw = value[len(_ENCRYPTED_KEY_PREFIX):] if value.startswith(_ENCRYPTED_KEY_PREFIX) else value
+    if not raw or not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", raw):
+        return False
+    try:
+        decoded = urlsafe_b64decode(raw.encode("ascii"))
+        # Fernet: 0x80 版本 + 8字节时间戳 + 16字节IV + 至少16字节密文 + 32字节HMAC。
+        return len(decoded) >= 73 and decoded[0] == 0x80
+    except Exception:
+        return False
+
+
 def encrypt_api_key(plain_text: str) -> str:
-    """加密API Key，返回base64编码的密文
-    
-    防止双重加密：如果输入已经是密文（不以sk-开头且长度>50），
-    先尝试解密验证，解密成功则说明已是密文，直接返回原值。
+    """加密 API Key；已加密输入原样返回，绝不重复加密密文。
+
+    新密文带 ``enc:v1:`` 前缀。旧版裸 Fernet token 仍可解密和原样保留。
+    加密失败返回空串；显式密文无法解密时抛 ConfigDecryptionError，
+    防止调用方把原密文当明文再次加密并覆盖磁盘配置。
     """
     if not plain_text:
         return ""
-    # 防止双重加密：检测是否已是密文
-    if not plain_text.startswith("sk-") and len(plain_text) > 50:
-        try:
-            key = _get_encryption_key()
-            f = Fernet(key)
-            f.decrypt(plain_text.encode()).decode()
-            # 解密成功，说明已是密文，直接返回避免双重加密
-            logger.warning("[加密] 检测到输入已是密文，跳过重复加密")
-            return plain_text
-        except Exception as e:
-            logger.debug("解密检测失败（明文输入），继续加密: %s", e)
+    if plain_text.startswith(_ENCRYPTED_KEY_PREFIX) or _looks_like_fernet_token(plain_text):
+        # 先验证密钥/完整性。无法解密必须失败，而不是继续加密原密文。
+        decrypt_api_key(plain_text)
+        logger.warning("[加密] 检测到输入已是密文，跳过重复加密")
+        return plain_text
     try:
         key = _get_encryption_key()
-        # Fernet需要32字节的base64编码密钥
         f = Fernet(key)
-        return f.encrypt(plain_text.encode()).decode()
+        return _ENCRYPTED_KEY_PREFIX + f.encrypt(plain_text.encode()).decode()
     except Exception as e:
-        # 加密失败时不返回明文，避免用户误以为已加密
-        logger.error(f"API Key加密失败，已放弃保存: {e}")
+        logger.error("API Key加密失败，已放弃保存: %s", e)
         return ""
 
+
 def decrypt_api_key(cipher_text: str) -> str:
-    """解密API Key"""
+    """解密 API Key，兼容旧明文与旧版裸 Fernet 密文。
+
+    旧明文只通过明确的 ``sk-`` 前缀、短值或非 Fernet 结构识别。
+    结构上像密文（尤其带 ``enc:v1:``）但解密失败时抛
+    ConfigDecryptionError，不返回原密文冒充可用密钥。
+    """
     if not cipher_text:
         return ""
-    # 检测是否是明文（未加密的老数据）
-    if cipher_text.startswith("sk-") or len(cipher_text) < 50:
+    is_prefixed = cipher_text.startswith(_ENCRYPTED_KEY_PREFIX)
+    is_legacy_token = _looks_like_fernet_token(cipher_text)
+    if not is_prefixed and not is_legacy_token:
         return cipher_text
+    raw = cipher_text[len(_ENCRYPTED_KEY_PREFIX):] if is_prefixed else cipher_text
     try:
         key = _get_encryption_key()
-        f = Fernet(key)
-        return f.decrypt(cipher_text.encode()).decode()
+        return Fernet(key).decrypt(raw.encode()).decode()
     except Exception as e:
-        # 解密失败时记录warning而非静默返回明文
-        logger.warning(f"API Key解密失败（可能不是密文）: {e}")
-        return cipher_text
+        logger.warning("API Key解密失败；保留原配置并停止该字段保存: %s", e)
+        raise ConfigDecryptionError("已保存的 API Key 无法解密，请重新输入该密钥") from e
 
 # ---------- 日志 ----------
 # pythonw 启动时 sys.stderr 为 None，直接 basicConfig 会创建 stream=None 的
@@ -542,10 +564,13 @@ def load_config(preset: str = None) -> dict:
         if os.path.exists(pp):
             path = pp
             logger.info(f"[配置] 加载预设: {preset}")
+    user_set_keys = set()
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    user_set_keys = set(loaded)
                 if "deepseek_api_key" in loaded and not loaded.get("llm_api_key"):
                     loaded["llm_api_key"] = loaded.pop("deepseek_api_key", "")
                 if "deepseek_base_url" in loaded and not loaded.get("llm_base_url"):
@@ -553,35 +578,63 @@ def load_config(preset: str = None) -> dict:
                 cfg.update(loaded)
         except Exception as e:
             logger.warning(f"配置读取失败: {e}，使用默认配置")
-    # 兼容历史明文；密文由 LLMClient 使用时解密，搜索 Key 在此统一解密。
+    # 兼容历史明文；无法解密的密文不进入运行时密钥，并记录原密文供保存时中止保护。
+    decryption_failures: Dict[str, Dict[str, str]] = {}
     for key in ("llm_api_key", "search_api_key"):
         if cfg.get(key):
+            original_value = cfg[key]
             try:
-                cfg[key] = decrypt_api_key(cfg[key])
-            except Exception:
-                pass
+                cfg[key] = decrypt_api_key(original_value)
+            except ConfigDecryptionError:
+                cfg[key] = ""
+                decryption_failures[key] = {"cipher": original_value}
     if not cfg["llm_api_key"]:
         cfg["llm_api_key"] = os.environ.get("OPENAI_API_KEY", "")
     if not cfg["search_api_key"]:
         cfg["search_api_key"] = os.environ.get("DEEPSEEK_API_KEY", "")
+    for key, failure in decryption_failures.items():
+        failure["fallback"] = cfg.get(key, "")
+    _CONFIG_DECRYPTION_FAILURES[os.path.abspath(path)] = decryption_failures
     if not cfg["output_dir"]:
         cfg["output_dir"] = os.path.join(os.path.expanduser("~"), "Desktop", "docs")
+    # 内部来源标记：区分 DEFAULT_CONFIG 补出的预算和用户在配置文件中显式设置的值。
+    # save_config 会剔除所有下划线开头的内部字段，不把它写入用户配置。
+    cfg["_user_set_keys"] = user_set_keys
     return cfg
 
 def save_config(cfg: dict) -> bool:
     path = get_config_path()
     try:
-        to_save = dict(cfg)
+        to_save = {key: value for key, value in cfg.items()
+                   if not str(key).startswith("_")}
+        saved_path = get_config_path()
+        decryption_failures = _CONFIG_DECRYPTION_FAILURES.get(
+            os.path.abspath(saved_path), {}
+        )
+        for key, failure in decryption_failures.items():
+            current_value = to_save.get(key, "")
+            # 仅当用户显式输入了不同于加载时环境兜底的新值时，才允许替换失败字段。
+            if (not current_value or current_value == failure["cipher"]
+                    or current_value == failure.get("fallback", "")):
+                raise ConfigDecryptionError(
+                    f"{key} 原密文无法解密；已中止保存以避免覆盖原配置"
+                )
         for key in ("llm_api_key", "search_api_key"):
             value = to_save.get(key)
             if value:
-                to_save[key] = encrypt_api_key(decrypt_api_key(value))
+                plain_value = decrypt_api_key(value)
+                encrypted = encrypt_api_key(plain_value)
+                if not encrypted:
+                    raise ConfigDecryptionError(f"{key} 加密失败，已中止保存")
+                to_save[key] = encrypted
         with open(path, "w", encoding="utf-8") as f:
             json.dump(to_save, f, ensure_ascii=False, indent=2)
         try:
             os.chmod(path, 0o600)
         except OSError:
             pass
+        # 本次已成功写入（包括用户显式替换失效密钥），解除旧密文保护标记。
+        _CONFIG_DECRYPTION_FAILURES.pop(os.path.abspath(path), None)
         return True
     except Exception as e:
         logger.error(f"配置保存失败: {e}")
@@ -802,9 +855,10 @@ class LLMClient:
         )
 
 def normalize_query(q: str) -> str:
-    q = re.sub(r'20\d{2}年?', '', q)
-    q = re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9]', '', q)
-    return q.lower().strip()
+    """查询去重身份：只归一大小写、空白与标点，保留年份/季度/日期/口径词。"""
+    q = unicodedata.normalize("NFKC", str(q or "")).lower()
+    q = re.sub(r'[^\u4e00-\u9fa5a-z0-9]+', '', q)
+    return q.strip()
 
 def current_year_anchor() -> str:
     return datetime.now().strftime('%Y年%m月%d日')

@@ -112,6 +112,9 @@ class GateResult:
     claims_required: bool = False
     no_claims: bool = False
     missing_claims: bool = False
+    # 追加在末尾，避免改变旧代码按位置构造 GateResult 的参数顺序。
+    invalid_citation_claims: List[Claim] = field(default_factory=list)
+    invalid_citation_indices: List[Any] = field(default_factory=list)
 
 
 # ============================================================
@@ -359,6 +362,14 @@ class QualityGate:
                           if c.status == ClaimStatus.INFERRED and not c.meta.get("number_miss")]
         stale = self.find_stale(max_age_days)
         disputed = self.find_disputed()
+        invalid_citation_claims = [
+            c for c in all_claims if c.meta.get("invalid_citation_indices")
+        ]
+        invalid_citation_indices = []
+        for claim in invalid_citation_claims:
+            for idx in claim.meta.get("invalid_citation_indices", []):
+                if idx not in invalid_citation_indices:
+                    invalid_citation_indices.append(idx)
 
         warnings = []
         if missing_claims:
@@ -374,7 +385,16 @@ class QualityGate:
             warnings.append(f"有 {len(stale)} 个声明来源可能过时")
         if disputed:
             warnings.append(f"有 {len(disputed)} 个声明被后续校验质疑")
+        if invalid_citation_indices:
+            shown = ", ".join(str(idx) for idx in invalid_citation_indices[:20])
+            if len(invalid_citation_indices) > 20:
+                shown += ", ..."
+            warnings.append(
+                f"有 {len(invalid_citation_claims)} 个声明含非法引用"
+                f"（编号/素材ID：{shown}）；有效引用仍按至少一个可支持来源处理"
+            )
 
+        # 非法附加引用只产生警告；是否通过仍由无来源/数值未命中/争议等既有语义决定。
         passed = not missing_claims and not no_source and not number_miss and not disputed
         if missing_claims:
             summary = "不通过（正文存在但未提取到声明，来源与数值均未验证）"
@@ -393,6 +413,8 @@ class QualityGate:
             stale_claims=stale,
             disputed_claims=disputed,
             warnings=warnings,
+            invalid_citation_claims=invalid_citation_claims,
+            invalid_citation_indices=invalid_citation_indices,
             summary=summary,
             claim_count=len(all_claims),
             extracted_claim_count=extracted_claim_count,
@@ -483,8 +505,49 @@ class EventLog:
 # ============================================================
 
 _NUM_TOKEN_RE = re.compile(
-    r'(\d+(?:\.\d+)?)\s*(万亿|千亿|百亿|亿|万|千)?\s*(%|％|元|美元|人民币|港元)?')
+    r'(\d+(?:\.\d+)?)\s*'
+    r'(万亿|千亿|百亿|亿|万|千)?\s*'
+    r'(%|％|个百分点|人民币|美元|港元|港币|欧元|日元|英镑|元|'
+    r'家门店|家|人|名|位|台|门店|个月|店|个|所|例|项|倍|小时|天|岁|年|月|日|'
+    r'件|套|辆|块)?'
+)
 _UNIT_SCALE = {"百亿": 1e10, "千亿": 1e11, "万亿": 1e12, "千": 1e3, "万": 1e4, "亿": 1e8}
+
+# 货币按币种匹配；“元/人民币”是同一币种，“港元/港币”亦然。
+_CURRENCY_SIGNATURES = {
+    "元": "CNY",
+    "人民币": "CNY",
+    "块": "CNY",
+    "美元": "USD",
+    "港元": "HKD",
+    "港币": "HKD",
+    "欧元": "EUR",
+    "日元": "JPY",
+    "英镑": "GBP",
+}
+# 数量单位保留具体口径，避免“20家”命中“20人/20台”。
+_QUANTITY_SIGNATURES = {
+    "家": "家", "家门店": "家", "人": "人", "名": "名", "台": "台",
+    "门店": "门店", "店": "店", "个": "个", "所": "所",
+    "例": "例", "项": "项", "倍": "倍", "小时": "小时",
+    "位": "位", "天": "天", "个月": "月", "岁": "岁", "件": "件",
+    "套": "套", "辆": "辆",
+}
+_TIME_SIGNATURES = {"年": "年", "月": "月", "日": "日"}
+
+
+class _NumericUnit(str):
+    """兼容旧 token 的字符串形式，同时携带量纲与规范单位。
+
+    旧调用方仍可把第二个元素当作“亿/万/%”字符串；新增属性只用于
+    防止百分比、数量、货币及不同币种之间发生纯数值误匹配。
+    """
+
+    def __new__(cls, text: str, dimension: str = "unknown", unit: str = ""):
+        obj = str.__new__(cls, text or "")
+        obj.dimension = dimension
+        obj.unit = unit
+        return obj
 
 
 def _normalize_numeric_text(text: str) -> str:
@@ -493,23 +556,77 @@ def _normalize_numeric_text(text: str) -> str:
     return (text or "").translate(trans).replace(",", "").replace("，", "")
 
 
+def _classify_numeric_unit(
+    raw_unit: str, magnitude: str, normalized_text: str, match: re.Match
+) -> tuple:
+    """返回 (兼容字符串, 量纲, 规范单位)。"""
+    raw_unit = (raw_unit or "").replace("％", "%")
+    if raw_unit == "%":
+        return "%", "percent", "%"
+    if raw_unit == "个百分点":
+        return "", "percentage_point", "pp"
+    if raw_unit in _CURRENCY_SIGNATURES:
+        return magnitude, "currency", _CURRENCY_SIGNATURES[raw_unit]
+    if raw_unit in _QUANTITY_SIGNATURES:
+        # “第1名/第1位”是排名，不能与“1名员工”混为同一数量口径。
+        prefix = normalized_text[max(0, match.start() - 1):match.start()]
+        if prefix == "第" and raw_unit in ("名", "位"):
+            return magnitude, "rank", "名位"
+        return magnitude, "quantity", _QUANTITY_SIGNATURES[raw_unit]
+    if raw_unit in _TIME_SIGNATURES:
+        return magnitude, "time", _TIME_SIGNATURES[raw_unit]
+    if raw_unit:
+        return magnitude, "unknown", raw_unit
+    if magnitude:
+        # 中文报告常把“100亿元”省略为“100亿”；它仍与 explicit CNY 兼容，
+        # 但不能匹配美元、人数或百分比。
+        return magnitude, "currency", "CNY"
+    return "", "unknown", ""
+
+
 def _extract_number_tokens(text: str) -> List[tuple]:
-    """提取 (数值, 量级单位) 列表；百分比单位统一记为 %。"""
+    """提取 (数值, 兼容量级单位) 列表，并附量纲签名。"""
     tokens = []
-    for m in _NUM_TOKEN_RE.finditer(_normalize_numeric_text(text)):
+    # JSON 字段值常保留“100亿元[1]”；引用编号不是声明中的裸数值。
+    # _CITATION_RE 在模块后部定义，运行调用时已完成初始化。
+    normalized = _CITATION_RE.sub(" ", _normalize_numeric_text(text))
+    for m in _NUM_TOKEN_RE.finditer(normalized):
         try:
             value = float(m.group(1))
         except ValueError:
             continue
-        mag = m.group(2) or ""
-        if (m.group(3) or "").replace("％", "%") == "%":
-            mag = "%"
-        tokens.append((value, mag))
+        magnitude = m.group(2) or ""
+        compatible_unit, dimension, unit = _classify_numeric_unit(
+            m.group(3) or "", magnitude, normalized, m
+        )
+        tokens.append((value, _NumericUnit(compatible_unit, dimension, unit)))
     return tokens
 
 
+def _unit_signature(unit: Any) -> tuple:
+    if isinstance(unit, _NumericUnit):
+        return unit.dimension, unit.unit
+    # 兼容外部手工构造的旧 (value, "亿"/"%") token。
+    text = str(unit or "").replace("％", "%")
+    if text == "%":
+        return "percent", "%"
+    if text == "个百分点":
+        return "percentage_point", "pp"
+    if text in _CURRENCY_SIGNATURES:
+        return "currency", _CURRENCY_SIGNATURES[text]
+    if text in _UNIT_SCALE:
+        return "currency", "CNY"
+    if text in _QUANTITY_SIGNATURES:
+        if text in ("名", "位"):
+            return "rank", "名位"
+        return "quantity", _QUANTITY_SIGNATURES[text]
+    if text in _TIME_SIGNATURES:
+        return "time", _TIME_SIGNATURES[text]
+    return "unknown", text
+
+
 def _numbers_match_tokens(claim_value: str, mat_tokens: List[tuple]) -> bool:
-    """声明里的数值是否都能在素材 token 列表中找到（2% 相对误差）。"""
+    """声明里的数值是否都能在素材 token 列表中找到（同量纲、同单位）。"""
     claim_tokens = _extract_number_tokens(claim_value)
     if not claim_tokens:
         return True
@@ -517,15 +634,19 @@ def _numbers_match_tokens(claim_value: str, mat_tokens: List[tuple]) -> bool:
         return False
 
     for cv, cu in claim_tokens:
+        c_dimension, c_unit = _unit_signature(cu)
+        if c_dimension == "unknown":
+            # 裸数字或未识别单位无法证明“同一指标”，不作确定支持。
+            return False
         hit = False
         for mv, mu in mat_tokens:
-            # 声明写了百分比，素材也必须是百分比，避免 5% 命中 5元
-            if cu == "%" and mu != "%":
+            m_dimension, m_unit = _unit_signature(mu)
+            if (c_dimension, c_unit) != (m_dimension, m_unit):
                 continue
-            c_abs = cv * _UNIT_SCALE.get(cu, 1.0)
-            m_abs = mv * _UNIT_SCALE.get(mu, 1.0)
+            c_abs = cv * _UNIT_SCALE.get(str(cu), 1.0)
+            m_abs = mv * _UNIT_SCALE.get(str(mu), 1.0)
             # 百分比常被四舍五入到整数，放宽到 5% 或 0.5 个百分点
-            if cu == "%" or mu == "%":
+            if c_dimension == "percent":
                 tolerance = max(abs(m_abs) * 0.05, 0.5)
             else:
                 tolerance = max(abs(m_abs) * 0.02, 0.05)
@@ -546,7 +667,10 @@ def _numbers_match(claim_value: str, material_text: str) -> bool:
     - 所有数值都能在素材中找到同量级、误差内的对应值
     """
     if not (material_text or "").strip():
-        return True
+        claim_tokens = _extract_number_tokens(claim_value)
+        return not claim_tokens or all(
+            _unit_signature(unit)[0] != "unknown" for _, unit in claim_tokens
+        )
     return _numbers_match_tokens(claim_value, _extract_number_tokens(material_text))
 
 
@@ -557,8 +681,8 @@ _GENERIC_METRIC_PATTERNS = [
     r'\d+(?:\.\d+)?\s*(?:亿|万|千)(?!\s*(?:年|元|美元|人民币|港元|家|人|个|台|店|门店|所|例|项|倍|小时|天|个月|岁))',
     # 百分比与百分比区间
     r'\d+(?:\.\d+)?\s*%\s*(?:[-~～至—–]\s*\d+(?:\.\d+)?\s*%)?',
-    # 数量、门店、人群、时长（不含“年”，避免把年份当声明）
-    r'\d+(?:\.\d+)?\s*(?:亿|万|千)?\s*(?:家|人|个|台|店|门店|所|例|项|倍|小时|天|个月|岁)',
+    # 数量、门店、人群、时长（长单位放前面，避免“个月/家门店”被截断）
+    r'\d+(?:\.\d+)?\s*(?:亿|万|千)?\s*(?:家门店|个月|门店|小时|家|人|个|台|店|所|例|项|倍|天|岁)',
     # 排名
     r'第\s*\d+\s*[名位]',
 ]
@@ -619,6 +743,20 @@ def _citation_source_at_index(idx: int, materials: List[Any]):
         content = getattr(mat, "content", "") or ""
     return (idx, str(url or ""), str(getattr(tier, "value", tier) or ""),
             str(nature or ""), str(title or ""), str(content or ""))
+
+
+def _citation_source_identity(idx: Any, materials: List[Any]):
+    """返回 claim 的稳定 source_id 与发布日期；旧素材无 ID 时保留位置格式。"""
+    try:
+        position = int(idx)
+    except (TypeError, ValueError):
+        return f"material:{idx}", ""
+    if not materials or position < 1 or position > len(materials):
+        return f"material:{idx}", ""
+    material = materials[position - 1]
+    material_id = str(_material_field(material, "material_id", "") or "")
+    published_date = str(_material_field(material, "published_date", "") or "")
+    return f"material:{material_id or position}", published_date
 
 
 def _claim_anchor_span(sentence: str, claim_value: str):
@@ -781,7 +919,13 @@ def extract_claims_from_llm(
             for item in valid:
                 idx, _, _, _, _, content = item
                 if not (content or "").strip():
-                    number_ok = True
+                    # 旧行为：已识别单位不因空白素材判 miss；裸数字/未知单位
+                    # 即使无正文也不能被当作“数值已核验”。
+                    claim_tokens = _extract_number_tokens(value)
+                    number_ok = not claim_tokens or all(
+                        _unit_signature(unit)[0] != "unknown"
+                        for _, unit in claim_tokens
+                    )
                 else:
                     if idx not in _token_cache:
                         _token_cache[idx] = _extract_number_tokens(content)
@@ -810,12 +954,17 @@ def extract_claims_from_llm(
                 idx, source, tier, nature, title, content = (0, "", "", "", "", "")
             source = source or default_source or "报告未标注引用"
 
+        stable_source_id, source_date = _citation_source_identity(idx, materials or [])
+        if source_id:
+            source_id = stable_source_id
+
         claims.append(ledger.register_claim(
             field_name=field,
             value=value,
             claim_type=claim_type,
             source=source,
             source_id=source_id,
+            source_date=source_date,
             writer=writer,
             status=status,
             meta={
@@ -827,6 +976,7 @@ def extract_claims_from_llm(
                 "source_grade": tier,
                 "claim_nature": nature,
                 "source_title": title,
+                "published_date": source_date,
                 "number_miss": number_miss,
                 "extracted_from": origin,
             },

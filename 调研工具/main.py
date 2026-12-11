@@ -841,7 +841,13 @@ class ResearchGUI:
         record = self.current_record
         try:
             self._chapters_md, self._action_plan, self._all_materials = [], "", []
-            self.bot = FusionResearchBot(self.config, gui=self)
+            # 开始任务时 _apply_active_strategy 已把当前 GUI 预算写入 config；
+            # 显式传值可避免 route 的 999 覆盖用户在控件中设置的预算。
+            self.bot = FusionResearchBot(
+                self.config, gui=self,
+                search_budget=self.config.get("max_search_budget"),
+                search_budget_explicit=True,
+            )
             asyncio.run(self.bot.run())
             if not self._chapters_md and getattr(self.bot, "chapters_md", None):
                 self._chapters_md = self.bot.chapters_md
@@ -901,7 +907,11 @@ class ResearchGUI:
                     logger.warning(f"[SABC溯源] 生成失败: {e}")
                     if store:
                         store.record_deliverable("SABC溯源", False, f"{type(e).__name__}: {e}")
-                if store:
+                # run() 的 complete 只表示引擎阶段结束；Word 实际编译成功后
+                # 才标记交付完成，output-only 重试也会在这里清除 failed。
+                if hasattr(self.bot, "mark_output_delivered"):
+                    self.bot.mark_output_delivered(final_path)
+                elif store:
                     store.set_report_path(final_path)
                 if record:
                     record.update({"status": "done", "stage": "", "error": "",
@@ -912,6 +922,8 @@ class ResearchGUI:
             else:
                 raise RuntimeError("未生成报告章节")
         except StageFailed as e:
+            if e.stage == "output" and hasattr(getattr(self, "bot", None), "mark_output_failed"):
+                self.bot.mark_output_failed(e)
             logger.error(f"[任务失败] {e} | 已完成阶段可复用，点击【重试上次任务】从失败阶段继续")
             if record:
                 record.update({"status": "failed", "stage": e.stage, "error": str(e)})
@@ -922,6 +934,20 @@ class ResearchGUI:
         except SystemExit:
             pass
         except Exception as e:
+            # asyncio.run(bot.run()) 成功后发生的 Word/GUI 编译异常不属于
+            # 研究阶段失败；必须持久化 output failed，重启才会仅重试交付。
+            bot = getattr(self, "bot", None)
+            if (getattr(bot, "output_only_resume", False)
+                    or getattr(bot, "_engine_output_completed", False)
+                    or (getattr(bot, "chapters_md", None)
+                        and getattr(bot, "_state_store", None)
+                        and bot._state_store.is_stage_done("output"))):
+                if hasattr(bot, "mark_output_failed"):
+                    bot.mark_output_failed(e)
+                elif getattr(bot, "_state_store", None):
+                    bot._state_store.fail_stage("output", e)
+                if record is not None:
+                    record["stage"] = "output"
             logger.error(f"[致命错误] {e}")
             import traceback
             logger.error(traceback.format_exc())
@@ -1261,6 +1287,9 @@ class ResearchGUI:
         ttk.Button(dlg, text="整理并保存策略", command=submit).pack(pady=10)
 
     def _save_feedback_strategy(self, feedback: str):
+        # 反馈会直接进入 LLM prompt；BLOCK 必须在状态/文件/LLM 之前中止。
+        from shared.input_guard import require_safe
+        feedback = require_safe(feedback, context="content")
         try:
             bot = getattr(self, "bot", None)
             if not bot:

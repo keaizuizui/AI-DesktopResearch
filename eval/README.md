@@ -38,6 +38,17 @@ python eval/run_eval.py --limit 3
 | `quality_overall` | 工程自检综合分，不是事实正确率 |
 | `cost_estimated` | 按配置常数估算的成本，不是真实账单 |
 | `coverage_notes` | 素材覆盖不足信号（预算跳过、AI 补章、来源集中） |
+| `pipeline_mode` | 实际持久化的管线：`regular` / `v15`；无法取得时为 `null` |
+| `clarification_skipped` | 无头模式是否因无 GUI/回调而跳过必问；安全问题摘要与原因保留在 `metrics` 内 |
+| `clarification_question_count` | 必问数量；注意 `questions` 为落盘的安全摘要，最多前 5 条 |
+| `clarification_answered` | 是否检测到用户/回调答案被注入任务文本 |
+| `clarification_status` | 记录顶层汇总：`未澄清`（有必问但未获回答）/ `已澄清`（有必问且有答案）/ `不适用`（无必问）；执行失败或旧替身未采集时为 `未采集` |
+
+### 澄清指标的适用边界
+
+`cli.py eval` 以 `gui=None` 创建引擎，且**不提供** `clarify_callback`。因此在没有 GUI、也没有回调的无头评测中，必问**不会等待用户输入，也不会自动回答或编造答案**：引擎记录 `clarification_skipped=true` 后继续执行。这里的“未澄清”含义是“**无人工澄清 / 跳过澄清管线**”，**不代表 GUI 全流程**中用户没有回答，也不能用于比较 GUI 的交互完成率。
+
+如果调用方显式配置了 `clarify_callback`（当前 `cli.py eval` 不读取也不构造该回调），回调可自动回答，此时指标才可能出现“已澄清”；答案正文不会由 `get_eval_metrics()` 回传，`metrics.json` 保留的是经输入守卫处理的问题摘要。评测脚手架本身不会自动添加此类回调或答案。
 
 ## 与 GPT Researcher 同题对比
 

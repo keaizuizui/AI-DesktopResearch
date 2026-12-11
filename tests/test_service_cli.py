@@ -316,8 +316,9 @@ def test_run_single_unique_task_id_and_explicit_resume(monkeypatch):
     captured = []
 
     class FakeBot:
-        def __init__(self, cfg, gui=None):
+        def __init__(self, cfg, gui=None, **kwargs):
             self.cfg = dict(cfg)
+            self.budget_kwargs = kwargs
             captured.append(self.cfg)
             self.claim_ledger = None
             self.cost_tracker = None

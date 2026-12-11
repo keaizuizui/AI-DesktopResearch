@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import threading
+import unicodedata
 from dataclasses import asdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -141,29 +142,14 @@ class SearchCache:
 
     def _normalize(self, query: str) -> str:
         """
-        查询归一化（用于缓存键匹配）
-        
-        目标：让语义相同的query命中同一个缓存，但保留年份和时效限定，
-        避免 2024/2026、今年/去年等不同查询错误共享结果。
+        查询归一化（用于缓存键匹配）。
+
+        只做大小写、空白和标点归一。预测/现状/前景/历史/同比/环比、
+        年份、季度和日期都可能改变结果，保守保留，避免错误合并。
         """
-        original = str(query or "").lower().strip()
-        q = original
-
-        # 1. 保留年份、季度和时效词：它们决定搜索结果的时效语义。
-
-        # 2. 去掉常见分析修饰词（单独出现时去掉，但"趋势""格局"等有语义价值的保留）
-        q = re.sub(r"(?<![趋势格局生态])分析|(?<![趋势格局生态])报告|(?<![趋势格局生态])研究|调研|洞察|预测|前景|现状|概况|概述|总结|整理", "", q)
-        
-        # 3. 去掉常见程度修饰词
-        q = re.sub(r"(深度|全面|详细|详细|完整|系统|专业|快速|简要)", "", q)
-
-        # 4. 去掉标点符号（保留中文、英文、数字）
-        q = re.sub(r"[^\u4e00-\u9fa5a-z0-9\s]", "", q)
-
-        # 5. 合并多余空格
-        q = re.sub(r"\s+", " ", q)
-
-        q = q.strip()
+        original = unicodedata.normalize("NFKC", str(query or "")).lower().strip()
+        # 只去除空白和标点，不删除任何中文、字母或数字。
+        q = re.sub(r"[^\u4e00-\u9fa5a-z0-9]", "", original)
         if q:
             return q
         # 归一化后为空时保留原始查询身份，避免所有无意义查询共用一个空键。

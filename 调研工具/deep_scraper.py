@@ -37,7 +37,12 @@ class BaseDeepScrapeAdapter:
 # ============================================================
 
 class DeepSeekFetchAdapter(BaseDeepScrapeAdapter):
-    """通过 DeepSeek 官方 Fetch 接口抓取网页正文（Markdown）"""
+    """通过 DeepSeek 官方 Fetch 接口抓取网页正文（Markdown）。
+
+    目标 URL 由 DeepSeek 外部服务请求，不是本机直接连接；本类自身不提供
+    本机 SSRF 防护。经过 DeepScraper/PlaywrightEnhancer 时会先做本机 URL
+    字面量与 DNS 检查，但这不能覆盖外部服务的解析、网络位置和重定向。
+    """
 
     MAX_CHARS = 15000
     TIMEOUT = 60
@@ -143,16 +148,25 @@ class Crawl4AIAdapter(BaseDeepScrapeAdapter):
 class DeepScraper:
     """Layer 2 定向深挖 —— 对高价值URL做全文抓取"""
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, reserve_search=None, search_fallback=None,
+                 url_resolver=None, allow_independent_fallback: bool = True):
         """
         Args:
-            cfg: 配置字典，与 v16_1_utils.py 中的 V16_1_DEFAULT_CONFIG 配合使用。
-                 关键字段：
-                   - deep_scrape_provider: "crawl4ai" | "auto"
-                   - crawl4ai_api_url: Crawl4AI 服务地址
-                   - deep_scrape_top_n: Top N 数量（默认 5）
+            cfg: 配置字典。
+            reserve_search: 可选 ``reserve_search(query) -> bool``，由主 SearchManager
+                提供，负责去重、预算预留、已搜标记及崩溃持久化。False 时不得搜索。
+            search_fallback: 可选 ``search_fallback(query, max_results=3)``，必须与
+                reserve_search 配套；执行已预留查询，不得再次预留/扣费。
+            url_resolver: 可注入 DNS resolver，供离线测试；生产默认使用 socket。
+            allow_independent_fallback: 仅直接 API 调用允许旧的独立 SearchManager 兜底。
+                引擎便捷函数默认 False，直到显式接入主搜索回调。
         """
         self.cfg = cfg
+        self.reserve_search = reserve_search
+        self.search_fallback = search_fallback
+        self.url_resolver = url_resolver
+        self.blocked_domains = cfg.get("user_domain_blacklist", []) or []
+        self.allow_independent_fallback = bool(allow_independent_fallback)
         self.top_n: int = int(cfg.get("deep_scrape_top_n", 5))
 
         # ---------- 构建适配器链 ----------
@@ -194,6 +208,19 @@ class DeepScraper:
         所有直接抓取方式均尊重 robots.txt。
         """
         if not url:
+            return None
+
+        # 先于 robots 网络读取和所有本机 Provider，避免内网目标触发任何请求。
+        try:
+            from shared.agent_security import check_fetch_url
+            allowed, reason = check_fetch_url(
+                url, resolver=self.url_resolver,
+                blocked_domains=self.blocked_domains)
+            if not allowed:
+                logger.info(f"[DeepScraper] URL 安全检查拒绝，跳过: {reason} | {url[:120]}")
+                return None
+        except ImportError:
+            logger.warning("[DeepScraper] URL 安全模块不可用，停止本机直接抓取")
             return None
 
         # 检查 robots.txt（对直接抓取方式生效）
@@ -250,7 +277,65 @@ class DeepScraper:
                 f'"{title_keywords}" 数据 要点',
             ]
 
-            # 尝试搜索合法来源
+            # 托管路径：每条查询先经主 SearchManager 原子预留/去重/持久化。
+            if self.reserve_search is not None:
+                executor = self.search_fallback
+                if executor is None:
+                    # 只传 SearchManager.reserve_external_query 绑定方法时自动配对，
+                    # 避免调用方为了执行已预留查询再绕回普通 search() 造成重复预留。
+                    owner = getattr(self.reserve_search, "__self__", None)
+                    candidate = getattr(owner, "search_reserved", None)
+                    if callable(candidate):
+                        executor = candidate
+                if executor is None:
+                    logger.warning(
+                        "[DeepScraper] 已提供 reserve_search 但缺少 search_fallback，"
+                        "且无法从回调所属 SearchManager 配对执行器，停止转载搜索"
+                    )
+                    return None
+                for query in search_queries:
+                    try:
+                        if not self.reserve_search(query):
+                            logger.debug(f"[DeepScraper] 转载查询未获预留（去重/预算）: {query}")
+                            continue
+                        # executor 必须执行“已预留”查询，不得再次扣费。
+                        results = executor(query, max_results=3) or []
+                        for r in results:
+                            content = r.get("content", "") if isinstance(r, dict) else getattr(r, "content", "")
+                            r_url = r.get("url", "") if isinstance(r, dict) else getattr(r, "url", "")
+                            if content and len(content) > 200:
+                                logger.info(
+                                    f"[DeepScraper] 搜索合法来源成功: "
+                                    f"原始={url[:50]}... → 合法来源={r_url[:50]}..."
+                                )
+                                return content[:15000]
+                    except Exception as e:
+                        logger.debug(f"[DeepScraper] 托管转载搜索失败: {e}")
+                        continue
+                return None
+
+            if not self.allow_independent_fallback:
+                logger.debug("[DeepScraper] 未接入主搜索预留回调，禁止独立 SearchManager 兜底")
+                return None
+
+            # 仅直接 API 调用的独立兜底；引擎托管路径不得进入这里。
+            return self._independent_legal_search(url, search_queries)
+
+        except Exception as e:
+            logger.debug(f"[DeepScraper] 搜索合法来源异常: {e}")
+            return None
+
+    def _independent_legal_search(self, url: str, search_queries=None) -> Optional[str]:
+        """直接 API 兼容路径：自行创建 shared SearchManager（无主预算时才允许）。"""
+        try:
+            if search_queries is None:
+                title_keywords = self._extract_title_from_url(url)
+                if not title_keywords:
+                    return None
+                search_queries = [
+                    f'"{title_keywords}" 转载 引用 摘要',
+                    f'"{title_keywords}" 数据 要点',
+                ]
             for query in search_queries:
                 try:
                     from shared.search import SearchManager, SearchConfig
@@ -307,6 +392,12 @@ class DeepScraper:
     def _screenshot_url(self, url: str) -> Optional[str]:
         """使用BrowserManager（CloakBrowser优先）对URL截图，返回截图文件路径"""
         try:
+            from shared.agent_security import check_fetch_url
+            allowed, _ = check_fetch_url(
+                url, resolver=self.url_resolver,
+                blocked_domains=self.blocked_domains)
+            if not allowed:
+                return None
             from shared.browser_manager import BrowserManager
 
             with BrowserManager(headless=True) as bm:
@@ -314,7 +405,18 @@ class DeepScraper:
                 if not page:
                     return None
 
+                from shared.agent_security import install_playwright_url_guard
+                blocked_hops = install_playwright_url_guard(
+                    page, resolver=self.url_resolver,
+                    blocked_domains=self.blocked_domains)
                 page.goto(url, timeout=20000, wait_until="domcontentloaded")
+                if blocked_hops:
+                    return None
+                final_url = getattr(page, "url", "") or url
+                from shared.agent_security import check_fetch_url
+                allowed, _ = check_fetch_url(final_url, resolver=self.url_resolver)
+                if not allowed:
+                    return None
                 page.wait_for_timeout(3000)  # 等待页面渲染
 
                 # 保存截图到临时文件
@@ -420,15 +522,25 @@ class DeepScraper:
 #  便捷函数 —— 供 engine.py 直接调用
 # ============================================================
 
-def deep_scrape_results(results: list, cfg: dict) -> list:
+def deep_scrape_results(results: list, cfg: dict, reserve_search=None,
+                        search_fallback=None, url_resolver=None) -> list:
     """便捷函数：对搜索结果做 Layer 2 全文深挖。
 
     Args:
-        results: 搜索结果列表（SearchResult 或 dict）
-        cfg:     配置字典
+        results: 搜索结果列表（SearchResult 或 dict）。
+        cfg: 配置字典。
+        reserve_search: 引擎必须传入的查询预留回调 ``(query) -> bool``。
+        search_fallback: 执行已预留查询的回调 ``(query, max_results=3) -> results``。
+        url_resolver: 可选 DNS 注入点（测试用）。
 
-    Returns:
-        增强后的结果列表（新增 full_content 字段）
+    未传 ``reserve_search`` 时关闭转载搜索，但仍允许不产生新查询的直接抓取；
+    这样 engine 旧调用不会另建 shared SearchManager 绕过预算。
     """
-    scraper = DeepScraper(cfg)
+    scraper = DeepScraper(
+        cfg,
+        reserve_search=reserve_search,
+        search_fallback=search_fallback,
+        url_resolver=url_resolver,
+        allow_independent_fallback=False,
+    )
     return scraper.scrape_batch(results)

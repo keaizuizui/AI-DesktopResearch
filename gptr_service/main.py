@@ -64,12 +64,14 @@ async def lifespan(app: FastAPI):
     logger.info("GPT-Researcher Service 启动中...")
     logger.info("=" * 50)
     
-    # 明确加载服务目录 .env；不依赖调用方当前工作目录。
+    # 固定独立启动环境快照（进程环境优先，其次服务 .env），供 reload 使用。
+    env_path = os.path.join(_SERVICE_DIR, ".env")
     try:
         from dotenv import load_dotenv
-        load_dotenv(os.path.join(_SERVICE_DIR, ".env"), override=False)
+        load_dotenv(env_path, override=False)
     except ImportError:
         pass
+    config.capture_startup_env(env_path)
 
     # 加载配置
     config.from_env()
@@ -78,6 +80,7 @@ async def lifespan(app: FastAPI):
     queue.configure(
         config.service.max_concurrent_tasks,
         max_pending=config.service.max_pending_tasks,
+        queue_timeout=config.service.queue_timeout,
     )
 
     # 探测本地 embedding 能力，自动确定安全分块长度（失败则降级为词面筛选）
@@ -87,8 +90,9 @@ async def lifespan(app: FastAPI):
         from core.embedding_check import probe_embedding
     probe = await probe_embedding(config.ollama.host, config.ollama.model, config.ollama.enabled)
     if not probe["enabled"]:
-        # 同步回配置，避免任务级 apply_to_env() 又把 embedding 打开
+        # 同步回配置，避免任务级 apply_to_env()/reload 又把 embedding 打开
         config.ollama.enabled = False
+        config._embedding_probe_disabled = True
 
     logger.info(f"[Config] LLM: {config.llm.smart_model}/{config.llm.fast_model}")
     logger.info(f"[Config] Search: {config.search.provider}")

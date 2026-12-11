@@ -59,6 +59,134 @@ def build_cfg(args) -> dict:
     return cfg
 
 
+def reset_gptr_connectivity_cooldown() -> None:
+    """只清空 GPTR 服务连通性冷却，保留查询去重、预算和其他运行状态。
+
+    评测题与题之间必须独立尝试本机服务；进程级冷却字典若不清空，第一题
+    服务未启动会让后续所有题直接跳过 GPTR。这里不重建 SearchManager，也
+    不清除 searched_queries / 缓存 / 预算。
+    """
+    try:
+        import search as search_module
+    except ImportError:
+        return
+    reset = getattr(search_module, "reset_gptr_circuit", None)
+    if callable(reset):
+        reset()
+        return
+    cooldowns = getattr(search_module, "_GPTR_UNAVAILABLE_UNTIL", None)
+    if isinstance(cooldowns, dict):
+        cooldowns.clear()
+
+
+def missing_gptr_modules() -> list:
+    """返回本地 GPTR 服务所需、但当前解释器缺失的核心模块。"""
+    import importlib.util
+
+    required = (
+        "langchain_core",
+        "langchain_community",
+        "langchain_classic",
+        "langchain_text_splitters",
+        "langchain_openai",
+        "tiktoken",
+        "aiofiles",
+        "json_repair",
+        "markdown",
+        "arxiv",
+        "pdfplumber",
+        "aiohttp",
+        "colorama",
+    )
+    missing = []
+    vendored_gptr = ROOT / "third_party" / "gpt_researcher" / "gpt_researcher" / "__init__.py"
+    if not vendored_gptr.is_file():
+        required = ("gpt_researcher",) + required
+    for name in required:
+        try:
+            if importlib.util.find_spec(name) is None:
+                missing.append(name)
+        except (ImportError, ModuleNotFoundError, ValueError):
+            missing.append(name)
+    return missing
+
+
+def _gptr_dependency_startup_error(bot, cfg: dict) -> str:
+    """仅在自动拉起的 GPTR 进程已退出且核心依赖缺失时给出安装提示。"""
+    if not cfg.get("gptr_auto_start", True):
+        return ""
+    gptr = getattr(getattr(bot, "searcher", None), "gptr", None)
+    if gptr is None or not getattr(gptr, "_auto_start_attempted", False):
+        return ""
+    process = getattr(gptr, "_service_proc", None)
+    if process is None:
+        return ""
+    try:
+        if process.poll() is None:
+            return ""
+    except Exception:
+        return ""
+    missing = missing_gptr_modules()
+    if not missing:
+        return ""
+    return (
+        "GPTR 本地服务自动启动失败，当前 Python 环境缺少核心依赖："
+        + ", ".join(missing)
+        + "。请安装扩展：python -m pip install \"xiaozui-research[gptr]\"；"
+        "源码运行可执行 python -m pip install -e \".[gptr]\"。"
+        "若使用已独立运行且健康的 GPTR 服务，请检查 gptr_service_url。"
+    )
+
+
+def _pipeline_mode(bot) -> object:
+    getter = getattr(bot, "get_pipeline_mode", None)
+    if callable(getter):
+        try:
+            value = getter()
+            if value:
+                return value
+        except Exception:
+            pass
+    store = getattr(bot, "_state_store", None)
+    data = getattr(store, "data", None)
+    if isinstance(data, dict) and data.get("pipeline_mode"):
+        return data["pipeline_mode"]
+    return getattr(bot, "pipeline_mode", None)
+
+
+def _clarification_answered(bot, metrics: dict) -> bool:
+    explicit = metrics.get("clarification_answered")
+    if explicit is not None:
+        return bool(explicit)
+    if metrics.get("clarification_skipped"):
+        return False
+    refined_task = str(getattr(bot, "refined_task", "") or "")
+    return any(marker in refined_task for marker in (
+        "【用户补充信息】", "【澄清问题自动回答】"
+    ))
+
+
+def clarification_display(metrics: dict):
+    """返回评测记录顶层的（状态, 问题数）；旧替身缺字段时标为未采集。"""
+    if ("clarification_question_count" not in metrics
+            and "clarification_skipped" not in metrics):
+        return "未采集", None
+    has_count = "clarification_question_count" in metrics
+    try:
+        count = int(metrics.get("clarification_question_count", 0) or 0) if has_count else None
+    except (TypeError, ValueError):
+        count = None
+    if metrics.get("clarification_answered") and count != 0:
+        return "已澄清", count
+    if metrics.get("clarification_skipped"):
+        return "未澄清", count
+    if count == 0:
+        return "不适用", 0
+    if count is None:
+        return "未采集", None
+    return "未澄清", count
+
+
 def collect_metrics(bot, elapsed: float) -> dict:
     """从 bot 收集评测指标。"""
     ledger = getattr(bot, "claim_ledger", None)
@@ -75,7 +203,7 @@ def collect_metrics(bot, elapsed: float) -> dict:
             cost = bot.cost_tracker.get_total()
         except Exception:
             cost = None
-    return {
+    metrics = {
         "elapsed_sec": elapsed,
         "materials": len(getattr(bot, "all_materials", []) or []),
         "chapters": len(getattr(bot, "chapters_md", []) or []),
@@ -87,7 +215,37 @@ def collect_metrics(bot, elapsed: float) -> dict:
         "quality_overall": quality.get("overall_quality"),
         "cost_estimated": cost,
         "coverage_notes": list(getattr(bot, "_coverage_notes", []) or []),
+        "pipeline_mode": _pipeline_mode(bot),
     }
+    get_eval_metrics = getattr(bot, "get_eval_metrics", None)
+    if callable(get_eval_metrics):
+        try:
+            extra = get_eval_metrics() or {}
+            if isinstance(extra, dict):
+                # 不允许覆盖 CLI 的运行/交付基础字段；pipeline_mode 是例外：
+                # 引擎以后若直接提供，应优先于外部读取 state 的兼容推断。
+                for key, value in extra.items():
+                    if key not in metrics:
+                        metrics[key] = value
+                    elif key == "pipeline_mode" and value:
+                        metrics[key] = value
+        except Exception as exc:
+            metrics["eval_metrics_error"] = f"{type(exc).__name__}: {exc}"
+    metrics["clarification_answered"] = _clarification_answered(bot, metrics)
+    if (metrics["clarification_answered"]
+            and not metrics.get("clarification_question_count")):
+        # 引擎对 callback 自动回答路径不保存 last_clarification。只统计
+        # 注入文本中的 Q: 行数，不提取/回传问题或答案正文。
+        refined_task = str(getattr(bot, "refined_task", "") or "")
+        section = refined_task.split("【澄清问题自动回答】", 1)[-1]
+        answered_count = len(re.findall(r"(?m)^Q[:：]\s*", section))
+        if answered_count:
+            metrics["clarification_question_count"] = answered_count
+    status, count = clarification_display(metrics)
+    metrics["clarification_status"] = status
+    if count is not None:
+        metrics["clarification_question_count"] = count
+    return metrics
 
 
 def _new_task_id() -> str:
@@ -125,9 +283,29 @@ def run_single(task: str, cfg: dict, deliver: bool = True) -> dict:
         run_cfg["task_id"] = _new_task_id()
 
     apply_config_to_env(run_cfg)
+    # 每题独立：只清 GPTR 连通性冷却，其他去重/预算/缓存状态保持不变。
+    reset_gptr_connectivity_cooldown()
     started = time.time()
-    bot = FusionResearchBot(run_cfg, gui=None)
-    asyncio.run(bot.run(task))
+    user_keys = run_cfg.get("_user_set_keys")
+    budget_explicit = ("max_search_budget" in user_keys
+                       if isinstance(user_keys, set) else None)
+    bot = FusionResearchBot(
+        run_cfg, gui=None,
+        search_budget=run_cfg.get("max_search_budget"),
+        search_budget_explicit=budget_explicit,
+    )
+    try:
+        asyncio.run(bot.run(task))
+    except Exception as exc:
+        hint = _gptr_dependency_startup_error(bot, run_cfg)
+        if hint:
+            raise RuntimeError(f"{exc}\n{hint}") from exc
+        raise
+    # 某些引擎路径会把 GPTR 搜索失败降级为空素材后继续；缺 extra 导致自动
+    # 启动进程已退出时仍需明确告知安装方式，不能让用户误以为只是无信源。
+    hint = _gptr_dependency_startup_error(bot, run_cfg)
+    if hint:
+        raise RuntimeError(hint)
     metrics = collect_metrics(bot, round(time.time() - started, 1))
     metrics["task"] = task
     metrics["task_id"] = run_cfg["task_id"]
@@ -137,16 +315,32 @@ def run_single(task: str, cfg: dict, deliver: bool = True) -> dict:
     if deliver:
         try:
             compiler = DeliverableCompiler(run_cfg["output_dir"], run_cfg, bot.llm)
-            path = compiler.compile_word(
-                bot.report_title,
-                bot.chapters_md,
-                bot.add_action_plan(),
-                source_appendix=bot._get_source_appendix(),
-                coverage_notes=getattr(bot, "_coverage_notes", None),
-            )
+            # 与 GUI 使用同一交付边界：成功才 complete，失败只重开 output。
+            deliver_report = getattr(bot, "deliver_compiled_report", None)
+            if callable(deliver_report):
+                path = deliver_report(compiler=compiler)
+            else:
+                path = compiler.compile_word(
+                    bot.report_title,
+                    bot.chapters_md,
+                    bot.add_action_plan(),
+                    source_appendix=bot._get_source_appendix(),
+                    coverage_notes=getattr(bot, "_coverage_notes", None),
+                )
+                mark_delivered = getattr(bot, "mark_output_delivered", None)
+                if callable(mark_delivered):
+                    mark_delivered(str(path or ""))
             metrics["report_path"] = str(path)
             metrics["report_delivered"] = True
         except Exception as e:
+            mark_failed = getattr(bot, "mark_output_failed", None)
+            if callable(mark_failed):
+                try:
+                    mark_failed(e)
+                except Exception as mark_exc:
+                    metrics["state_mark_error"] = (
+                        f"{type(mark_exc).__name__}: {mark_exc}"
+                    )
             metrics["deliver_error"] = f"{type(e).__name__}: {e}"
     return metrics
 
@@ -217,16 +411,27 @@ def _write_summary(results_dir: Path, run_id: str, results: list):
         f"- 执行完成：{sum(1 for r in results if r.get('run_completed'))}",
         f"- 报告交付：{sum(1 for r in results if r.get('report_delivered') is True)}",
         f"- 门禁通过：{sum(1 for r in results if r.get('gate_passed') is True)}",
+        f"- 未澄清：{sum(1 for r in results if r.get('clarification_status') == '未澄清')}",
+        f"- 已澄清：{sum(1 for r in results if r.get('clarification_status') == '已澄清')}",
+        f"- 不适用：{sum(1 for r in results if r.get('clarification_status') == '不适用')}",
         "",
-        "| ID | 执行 | 交付 | 耗时(s) | 素材 | 声明 | 支持率 | 门禁 | 成本估算 |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "> 澄清指标是 CLI 无头模式口径：无 GUI 且未配置 clarify_callback 时，"
+        "必问不会等待或自动回答；“未澄清”不等于 GUI 全流程未澄清。",
+        "",
+        "| ID | 执行 | 交付 | 澄清 | 问题数 | 管线 | 耗时(s) | 素材 | 声明 | 支持率 | 门禁 | 成本估算 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in results:
         m = r.get("metrics", {})
         delivered = r.get("report_delivered")
+        status = r.get("clarification_status") or "未采集"
+        question_count = r.get("clarification_question_count")
+        if question_count is None:
+            question_count = "—"
         lines.append(
             f"| {r['id']} | {'完成' if r.get('run_completed') else '失败'} | "
             f"{'成功' if delivered is True else '失败' if delivered is False else '未要求'} | "
+            f"{status} | {question_count} | {r.get('pipeline_mode') or m.get('pipeline_mode') or '—'} | "
             f"{m.get('elapsed_sec', '—')} | {m.get('materials', '—')} | "
             f"{m.get('claims_total', '—')} | {m.get('support_ratio', '—')} | "
             f"{'通过' if r.get('gate_passed') else '不通过' if r.get('gate_passed') is False else '—'} | "
@@ -282,12 +487,18 @@ def cmd_eval(args) -> int:
             if report_delivered is None and not args.no_deliver:
                 # 兼容旧调用方/测试替身：有交付路径且无交付异常才算成功。
                 report_delivered = bool(metrics.get("report_path")) and not metrics.get("deliver_error")
+            clarification_status, clarification_count = clarification_display(metrics)
             record = {
                 "id": qid,
                 "ok": True,
                 "run_completed": True,
                 "report_delivered": report_delivered,
                 "gate_passed": metrics.get("gate_passed"),
+                "pipeline_mode": metrics.get("pipeline_mode"),
+                "clarification_status": clarification_status,
+                "clarification_question_count": clarification_count,
+                "clarification_answered": bool(metrics.get("clarification_answered")),
+                "clarification_skipped": bool(metrics.get("clarification_skipped")),
                 "metrics": metrics,
             }
             if metrics.get("deliver_error"):
@@ -303,6 +514,11 @@ def cmd_eval(args) -> int:
                 "run_completed": False,
                 "report_delivered": False,
                 "gate_passed": None,
+                "pipeline_mode": None,
+                "clarification_status": "未采集",
+                "clarification_question_count": None,
+                "clarification_answered": False,
+                "clarification_skipped": None,
                 "error": f"{type(e).__name__}: {e}",
             })
             print(f"[评测] {qid} 失败：{type(e).__name__}: {e}")

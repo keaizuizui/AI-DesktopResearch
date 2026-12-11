@@ -1,3 +1,6 @@
+import asyncio
+import inspect
+
 import json_repair
 
 from gpt_researcher.llm_provider.generic.base import ReasoningEfforts
@@ -32,7 +35,20 @@ async def get_search_results(query: str, retriever: Any, query_domains: List[str
     else:
         search_retriever = retriever(query, query_domains=query_domains)
     
-    return search_retriever.search()
+    search_kwargs = {}
+    cfg = getattr(getattr(researcher, "cfg", None), "max_search_results_per_query", None)
+    if cfg is not None:
+        try:
+            parameters = inspect.signature(search_retriever.search).parameters
+            if "max_results" in parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+            ):
+                search_kwargs["max_results"] = cfg
+        except (TypeError, ValueError):
+            pass
+
+    # 多数 retriever 的 search() 是同步 requests 调用；首次检索不能阻塞事件循环。
+    return await asyncio.to_thread(search_retriever.search, **search_kwargs)
 
 async def generate_sub_queries(
     query: str,

@@ -233,6 +233,7 @@ class HybridMemoryStore:
         self.bm25_store = BM25Store()
         self.llm = llm
         self._all_metas: List[Dict] = []
+        self._tombstoned_ids: set = set()
 
     def _compress_fact_card(self, result: SearchResult) -> str:
         if not self.cfg.get("enable_fact_compression", True) or not self.llm or not self.llm.available:
@@ -337,6 +338,10 @@ class HybridMemoryStore:
         raw_texts = [f"{r.title} {r.content[:800]}" for r in results]
         self.bm25_store.add(raw_texts, metas)
         self._all_metas.extend(metas)
+        if not hasattr(self, "_tombstoned_ids"):
+            self._tombstoned_ids = set()
+        self._tombstoned_ids.difference_update(
+            meta.get("material_id") for meta in metas if meta.get("material_id"))
 
     def add_fast(self, results: List[SearchResult]):
         """快速添加（跳过LLM压缩），用于批量搜索结果入库。
@@ -367,6 +372,55 @@ class HybridMemoryStore:
         raw_texts = [f"{r.title} {r.content[:800]}" for r in results]
         self.bm25_store.add(raw_texts, metas)
         self._all_metas.extend(metas)
+        if not hasattr(self, "_tombstoned_ids"):
+            self._tombstoned_ids = set()
+        self._tombstoned_ids.difference_update(
+            meta.get("material_id") for meta in metas if meta.get("material_id"))
+
+    @staticmethod
+    def _meta_material_id(meta: Dict) -> str:
+        return str((meta or {}).get("material_id") or "")
+
+    def _active_metas(self) -> List[Dict]:
+        tombstoned = getattr(self, "_tombstoned_ids", set())
+        return [m for m in self._all_metas
+                if self._meta_material_id(m) not in tombstoned]
+
+    def remove(self, material_ids=None, urls=None) -> int:
+        """逻辑删除素材并在检索结果中过滤；重复调用幂等。
+
+        不直接改动向量/BM25 的内部数组，避免分块与 metas 位置错位；
+        tombstone 同时作用于 get_by_ids/search。
+        """
+        id_set = {str(x) for x in (material_ids or []) if x}
+        url_set = {str(x) for x in (urls or []) if x}
+        if not id_set and not url_set:
+            return 0
+        removed = 0
+        for meta in self._all_metas:
+            mid = self._meta_material_id(meta)
+            if not mid or mid in self._tombstoned_ids:
+                continue
+            if mid in id_set or (url_set and str(meta.get("url") or "") in url_set):
+                self._tombstoned_ids.add(mid)
+                removed += 1
+        return removed
+
+    def tombstone(self, material_id: str) -> int:
+        """remove 的单 ID 显式别名，供引擎/恢复流程逐条失效。"""
+        return self.remove(material_ids=[material_id])
+
+    def retain(self, material_ids) -> int:
+        """只保留当前 all_materials 中的稳定 ID，返回新 tombstone 数。"""
+        keep = {str(x) for x in (material_ids or []) if x}
+        stale = [self._meta_material_id(m) for m in self._all_metas
+                 if self._meta_material_id(m) and self._meta_material_id(m) not in keep]
+        return self.remove(material_ids=stale)
+
+    def rebuild(self, results: List[SearchResult]) -> None:
+        """按引擎当前 all_materials 全量重建可检索记忆。"""
+        self.clear()
+        self.add_fast(list(results or []))
 
     def search(self, query: str, top_k: int = 10, vector_weight: float = 0.7) -> List[Dict]:
         vec_results = self.vector_store.search(query, top_k=top_k * 2)
@@ -396,7 +450,9 @@ class HybridMemoryStore:
                     "meta": item["meta"],
                 }
 
-        items = list(fused.values())
+        tombstoned = getattr(self, "_tombstoned_ids", set())
+        items = [item for item in fused.values()
+                 if self._meta_material_id(item.get("meta", {})) not in tombstoned]
         if not items:
             return []
         max_score = max(i["score"] for i in items)
@@ -409,16 +465,19 @@ class HybridMemoryStore:
     def get_by_ids(self, idxs: List) -> List[Dict]:
         """优先按 material_id 获取；旧的 0-based 整数索引仅作兼容回退。"""
         results = []
+        active_metas = self._active_metas()
+        tombstoned = getattr(self, "_tombstoned_ids", set())
         for idx in idxs:
             meta = None
             if isinstance(idx, str) and idx.startswith("mat_"):
-                meta = next((m for m in self._all_metas
+                meta = next((m for m in active_metas
                              if m.get("material_id") == idx), None)
-            elif isinstance(idx, int):
+            elif isinstance(idx, int) and not isinstance(idx, bool):
                 # 旧调用方传 0-based；新大纲若传 1-based，由 engine 负责转换。
-                if 0 <= idx < len(self._all_metas):
-                    meta = self._all_metas[idx]
-            if meta is not None:
+                # 索引必须落在未删除序列上，不能引用已 tombstone 的旧位置。
+                if 0 <= idx < len(active_metas):
+                    meta = active_metas[idx]
+            if meta is not None and meta.get("material_id") not in tombstoned:
                 results.append({"meta": meta, "text": "", "score": 1.0})
         return results
 
@@ -426,3 +485,4 @@ class HybridMemoryStore:
         self.vector_store.clear()
         self.bm25_store.clear()
         self._all_metas.clear()
+        self._tombstoned_ids.clear()

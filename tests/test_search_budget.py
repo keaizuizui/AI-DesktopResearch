@@ -98,8 +98,62 @@ def make_bot(state, manager, cfg=None):
 
 
 @pytest.fixture(autouse=True)
-def disable_security_guard(monkeypatch):
+def allow_search_queries(monkeypatch):
+    class AllowGuard:
+        def govern_search(self, query, agent_id="research"):
+            return True, "", {}
+
+    monkeypatch.setattr(search_module, "_SECURITY_AVAILABLE", True)
+    monkeypatch.setattr(search_module, "get_security_guard", lambda: AllowGuard())
+
+
+def test_search_fails_closed_when_security_module_unavailable(monkeypatch):
+    state = ResearchState(search_budget=2)
+    manager, adapter = make_manager(state, FakeAdapter(results=True))
     monkeypatch.setattr(search_module, "_SECURITY_AVAILABLE", False)
+
+    assert manager.search("安全模块缺失时不得外发") == []
+    assert adapter.calls == []
+    assert state.search_budget == 2
+
+
+def test_search_fails_closed_when_security_guard_raises(monkeypatch):
+    state = ResearchState(search_budget=2)
+    manager, adapter = make_manager(state, FakeAdapter(results=True))
+
+    def broken_guard():
+        raise RuntimeError("guard unavailable")
+
+    monkeypatch.setattr(search_module, "get_security_guard", broken_guard)
+
+    assert manager.search("安全检查异常时不得外发") == []
+    assert adapter.calls == []
+    assert state.search_budget == 2
+
+
+def test_blocked_query_cannot_be_served_from_cache(monkeypatch):
+    state = ResearchState(search_budget=2)
+    manager, adapter = make_manager(state, FakeAdapter(results=True))
+    assert len(manager.search("先缓存的查询")) == 1
+
+    class DenyGuard:
+        def govern_search(self, query, agent_id="research"):
+            return False, "测试阻断", {}
+
+    monkeypatch.setattr(search_module, "get_security_guard", lambda: DenyGuard())
+
+    assert manager.search("先缓存的查询") == []
+    assert len(adapter.calls) == 1
+
+
+def test_external_query_reservation_fails_closed(monkeypatch):
+    state = ResearchState(search_budget=2)
+    manager, _ = make_manager(state, FakeAdapter(results=True))
+    monkeypatch.setattr(search_module, "_SECURITY_AVAILABLE", False)
+
+    assert manager.reserve_external_query("外部回退查询") is False
+    assert manager._pending_reservations == set()
+    assert state.search_budget == 2
 
 
 def test_consume_budget_rejects_non_positive_and_partially_consumes():

@@ -102,7 +102,7 @@ def test_adjacent_multiple_citations_are_checked_until_support_is_found():
     assert claim.status == ClaimStatus.SUPPORTED
     assert claim.meta["number_miss"] is False
     assert claim.meta["citation_index"] == 2
-    assert claim.source_id == "material:2"
+    assert claim.source_id == f"material:{materials[1].material_id}"
     assert claim.meta["citation_indices"] == [1, 2]
     assert claim.meta["verified_citation_indices"] == [2]
 

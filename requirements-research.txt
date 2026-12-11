@@ -1,6 +1,9 @@
-# 小醉桌面研究 — 桌面调研最小依赖
+# 小醉桌面研究 — 桌面 GUI / 源码运行的最小依赖（手工维护的独立清单）
 # 安装：pip install -r requirements-research.txt
 # Python 3.10+；Windows 优先，macOS/Linux 需额外安装 tkinter
+# 与 pyproject.toml 的基础 dependencies 用途相近但不完全相同：本清单含
+# sv-ttk，pyproject 另含 GPTR 服务所需的 fastapi/uvicorn。发布 wheel 时以
+# pyproject.toml 为准；本文件不是由 pyproject 自动生成的锁定文件。
 
 # 桌面 GUI（未安装时自动回退 ttk 默认主题）
 sv-ttk>=2.6.1

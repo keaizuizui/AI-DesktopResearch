@@ -130,7 +130,7 @@ TTD-DR 框架基于骨架分层注入素材，扩写当前章节；最终所有�
 
 ### 计划是一份合同
 
-计划包含调研方向、核心追问和搜索批次，但不允许规定“第一章几页”。章节结构必须由素材决定。风险提醒不再固定出现：只有需求明确涉及风险、合规或下行压力时才写，且不单独成章；检索计划与搜索批次也不进报告目录。计划确认后，搜索次数 = 批次数 × 迭代数，预算写死在 `ResearchState` 里；后面补什么、大纲够不够，都对照这份计划判断。
+计划包含调研方向、核心追问和搜索批次，但不允许规定“第一章几页”。章节结构必须由素材决定。风险提醒不再固定出现：只有需求明确涉及风险、合规或下行压力时才写，且不单独成章；检索计划与搜索批次也不进报告目录。计划确认后，搜索批次 × 迭代数给出查询计划，实际外部查询受 `ResearchState` 预算硬上限约束；默认值和路线上限由代码控制，用户在策略页显式设置的预算优先。后面补什么、大纲够不够，都对照这份计划判断。
 
 ### 缺什么补什么，但绝不失控
 
@@ -243,7 +243,7 @@ python cli.py run "分析中国无糖茶市场" --dry-run
 python cli.py eval --limit 3
 ```
 
-`pip install -e .` 后可用 `xiaozui-research` 代替 `python cli.py`。当前只支持 editable 安装；非 editable 安装不会带上 `调研工具` 源码目录，需要通过 `XIAOZUI_RESEARCH_DIR` 指向源码位置。评测指标口径见 [eval/README.md](eval/README.md)。
+`pip install .` 或 `pip install -e .` 后可用 `xiaozui-research` 代替 `python cli.py`。标准 wheel 已包含 CLI、映射为 `research_tool` 的调研工具源码、`shared` 与评测题库；只有自行裁剪打包或直接复制 `cli.py` 的场景，才需要通过 `XIAOZUI_RESEARCH_DIR` 指向源码目录。评测指标口径见 [eval/README.md](eval/README.md)。
 
 ### 5. 可选服务
 
@@ -278,11 +278,16 @@ GPTR 失败时的行为：
 GPT Researcher 服务：
 
 ```powershell
-pip install -r gptr_service\requirements.txt
+# 源码运行：安装仓库内已打补丁的 GPTR 及其核心依赖
+python -m pip install -e ".[gptr]"
+# wheel 安装：python -m pip install "xiaozui-research[gptr]"
+
 # 本机地址且 gptr_auto_start=true 时，应用会自动拉起；
 # 也可以手动启动：
 python gptr_service\main.py
 ```
+
+`gptr_service/requirements.txt` 是独立部署服务时的依赖清单，仍声明上游 `gpt-researcher`；它与桌面端 `[gptr]` extra 不是同一条安装路径。桌面端优先使用 `[gptr]`，确保运行的是本仓库 `third_party/` 中已修补的版本，不要在同一环境再安装未打补丁的上游包覆盖它。
 
 凭据约定：服务按单 Key 运行，一次调研从规划到成稿使用同一个 Key，正常使用无需配置多 Key。只有在确有多个不同 Key 的调用方并发提交时，才需要分别启动独立实例。
 
@@ -402,7 +407,7 @@ AI-DesktopResearch/
 | 证据层 | `[n]` 编号（全局序号）、来源附录、S/A/B/C 分级、声明状态、引用编号范围校验、数值双向比对（编号 + 数值是否在素材原文）、引用支持率、数据密度与来源多样性门禁、质量门禁接线 |
 | 写作层 | 逐章扩写 + 定向补搜 + 事实核查 + 双向审稿 + 编造检测 + 跨章上下文；超预算精简 |
 | 交付层 | Word（A4 / 2.5cm 边距 / 表格 9pt / 图片 5 英寸）、Excel、图表（数值表直读 → Plotly → Mermaid → Matplotlib）、Dashboard、精炼版（含表格） |
-| 安全层 | 随机密钥加密、域黑名单、输入防护、工具调用策略与审计、提示注入后缀防护 |
+| 安全层 | 随机密钥加密、输入防护、提示注入后缀、工具调用审计；本机抓取统一执行公网 IP/DNS 校验、robots 与 `user_domain_blacklist` 域名黑名单；GPTR 文本结果另按内置低质量文档站清单过滤。`AgentSecurityGuard` 的交互式 URL 白名单策略属于独立策略 API，不作为每条搜索结果的自动放行名单 |
 | 恢复层 | 阶段状态、素材、大纲、章节逐段落盘；重试跳过已完成阶段 |
 
 ## 测试
@@ -419,7 +424,7 @@ python -m pytest -q
 python test_guards.py
 python test_regression.py
 python test_engine.py --quick
-python -m unittest test_audit_fixes -v
+python -m unittest test_audit_fixes -v   # 在 调研工具/ 目录内运行
 ```
 
 新增的 `tests/` 覆盖预算、恢复、素材身份、引用归因、缓存、输入防护、GPTR 服务和 CLI。默认使用 mock/临时状态，不调用真实 API、不启动 Ollama、不访问网络。完整真实端到端调研需要配置 Key 与本机服务；`test_broad_research.py` 是手动实时脚本，不属于默认离线测试。

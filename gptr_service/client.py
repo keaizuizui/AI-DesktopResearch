@@ -56,6 +56,7 @@ class GPTResearcherClient:
         config: Optional[Dict[str, Any]] = None,
         priority: int = 2,
         timeout: int = 600,
+        queue_timeout: Optional[int] = None,
     ) -> str:
         """
         提交研究任务并等待结果（同步模式）
@@ -81,12 +82,14 @@ class GPTResearcherClient:
             "config": config or {},
             "priority": priority,
             "timeout": timeout,
+            "queue_timeout": queue_timeout,
         })
         resp.raise_for_status()
         task_id = resp.json()["task_id"]
         logger.info(f"[GPTR Client] 任务已提交: {task_id}")
-        
+
         # 轮询等待结果（用单调时钟覆盖 HTTP 请求耗时）
+        remote_terminal = False
         try:
             poll_interval = 3
             deadline = time.monotonic() + timeout
@@ -114,7 +117,8 @@ class GPTResearcherClient:
                     elapsed = timeout - max(0.0, deadline - time.monotonic())
                     logger.info(f"[GPTR Client] 任务完成: {task_id}, 耗时 {elapsed:.0f}s")
                     return task["result"]
-                elif status in ("failed", "timeout", "cancelled"):
+                elif status in ("failed", "timeout", "queue_timeout", "cancelled"):
+                    remote_terminal = True
                     error = task.get("error", "未知错误")
                     logger.error(f"[GPTR Client] 任务失败: {task_id}, 原因: {error}")
                     raise RuntimeError(f"GPT-Researcher 任务失败: {error}")
@@ -124,16 +128,40 @@ class GPTResearcherClient:
             if isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
                 raise TimeoutError(f"GPT-Researcher 任务超时: {task_id}") from exc
             raise
+        except asyncio.CancelledError:
+            await self._best_effort_cancel(task_id)
+            raise
+        except Exception:
+            # 远端已进入失败/取消终态时无需 DELETE；其他轮询异常要清理远端任务。
+            if not remote_terminal:
+                await self._best_effort_cancel(task_id)
+            raise
 
+        # 本地轮询截止且未观察到终态。
         await self._best_effort_cancel(task_id)
         raise TimeoutError(f"GPT-Researcher 任务超时: {task_id}")
 
     async def _best_effort_cancel(self, task_id: str):
-        """取消请求本身也必须有短截止时间，不能拖长调用方总超时。"""
+        """短截止、shield 的远端取消；不覆盖调用方原始异常。"""
         try:
-            await asyncio.wait_for(self.cancel(task_id), timeout=3.0)
+            cancel_task = asyncio.create_task(self.cancel(task_id))
+        except RuntimeError:
+            return
+
+        def _consume_exception(done):
+            try:
+                done.exception()
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        cancel_task.add_done_callback(_consume_exception)
+        try:
+            await asyncio.wait_for(asyncio.shield(cancel_task), timeout=3.0)
+        except asyncio.CancelledError:
+            # 调用方仍在取消：让后台取消请求继续，不等待它而掩盖原始取消。
+            logger.debug("[GPTR Client] 调用方取消中断了等待远端取消确认: %s", task_id)
         except Exception:
-            logger.debug("[GPTR Client] 超时后的远端取消失败: %s", task_id)
+            logger.debug("[GPTR Client] 中止后的远端取消失败: %s", task_id)
     
     async def submit_async(
         self,
@@ -143,6 +171,7 @@ class GPTResearcherClient:
         config: Optional[Dict[str, Any]] = None,
         priority: int = 2,
         timeout: int = 600,
+        queue_timeout: Optional[int] = None,
     ) -> str:
         """
         提交研究任务（异步模式，只返回 task_id）
@@ -159,6 +188,7 @@ class GPTResearcherClient:
             "config": config or {},
             "priority": priority,
             "timeout": timeout,
+            "queue_timeout": queue_timeout,
         })
         resp.raise_for_status()
         task_id = resp.json()["task_id"]

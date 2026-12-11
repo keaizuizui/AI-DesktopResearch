@@ -3,17 +3,19 @@
 GPT-Researcher 工作器 - 实际执行研究任务
 """
 import asyncio
+import contextlib
 import json
+import os
 import warnings
 import logging
 from typing import Optional
 
 if __package__ and __package__.split(".")[0] == "gptr_service":
     from .queue import ResearchTask, TaskStatus
-    from ..config.settings import config
+    from ..config.settings import config, validate_task_llm_config
 else:  # python main.py / uvicorn main:app（服务目录在 sys.path）
     from core.queue import ResearchTask, TaskStatus
-    from config.settings import config
+    from config.settings import config, validate_task_llm_config
 
 
 class GPTRWorker:
@@ -37,6 +39,8 @@ class GPTRWorker:
         只在序列化副本上改 role，不修改调用方字典，避免副作用外溢。
         """
         import json as _json
+        if getattr(_json.dumps, "_gptr_developer_role_patch", False):
+            return
         _orig_json_dumps = _json.dumps
         
         def _normalized(obj):
@@ -58,6 +62,8 @@ class GPTRWorker:
         def _patched_json_dumps(obj, *args, **kwargs):
             return _orig_json_dumps(_normalized(obj), *args, **kwargs)
         
+        _patched_json_dumps._gptr_developer_role_patch = True
+        _patched_json_dumps._gptr_original_json_dumps = _orig_json_dumps
         _json.dumps = _patched_json_dumps
     
     def _suppress_warnings(self):
@@ -81,42 +87,77 @@ class GPTRWorker:
             sys.modules['langchain_mcp_adapters'] = MagicMock()
             sys.modules['langchain_mcp_adapters.client'] = MagicMock()
     
+    @contextlib.contextmanager
+    def _task_environment(self, task_config: dict):
+        """在执行锁内临时注入任务环境，退出（含异常/取消）后完整恢复。"""
+        previous = dict(os.environ)
+        try:
+            config.apply_to_env()
+            overrides = {}
+
+            if task_config.get("search_provider"):
+                overrides["RETRIEVER"] = str(task_config["search_provider"])
+                overrides["SEARCH_PROVIDER"] = str(task_config["search_provider"])
+
+            api_key = task_config.get("llm_api_key")
+            base_url = task_config.get("llm_base_url")
+            if api_key:
+                overrides["OPENAI_API_KEY"] = str(api_key)
+            if base_url:
+                overrides["OPENAI_BASE_URL"] = str(base_url)
+                overrides["OPENAI_API_BASE"] = str(base_url)
+
+            # 搜索 Key 独立：未传时保留全局搜索 Key，绝不用 LLM Key 覆盖。
+            search_key = task_config.get("search_api_key")
+            if search_key:
+                overrides["DEEPSEEK_API_KEY"] = str(search_key)
+
+            max_results = task_config.get("max_search_results")
+            if max_results is not None:
+                max_results = max(1, int(max_results))
+                overrides["MAX_SEARCH_RESULTS_PER_QUERY"] = str(max_results)
+
+            language = task_config.get("language")
+            if language:
+                overrides["LANGUAGE"] = str(language)
+
+            os.environ.update(overrides)
+            yield
+        finally:
+            os.environ.clear()
+            os.environ.update(previous)
+
     def _apply_config(self, task_config: dict):
-        """应用任务级配置。
-
-        GPTR 的 LLM/检索客户端直接读环境变量，任务级凭据必须注入环境才生效；
-        /config/reload 之后仍以任务传入的凭据为准。
-        """
-        # 先应用全局配置
+        """兼容旧调用：只应用任务覆盖，不负责恢复；新执行路径使用上下文。"""
         config.apply_to_env()
-
-        # 任务级搜索源仍通过环境变量生效（不涉及凭据）
         if task_config.get("search_provider"):
-            import os
-            os.environ["RETRIEVER"] = task_config["search_provider"]
+            os.environ["RETRIEVER"] = str(task_config["search_provider"])
+            os.environ["SEARCH_PROVIDER"] = str(task_config["search_provider"])
+        if task_config.get("llm_api_key"):
+            os.environ["OPENAI_API_KEY"] = str(task_config["llm_api_key"])
+        if task_config.get("llm_base_url"):
+            os.environ["OPENAI_BASE_URL"] = str(task_config["llm_base_url"])
+            os.environ["OPENAI_API_BASE"] = str(task_config["llm_base_url"])
+        if task_config.get("search_api_key"):
+            os.environ["DEEPSEEK_API_KEY"] = str(task_config["search_api_key"])
+        if task_config.get("max_search_results") is not None:
+            value = max(1, int(task_config["max_search_results"]))
+            os.environ["MAX_SEARCH_RESULTS_PER_QUERY"] = str(value)
 
-        # 任务级凭据优先级最高，覆盖环境中的旧 Key
-        api_key = task_config.get("llm_api_key")
-        base_url = task_config.get("llm_base_url")
-        if api_key:
-            import os
-            prev = os.environ.get("OPENAI_API_KEY", "")
-            if prev and api_key != prev:
-                self.logger.warning(
-                    "[Credential] 检测到任务 Key 与进程当前 Key 不同；本服务按单 Key 设计，"
-                    "正常使用不会出现此提示，仅在多个不同 Key 并发提交时需拆分实例"
-                )
-            os.environ["OPENAI_API_KEY"] = api_key
-            os.environ["DEEPSEEK_API_KEY"] = api_key
-        if base_url:
-            import os
-            os.environ["OPENAI_BASE_URL"] = base_url
-            os.environ["OPENAI_API_BASE"] = base_url
-    
+    async def execute_unlocked(self, task: ResearchTask) -> str:
+        """调用方持有 _execution_lock，且已完成 started/执行超时计时。"""
+        return await self._execute(task)
+
     async def execute(self, task: ResearchTask) -> str:
         """串行执行含进程环境修改的完整研究过程。"""
         async with self._execution_lock:
-            return await self._execute(task)
+            validate_task_llm_config(task.config)
+            task.status = TaskStatus.RUNNING
+            if task.started_at is None:
+                import time
+                task.started_at = time.time()
+            timeout = float(task.timeout or config.service.task_timeout or 600)
+            return await asyncio.wait_for(self._execute(task), timeout=timeout)
 
     async def _execute(self, task: ResearchTask) -> str:
         """
@@ -129,64 +170,62 @@ class GPTRWorker:
             研究报告文本
         """
         self.logger.info(f"[Task {task.task_id}] 开始执行")
-        
-        # Mock 依赖
         self._mock_langchain_mcp()
-        
-        # 应用配置
-        self._apply_config(task.config)
-        
-        # 动态导入 GPT-Researcher
-        from gpt_researcher import GPTResearcher
-        
-        # 创建 researcher 实例
-        researcher = GPTResearcher(
-            query=task.query,
-            report_type=task.report_type,
-            tone=task.tone,
-        )
-        
-        # 动态注入配置
-        if hasattr(researcher, 'cfg') and researcher.cfg is not None:
-            cfg = researcher.cfg
-            cfg.smart_llm_model = task.config.get("smart_model", config.llm.smart_model)
-            cfg.fast_llm_model = task.config.get("fast_model", config.llm.fast_model)
-            cfg.smart_llm_provider = "openai"
-            cfg.fast_llm_provider = "openai"
-            cfg.llm_provider = "openai"
-            
-            # API 配置
-            api_key = task.config.get("llm_api_key", config.llm.api_key)
-            base_url = task.config.get("llm_base_url", config.llm.base_url)
-            if api_key:
-                cfg.openai_api_key = api_key
-            if base_url:
-                cfg.openai_api_base = base_url
-        
-        # 更新任务状态
-        task.stage = "researching"
-        task.progress = 10
-        
-        # 执行研究
-        timeout = float(task.timeout or config.service.task_timeout or 600)
-        try:
-            report = await asyncio.wait_for(researcher.conduct_research(), timeout=timeout)
-            text = report if isinstance(report, str) else (
-                json.dumps(report, ensure_ascii=False) if report else ""
+
+        # 从导入、构造到整个研究过程都使用同一任务环境；锁保证进程内不串号。
+        with self._task_environment(task.config):
+            from gpt_researcher import GPTResearcher
+
+            researcher = GPTResearcher(
+                query=task.query,
+                report_type=task.report_type,
+                tone=task.tone,
             )
-            min_chars = int(getattr(config.service, "min_report_chars", 200) or 200)
-            if len(text.strip()) < min_chars:
-                raise RuntimeError(f"GPTR 返回空上下文（{len(text.strip())} 字符），按失败处理")
-            task.progress = 100
-            task.stage = "completed"
-            self.logger.info(f"[Task {task.task_id}] 完成（{len(text)} 字符）")
-            return text
-        except asyncio.TimeoutError:
-            self.logger.error(f"[Task {task.task_id}] 超时（{timeout:.0f}s）")
-            raise
-        except Exception as e:
-            self.logger.exception(f"[Task {task.task_id}] 失败: {e}")
-            raise
+
+            if hasattr(researcher, 'cfg') and researcher.cfg is not None:
+                cfg = researcher.cfg
+                cfg.smart_llm_model = task.config.get("smart_model", config.llm.smart_model)
+                cfg.fast_llm_model = task.config.get("fast_model", config.llm.fast_model)
+                cfg.smart_llm_provider = "openai"
+                cfg.fast_llm_provider = "openai"
+                cfg.strategic_llm_provider = "openai"
+                cfg.llm_provider = "openai"
+
+                api_key = task.config.get("llm_api_key", config.llm.api_key)
+                base_url = task.config.get("llm_base_url", config.llm.base_url)
+                if api_key:
+                    cfg.openai_api_key = api_key
+                if base_url:
+                    cfg.openai_api_base = base_url
+
+                max_results = task.config.get("max_search_results")
+                if max_results is not None:
+                    cfg.max_search_results_per_query = max(1, int(max_results))
+
+            task.stage = "researching"
+            task.progress = 10
+
+            try:
+                # 执行超时由 queue/worker 外层统一计时，避免重复 wait_for。
+                report = await researcher.conduct_research()
+                text = report if isinstance(report, str) else (
+                    json.dumps(report, ensure_ascii=False) if report else ""
+                )
+                min_chars = int(getattr(config.service, "min_report_chars", 200) or 200)
+                if len(text.strip()) < min_chars:
+                    raise RuntimeError(f"GPTR 返回空上下文（{len(text.strip())} 字符），按失败处理")
+                task.progress = 100
+                task.stage = "completed"
+                self.logger.info(f"[Task {task.task_id}] 完成（{len(text)} 字符）")
+                return text
+            except asyncio.TimeoutError:
+                self.logger.error(f"[Task {task.task_id}] 研究执行超时")
+                raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.logger.exception(f"[Task {task.task_id}] 失败: {e}")
+                raise
     
     async def execute_with_progress(self, task: ResearchTask, progress_callback) -> str:
         """

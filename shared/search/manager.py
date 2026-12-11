@@ -1,8 +1,11 @@
 """
-shared/search/manager — SearchManager 统一入口
-=================================================
+shared/search/manager — 独立 API / 旧调用方的搜索入口
+=====================================================
 
-统一管理所有搜索适配器，提供一站式搜索接口。
+注意：桌面调研主链路（engine、批次搜索、GPTR 回退、预算与查询预留）使用
+``调研工具/search.py`` 的 SearchManager，不经过本类。本类只服务直接调用
+shared API 的场景及 DeepScraper 的独立兼容兜底；主链路不得另建本类绕过
+统一预算、去重和安全治理。
 
 使用方式：
     from shared.search import SearchManager, SearchConfig

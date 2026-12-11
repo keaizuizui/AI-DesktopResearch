@@ -97,12 +97,26 @@ def _shared_to_search_result(r) -> SearchResult:
         confidence=getattr(r, 'confidence', 0.0),
         fact_card=getattr(r, 'fact_card', ''),
         data_type=getattr(r, 'data_type', 'unknown'),
+        published_date=getattr(r, 'published_date', '') or '',
+        searched_at=getattr(r, 'searched_at', '') or '',
+        relevance_score=getattr(r, 'relevance_score', 0.0),
+        data_density=getattr(r, 'data_density', 0.0),
+        score_reason=getattr(r, 'score_reason', ''),
+        raw_html=getattr(r, 'raw_html', ''),
+        snippet=getattr(r, 'snippet', ''),
+        query=getattr(r, 'query', ''),
+        claim_nature=getattr(r, 'claim_nature', ''),
+        source_group=getattr(r, 'source_group', ''),
+        material_id=getattr(r, 'material_id', ''),
     )
 
 
 class PlaywrightEnhancer:
-    def __init__(self, enabled: bool = False, cfg: Optional[dict] = None):
+    def __init__(self, enabled: bool = False, cfg: Optional[dict] = None,
+                 url_resolver=None):
         self.cfg = cfg or {}
+        self.url_resolver = url_resolver
+        self.blocked_domains = self.cfg.get("user_domain_blacklist", []) or []
         self.enabled = enabled
         self._playwright = None
         self._browser = None
@@ -140,9 +154,24 @@ class PlaywrightEnhancer:
                 f"[Playwright] 连续{self._max_failures}次失败，已切换到 DeepSeek Fetch"
             )
 
+    def _check_url(self, url: str):
+        try:
+            from shared.agent_security import check_fetch_url
+            return check_fetch_url(
+                url, resolver=self.url_resolver,
+                blocked_domains=self.blocked_domains)
+        except ImportError:
+            # 安全模块缺失时不把 URL 交给本机抓取；外部 Fetch 仍由其服务端负责。
+            return False, "URL 安全模块不可用"
+
     def _deepseek_fetch(self, url: str) -> str:
         if not self._fallback:
             return ""
+        allowed, reason = self._check_url(url)
+        if not allowed:
+            logger.info(f"[Playwright] 外部 Fetch 前 URL 校验拒绝: {reason}")
+            return ""
+        # 注意：该请求由 DeepSeek 外部服务发起，不代表本机 SSRF 防护覆盖其抓取网络。
         return self._fallback.scrape(url) or ""
 
     def _init_browser(self):
@@ -168,16 +197,34 @@ class PlaywrightEnhancer:
         3. 兜底：body全文
         连续失败达到阈值后，自动切换到 DeepSeek Fetch。
         """
+        allowed, reason = self._check_url(url)
+        if not allowed:
+            logger.info(f"[Playwright] URL 被安全策略拒绝: {reason}")
+            return ""
         if not self.enabled:
             return self._deepseek_fetch(url)
         self._init_browser()
         if not self._browser:
             return self._deepseek_fetch(url)
         page = None
+        blocked_hops: List[str] = []
         try:
             page = self._browser.new_page()
+            # 每个浏览器请求/重定向逐跳校验；无法安装守卫时不进行本机渲染抓取。
+            from shared.agent_security import install_playwright_url_guard
+            blocked_hops = install_playwright_url_guard(
+                page, resolver=self.url_resolver,
+                blocked_domains=self.blocked_domains)
             page.goto(url, timeout=15000, wait_until="domcontentloaded")
-            
+
+            final_url = getattr(page, "url", "") or url
+            final_allowed, final_reason = self._check_url(final_url)
+            if not final_allowed:
+                logger.info(
+                    f"[Playwright] 最终 URL 被安全策略拒绝，停止正文提取: {final_reason}"
+                )
+                return ""
+
             # 域名特征匹配 → 选择最优提取策略
             domain_selectors = self._get_domain_selectors(url)
             text = ""
@@ -215,6 +262,9 @@ class PlaywrightEnhancer:
             return self._deepseek_fetch(url)
         except Exception as e:
             self._record_failure(str(e))
+            if blocked_hops:
+                logger.info("[Playwright] 请求已被 URL 守卫中止，不走外部 Fetch 兜底")
+                return ""
             return self._deepseek_fetch(url)
         finally:
             if page:
@@ -474,12 +524,17 @@ def _repair_mojibake(text: str) -> str:
 
 class GPTRResearcherAdapter:
     def __init__(self, cfg: dict, llm: LLMClient, gptr_retriever: str = "deepseek",
-                 budget=None):
+                 budget=None, reserve_search=None, execute_reserved_search=None):
         self.cfg = cfg
         self.llm = llm
         self.gptr_retriever = gptr_retriever  # 动态 retriever
         # 仅约束 GPTR 失败后的 DeepSeek 直连回退；HTTP 主研究内部查询数不可知。
         self.budget = budget
+        # 主 SearchManager 的统一预留/执行入口；直接独立使用时保留 budget 兼容路径。
+        self.reserve_search = reserve_search
+        self.execute_reserved_search = execute_reserved_search
+        # 可选去重探测，由 SearchManager 注入；未注入时重复项仍由 reserve 拒绝。
+        self.query_deduplicator = None
         self.last_call_failed: bool = False  # GPTR+DeepSeek均失败标志
         # GPT-Researcher Service 地址（微服务化）
         self._gptr_base_url = cfg.get("gptr_service_url", "http://127.0.0.1:8000/api/v1")
@@ -513,6 +568,14 @@ class GPTRResearcherAdapter:
             f"[GPTR Service] {reason}（{self._gptr_base_url}），已熔断，"
             f"{_GPTR_COOLDOWN_SECONDS // 60} 分钟内不再尝试"
         )
+
+    def _is_duplicate_query(self, query: str) -> bool:
+        if self.query_deduplicator is None:
+            return False
+        try:
+            return bool(self.query_deduplicator(query))
+        except Exception:
+            return False
 
     async def _gptr_service_reachable(self) -> bool:
         """TCP 健康检查：短超时内能建立连接即视为可用"""
@@ -609,6 +672,22 @@ class GPTRResearcherAdapter:
         self._trip_circuit()
         return False
 
+    def _gptr_request_config(self) -> dict:
+        """构造任务配置；独立搜索 Key 只在显式配置时覆盖服务端凭据。"""
+        config = {
+            "smart_model": self.cfg.get("plan_model", "deepseek-v4-flash"),
+            "fast_model": self.cfg.get("write_model", "deepseek-v4-flash"),
+            "llm_api_key": self.cfg.get("llm_api_key", ""),
+            "llm_base_url": self.cfg.get("llm_base_url", ""),
+            "language": self.cfg.get("language", "chinese"),
+            "max_search_results": self.cfg.get("max_search_results", 10),
+            "search_provider": self.gptr_retriever,
+        }
+        search_key = self.cfg.get("search_api_key", "")
+        if search_key:
+            config["search_api_key"] = search_key
+        return config
+
     async def _research_round(self, query: str) -> str:
         """通过 GPT-Researcher Service 执行研究（HTTP调用）。
         配置直接透传cfg，避免重复组装。"""
@@ -623,15 +702,7 @@ class GPTRResearcherAdapter:
                 )
                 raise
             # 直接透传cfg中的GPTR相关配置，避免重复组装
-            gptr_config = {
-                "smart_model": self.cfg.get("plan_model", "deepseek-v4-flash"),
-                "fast_model": self.cfg.get("write_model", "deepseek-v4-flash"),
-                "llm_api_key": self.cfg.get("llm_api_key", ""),
-                "llm_base_url": self.cfg.get("llm_base_url", ""),
-                "language": self.cfg.get("language", "chinese"),
-                "max_search_results": self.cfg.get("max_search_results", 10),
-                "search_provider": self.gptr_retriever,  # 动态 retriever
-            }
+            gptr_config = self._gptr_request_config()
 
             report = await client.submit(
                 query=query[:400],
@@ -701,11 +772,32 @@ class GPTRResearcherAdapter:
             f"{keywords} 发展趋势",
         ]
         all_res = []
+        managed_fallback = bool(self.reserve_search and self.execute_reserved_search)
+        # 保留原有适配器构造与可替换性；托管模式只把“预留/计费”交给 SearchManager。
         adapter = DeepSeekAdapter(
             self.cfg.get("search_api_key", "") or self.cfg.get("llm_api_key", ""),
             self.cfg.get("search_api_endpoint", ""),
         )
         for q in queries:
+            if managed_fallback:
+                if self._is_duplicate_query(q):
+                    logger.info("[DeepSeek回退] 重复查询跳过: %s", q[:80])
+                    continue
+                if not self.reserve_search(q):
+                    if self._is_duplicate_query(q):
+                        logger.info("[DeepSeek回退] 并发预留后确认重复，跳过: %s", q[:80])
+                        continue
+                    logger.info("[DeepSeek回退] 预算耗尽或未获预留，停止后续回退查询")
+                    break
+                try:
+                    all_res.extend(self.execute_reserved_search(
+                        q, max_results=3, adapter=adapter
+                    ) or [])
+                except Exception as e:
+                    logger.debug(f"[DeepSeek回退搜索失败] 查询'{q}': {e}")
+                continue
+
+            # 无主管理器的直接 API 旧路径：仍只使用自身 budget，不创建第二管理器。
             if self.budget is not None:
                 if hasattr(self.budget, "reserve_budget"):
                     reserved = self.budget.reserve_budget(1)
@@ -781,15 +873,7 @@ class GPTRResearcherAdapter:
                     query=q[:400],
                     report_type=self.cfg.get("report_type", "research_report"),
                     tone=self.cfg.get("report_tone", "Objective"),
-                    config={
-                        "smart_model": self.cfg.get("plan_model", "deepseek-v4-flash"),
-                        "fast_model": self.cfg.get("write_model", "deepseek-v4-flash"),
-                        "llm_api_key": self.cfg.get("llm_api_key", ""),
-                        "llm_base_url": self.cfg.get("llm_base_url", ""),
-                        "language": self.cfg.get("language", "chinese"),
-                        "max_search_results": self.cfg.get("max_search_results", 10),
-                        "search_provider": self.gptr_retriever,  # 动态 retriever
-                    },
+                    config=self._gptr_request_config(),
                     timeout=task_timeout,
                 )
                 task_ids.append(tid)
@@ -936,6 +1020,7 @@ class SearchManager:
         self.cfg = cfg
         self.llm = llm
         self.searched_queries: set = set()
+        self._pending_reservations: set = set()
         self._query_lock = threading.RLock()
         self.cost_callback = cost_callback  # 成本统计回调函数
         self._search_count = 0  # 搜索次数统计
@@ -974,7 +1059,12 @@ class SearchManager:
 
         self.scorer = SearchScorer(llm, cfg)
         self.enhancer = PlaywrightEnhancer(cfg.get("enable_browser_enhance", False), cfg)
-        self.gptr = GPTRResearcherAdapter(cfg, llm, self.gptr_retriever, budget=budget)
+        self.gptr = GPTRResearcherAdapter(
+            cfg, llm, self.gptr_retriever, budget=budget,
+            reserve_search=self.reserve_external_query,
+            execute_reserved_search=self.search_reserved,
+        )
+        self.gptr.query_deduplicator = self.should_skip
 
     def _report_cost(self, num_calls: int = 1):
         """报告搜索成本"""
@@ -993,12 +1083,34 @@ class SearchManager:
         with self._query_lock:
             self.searched_queries.add(normalize_query(query))
 
-    def _reserve_external_search(self, query: str) -> bool:
-        """去重、预算预留与标记已搜必须在同一临界区，防止并发超发。
+    def _allow_external_query(self, query: str) -> bool:
+        """所有付费/外部查询的统一安全边界；防护不可用即拒绝。"""
+        if not _SECURITY_AVAILABLE:
+            logger.error("[AgentSecurity] 安全模块不可用，拒绝外部搜索")
+            return False
+        try:
+            guard = get_security_guard()
+            allowed, reason, _audit_info = guard.govern_search(
+                query, agent_id="research")
+            if not allowed:
+                logger.warning(f"[AgentSecurity] 搜索被阻止: {reason}")
+            return bool(allowed)
+        except Exception as e:
+            logger.error(f"[AgentSecurity] 检查异常，拒绝外部搜索: {e}")
+            return False
 
-        预算在外部适配器调用前扣除；之后的空结果、异常均不退还。
-        未绑定 budget 时不做额度限制，但仍记录已搜查询。
+    def reserve_external_query(self, query: str, require_token: bool = True,
+                               already_checked: bool = False) -> bool:
+        """为任意外部查询做原子去重、预算预留和崩溃持久化。
+
+        成功返回 True 后，调用方必须使用 ``search_reserved`` 执行一次，
+        或自行保证只执行一次外部请求。查询同时进入 ``searched_queries``，
+        因此崩溃/异常/空结果均不会通过重试再次执行或退费。
         """
+        if not isinstance(query, str) or not query.strip():
+            return False
+        if not already_checked and not self._allow_external_query(query):
+            return False
         normalized = normalize_query(query)
         with self._query_lock:
             if normalized in self.searched_queries:
@@ -1013,13 +1125,73 @@ class SearchManager:
                 if not reserved:
                     return False
             self.searched_queries.add(normalized)
+            if require_token:
+                self._pending_reservations.add(normalized)
             callback = self.on_reserve
-        if callback:
-            try:
-                callback(query)
-            except Exception:
-                logger.debug("[搜索预算] 预留后持久化回调失败", exc_info=True)
+            if callback:
+                try:
+                    # 在同一临界区按预留顺序落盘，避免旧快照后写覆盖新预算。
+                    callback(query)
+                except Exception:
+                    # 持久化失败不能退款或移除已搜标记；调用方仍可继续已付费查询。
+                    logger.debug("[搜索预算] 预留后持久化回调失败", exc_info=True)
         return True
+
+    def reserve_search(self, query: str) -> bool:
+        """``reserve_search(query) -> bool`` 回调命名别名，供 DeepScraper 接线。"""
+        return self.reserve_external_query(query)
+
+    # 保留 engine 已接线的旧私有名称；外部回退随后调用 search_reserved 消费令牌。
+    def _reserve_external_search(self, query: str) -> bool:
+        return self.reserve_external_query(query)
+
+    def _claim_reserved_query(self, query: str) -> bool:
+        normalized = normalize_query(query)
+        with self._query_lock:
+            if normalized not in self._pending_reservations:
+                return False
+            self._pending_reservations.remove(normalized)
+            return True
+
+    def search_reserved(self, query: str, max_results: int = 3,
+                        score_results: bool = False, adapter=None) -> List[SearchResult]:
+        """执行已经由 reserve_external_query 预留的查询，不再次扣费/去重。
+
+        用于 GPTR 回退、深度转载等外部搜索路径。适配器异常被记录并返回空列表，
+        与主搜索一致：预留成功后的失败不退款、不允许同查询自动重试。
+        """
+        if not self._claim_reserved_query(query):
+            logger.warning("[预留搜索] 查询未预留、已执行或重复执行，拒绝: %s", query[:100])
+            return []
+        self._report_cost(1)
+        all_results: List[SearchResult] = []
+        adapters = [adapter] if adapter is not None else self.adapters
+        for active_adapter in adapters:
+            try:
+                res = active_adapter.search(query, max_results)
+                if res:
+                    all_results.extend(res)
+                    break
+            except Exception as e:
+                logger.warning(f"[预留搜索适配器错误] {e}")
+        if not all_results:
+            return []
+        deduped = []
+        seen = set()
+        for r in all_results:
+            key = r.url + r.title
+            if key and key not in seen:
+                seen.add(key)
+                deduped.append(r)
+        if score_results and self.llm.available:
+            deduped = self.scorer.score_batch(deduped, query)
+        return deduped[:max_results]
+
+    def search_external(self, query: str, max_results: int = 3) -> List[SearchResult]:
+        """一步完成预留与执行，供深度转载的 search_fallback 回调使用。"""
+        if not self.reserve_external_query(query):
+            return []
+        return self.search_reserved(query, max_results=max_results)
 
     def search(self, query: str, max_results: int = 5, score_results: bool = True,
                enhance_top: int = 0, aggressive: bool = False) -> List[SearchResult]:
@@ -1027,18 +1199,11 @@ class SearchManager:
             logger.info("[空查询跳过] 不调用搜索适配器，不消耗预算")
             return []
 
-        # Agent 安全管控检查
-        if _SECURITY_AVAILABLE:
-            try:
-                guard = get_security_guard()
-                allowed, reason, audit_info = guard.govern_search(query, agent_id="research")
-                if not allowed:
-                    logger.warning(f"[AgentSecurity] 搜索被阻止: {reason}")
-                    return []
-            except Exception as e:
-                logger.debug(f"[AgentSecurity] 检查异常: {e}")
+        # 即使命中缓存也先执行查询安全治理：策略变更后不得继续外放旧结果。
+        if not self._allow_external_query(query):
+            return []
 
-        # 缓存读取发生在去重和预算预留之前：命中缓存没有外部搜索请求，
+        # 缓存读取发生在预算预留之前：命中缓存没有外部搜索请求，
         # 同一会话的重复查询也应返回缓存结果，而不是被去重成空列表。
         # 超长查询多为任务原文碎片，缓存结果不可靠，直接走真实搜索。
         cache_context = {
@@ -1065,7 +1230,8 @@ class SearchManager:
         if not re.search(r'20\d{2}', query):
             query = f"{current_year}年 {query}"
 
-        if not self._reserve_external_search(query):
+        if not self.reserve_external_query(query, require_token=False,
+                                           already_checked=True):
             logger.info(f"[去重或预算不足跳过] {query[:80]}")
             return []
 

@@ -13,12 +13,211 @@ import os
 import re
 import json
 import hashlib
+import ipaddress
 import logging
-from typing import Dict, List, Optional, Tuple
+import socket
+from urllib.parse import urlsplit
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from datetime import datetime
 from dataclasses import dataclass, asdict
 
 logger = logging.getLogger(__name__)
+
+
+def _is_forbidden_ip(address) -> bool:
+    """拒绝本机、内网及不可公网路由地址；IPv4-mapped IPv6 按 v4 判定。"""
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return bool(
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_multicast
+        or address.is_unspecified
+        or not address.is_global
+    )
+
+
+def _parse_ip_literal(host: str):
+    """识别标准 IPv6/IPv4 及 inet_aton 的整数、八进制、点分简写。"""
+    candidate = host.strip().strip("[]").rstrip(".")
+    try:
+        return ipaddress.ip_address(candidate)
+    except ValueError:
+        pass
+    # IPv6 必须由 ipaddress 正常解析；此处只处理 IPv4 的非标准数字写法。
+    if ":" in candidate or not re.fullmatch(r"[0-9a-fA-FxX.]+", candidate):
+        return None
+
+    def parse_part(part: str) -> Optional[int]:
+        if not part:
+            return None
+        try:
+            if part.lower().startswith("0x"):
+                return int(part[2:], 16)
+            if len(part) > 1 and part.startswith("0"):
+                return int(part, 8)
+            return int(part, 10)
+        except ValueError:
+            return None
+
+    parts = candidate.split(".")
+    numbers = [parse_part(part) for part in parts]
+    if not numbers or any(number is None for number in numbers):
+        return None
+    try:
+        if len(numbers) == 1:
+            number = numbers[0]
+        elif 2 <= len(numbers) <= 4:
+            # inet_aton: 最后一段承接剩余字节，前段各占 8 位。
+            if any(number > 0xFF for number in numbers[:-1]):
+                return None
+            remaining_bits = 8 * (5 - len(numbers))
+            if numbers[-1] >= (1 << remaining_bits):
+                return None
+            number = 0
+            for part in numbers[:-1]:
+                number = (number << 8) | part
+            number = (number << remaining_bits) | numbers[-1]
+        else:
+            return None
+        if 0 <= number <= 0xFFFFFFFF:
+            return ipaddress.ip_address(number)
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def check_fetch_url(
+    url: str,
+    resolver: Optional[Callable[[str], Iterable[str]]] = None,
+    blocked_domains: Optional[Iterable[str]] = None,
+) -> Tuple[bool, str]:
+    """检查由本机直接抓取的 HTTP(S) URL，不套用搜索域名白名单。
+
+    - 拒绝 userinfo、非标 scheme、缺失/畸形主机和端口；
+    - 拒绝 localhost 及保留/私有/环回/链路本地/非全局 IP；
+    - 如主机名需要 DNS，则所有 A/AAAA 答案都必须是公网地址。
+
+    resolver 可注入用于离线测试。真实使用时在抓取前同步解析一次；
+    它不能消除解析后重绑定（DNS rebinding）与实际连接之间的 TOCTOU，
+    因此 HTTP 重定向和浏览器每个请求/最终 URL 仍需逐跳检查。
+    """
+    if not isinstance(url, str) or not url.strip():
+        return False, "URL 为空"
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in url):
+        return False, "URL 含控制字符"
+    try:
+        parsed = urlsplit(url.strip())
+        if parsed.scheme.lower() not in ("http", "https"):
+            return False, "仅允许 http/https URL"
+        if parsed.username is not None or parsed.password is not None:
+            return False, "URL 不得包含用户信息"
+        host = parsed.hostname
+        if not host:
+            return False, "URL 缺少有效主机"
+        # 访问 .port 可触发 ValueError；同时拒绝超出范围/非数字端口。
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return False, "URL 端口非法"
+    except (ValueError, UnicodeError) as exc:
+        return False, f"URL 解析失败: {exc}"
+
+    host_lower = host.lower().rstrip(".")
+    if host_lower == "localhost" or host_lower.endswith(".localhost"):
+        return False, "localhost 主机不允许直接抓取"
+    for blocked in blocked_domains or []:
+        if domain_matches(host_lower, str(blocked)):
+            return False, f"域名命中黑名单: {blocked}"
+
+    literal = _parse_ip_literal(host)
+    if literal is not None:
+        if _is_forbidden_ip(literal):
+            return False, f"非公网 IP 不允许直接抓取: {host}"
+        return True, "公网 IP 通过"
+    if re.fullmatch(r"[0-9a-fA-FxX.]+", host) and any(char.isdigit() for char in host):
+        # 形似数字 IP 却无法按 inet_aton 解析时，不留给 DNS/浏览器做歧义解释。
+        return False, "无法解析的数字 IP 主机"
+
+    # 主机名不允许明显畸形的标签；IDNA 编码失败时直接拒绝。
+    try:
+        ascii_host = host_lower.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        return False, "主机名 IDNA 解析失败"
+    if len(ascii_host) > 253 or any(
+        not label or len(label) > 63 or not re.fullmatch(r"[a-z0-9-]+", label)
+        or label.startswith("-") or label.endswith("-")
+        for label in ascii_host.split(".")
+    ):
+        return False, "主机名标签非法"
+
+    resolve = resolver
+    if resolve is None:
+        def resolve(hostname: str):
+            infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
+            return [info[4][0] for info in infos]
+
+    try:
+        answers = list(resolve(ascii_host))
+    except Exception as exc:
+        return False, f"DNS 解析失败，拒绝抓取: {exc}"
+    if not answers:
+        return False, "DNS 无可用地址，拒绝抓取"
+    for answer in answers:
+        answer_text = str(answer).split("%", 1)[0]
+        answer_ip = _parse_ip_literal(answer_text)
+        if answer_ip is None or _is_forbidden_ip(answer_ip):
+            return False, f"DNS 答案不是公网 IP: {answer}"
+    return True, "主机与 DNS 地址通过"
+
+
+def install_playwright_url_guard(page, resolver=None,
+                                 blocked_domains=None) -> List[str]:
+    """给 Playwright page 安装逐请求 URL 守卫，返回被阻止的 URL 列表。
+
+    同步/异步 page.route 均只是注册回调；返回的列表供调用方在 goto 异常后
+    判断是否因安全拦截而中止，避免把被阻止的内网跳转改送到外部 Fetch。
+    """
+    blocked_hops: List[str] = []
+
+    def handle_route(route, request=None):
+        try:
+            request_url = route.request.url
+        except Exception:
+            request_url = getattr(request, "url", "")
+        allowed, reason = check_fetch_url(
+            request_url, resolver=resolver, blocked_domains=blocked_domains)
+        if not allowed:
+            blocked_hops.append(request_url)
+            logger.info("[URL治理] 已阻止浏览器请求: %s (%s)", request_url, reason)
+            try:
+                route.abort("blockedbyclient")
+            except Exception:
+                logger.debug("[URL治理] route.abort 失败", exc_info=True)
+            return
+        try:
+            route.continue_()
+        except Exception:
+            logger.debug("[URL治理] route.continue_ 失败", exc_info=True)
+
+    page.route("**/*", handle_route)
+    return blocked_hops
+
+
+def domain_matches(host: str, blocked: str) -> bool:
+    """域名标签边界匹配：example.com 匹配自身和子域，不匹配 evil-example.com。"""
+    if not host or not blocked:
+        return False
+    host = host.lower().rstrip(".")
+    blocked = blocked.lower().rstrip(".")
+    try:
+        host = host.encode("idna").decode("ascii")
+        blocked = blocked.encode("idna").decode("ascii")
+    except (UnicodeError, ValueError):
+        return False
+    return host == blocked or host.endswith("." + blocked)
 
 
 @dataclass
@@ -108,23 +307,34 @@ class AgentSecurityGuard:
         Returns:
             (allowed, reason)
         """
-        # 提取域名
-        domain_match = re.search(r"https?://([^/]+)", url)
-        if not domain_match:
+        # 严格解析真实 hostname；拒绝 userinfo，避免 @ 前后的主机混淆。
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme.lower() not in ("http", "https") or parsed.username is not None:
+                raise ValueError("scheme/userinfo")
+            domain = parsed.hostname or ""
+            if not domain:
+                raise ValueError("empty host")
+        except (ValueError, UnicodeError):
             self._audit(agent_id, "check_url", url, "deny", "无法解析域名")
             return False, "无法解析URL域名"
 
-        domain = domain_match.group(1).lower()
-
-        # 检查黑名单
+        # 检查黑名单（标签边界匹配，避免 evil-baidu.com 绕过 baidu.com）
         for blocked in self.policy.blocked_domains:
-            if blocked in domain:
+            if domain_matches(domain, blocked):
                 self._audit(agent_id, "check_url", url, "deny", f"命中黑名单: {blocked}")
                 return False, f"域名在黑名单中: {blocked}"
 
+        # 自定义策略可能没有默认的网段前缀；真实私网/保留 IP 始终拒绝。
+        ip_literal = _parse_ip_literal(domain)
+        if ip_literal is not None and _is_forbidden_ip(ip_literal):
+            reason = f"非公网 IP: {domain}"
+            self._audit(agent_id, "check_url", url, "deny", reason)
+            return False, reason
+
         # 检查白名单（如果配置了）
         if self.policy.allowed_domains:
-            allowed = any(allowed in domain for allowed in self.policy.allowed_domains)
+            allowed = any(domain_matches(domain, allowed) for allowed in self.policy.allowed_domains)
             if not allowed:
                 self._audit(agent_id, "check_url", url, "deny", "不在白名单中")
                 return False, f"域名不在白名单中: {domain}"

@@ -11,6 +11,11 @@ from typing import Dict, Any, Optional, List, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 
+if __package__ and __package__.split(".")[0] == "gptr_service":
+    from ..config.settings import validate_task_llm_config
+else:
+    from config.settings import validate_task_llm_config
+
 logger = logging.getLogger(__name__)
 
 
@@ -20,12 +25,13 @@ class QueueFullError(RuntimeError):
 
 class TaskStatus(Enum):
     """任务状态"""
-    PENDING = "pending"      # 等待中
-    RUNNING = "running"      # 运行中
-    COMPLETED = "completed"  # 完成
-    FAILED = "failed"        # 失败
-    CANCELLED = "cancelled"  # 已取消
-    TIMEOUT = "timeout"      # 超时
+    PENDING = "pending"            # 等待调度或等待执行锁
+    RUNNING = "running"            # 已获得执行锁并开始研究
+    COMPLETED = "completed"        # 完成
+    FAILED = "failed"              # 失败
+    CANCELLED = "cancelled"        # 已取消
+    TIMEOUT = "timeout"            # 研究执行超时
+    QUEUE_TIMEOUT = "queue_timeout"  # 排队/等锁超时，尚未开始研究
 
 
 class TaskPriority(Enum):
@@ -45,7 +51,9 @@ class ResearchTask:
     tone: str = "Objective"
     config: Dict[str, Any] = field(default_factory=dict)
     priority: TaskPriority = TaskPriority.NORMAL
-    timeout: int = 600  # 秒
+    timeout: int = 600  # 获得执行锁后的研究超时（秒）
+    queue_timeout: float = 1800  # 排队/等锁截止秒数；0 表示不限制
+    queued_at: float = field(default_factory=time.monotonic)
     created_at: float = field(default_factory=time.time)
     started_at: Optional[float] = None
     completed_at: Optional[float] = None
@@ -81,8 +89,10 @@ class TaskQueue:
     异步任务队列 - 支持优先级和并发控制
     """
     def __init__(self, max_concurrent: int = 3, max_terminal_tasks: int = 200,
-                 max_pending: int = 100):
+                 max_pending: int = 100,
+        queue_timeout: int = 1800):
         self.max_concurrent = max_concurrent
+        self.queue_timeout = max(0, int(queue_timeout))
         self.max_terminal_tasks = max_terminal_tasks
         self.max_pending = max(0, int(max_pending))
         self._queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
@@ -92,11 +102,16 @@ class TaskQueue:
         self._callbacks: List[Callable[[ResearchTask], None]] = []
         self._shutdown = False
         self._started = False
+        self._queue_timers = set()
+        self._queue_timer_by_id: Dict[str, asyncio.Task] = {}
 
-    def configure(self, max_concurrent: int, max_pending: Optional[int] = None):
-        """在启动前应用并发上限；等待队列上限可随时调整。"""
+    def configure(self, max_concurrent: int, max_pending: Optional[int] = None,
+                  queue_timeout: Optional[int] = None):
+        """在启动前应用并发上限；等待队列上限/排队超时可随时调整。"""
         if max_pending is not None:
             self.max_pending = max(0, int(max_pending))
+        if queue_timeout is not None:
+            self.queue_timeout = max(0, int(queue_timeout))
         max_concurrent = max(1, int(max_concurrent))
         if max_concurrent == self.max_concurrent:
             return
@@ -112,7 +127,7 @@ class TaskQueue:
             t for t in self._tasks.values()
             if t.status in (
                 TaskStatus.COMPLETED, TaskStatus.FAILED,
-                TaskStatus.CANCELLED, TaskStatus.TIMEOUT,
+                TaskStatus.CANCELLED, TaskStatus.TIMEOUT, TaskStatus.QUEUE_TIMEOUT,
             )
         ]
         overflow = len(terminal) - self.max_terminal_tasks
@@ -129,6 +144,7 @@ class TaskQueue:
                      config: Optional[Dict[str, Any]] = None,
                      priority: TaskPriority = TaskPriority.NORMAL,
                      timeout: int = 600,
+                     queue_timeout: Optional[int] = None,
                      callback_url: Optional[str] = None) -> str:
         """
         提交任务
@@ -157,10 +173,12 @@ class TaskQueue:
             config=config or {},
             priority=priority,
             timeout=timeout,
+            queue_timeout=self.queue_timeout if queue_timeout is None else max(0.0, float(queue_timeout)),
             callback_url=callback_url
         )
         
         self._tasks[task_id] = task
+        self._schedule_queue_timeout(task)
         # 优先级队列: (优先级值, 创建时间, 任务ID) 确保可比较
         await self._queue.put((-priority.value, task.created_at, task_id))
         
@@ -219,43 +237,134 @@ class TaskQueue:
             return False
         
         if task.status == TaskStatus.PENDING:
+            self._cancel_queue_timer(task_id)
             task.status = TaskStatus.CANCELLED
+            task.error = "Task was cancelled"
             self._finalize(task)
+            runner = self._running.get(task_id)
+            if runner is not None and not runner.done():
+                runner.cancel()
             return True
         
         if task.status == TaskStatus.RUNNING and task_id in self._running:
+            self._cancel_queue_timer(task_id)
             self._running[task_id].cancel()
             task.status = TaskStatus.CANCELLED
             return True
         
         return False
     
+    def _queue_deadline_expired(self, task: ResearchTask) -> bool:
+        return bool(
+            task.queue_timeout
+            and time.monotonic() - task.queued_at >= task.queue_timeout
+        )
+
+    def _expire_before_start(self, task: ResearchTask) -> bool:
+        if task.status != TaskStatus.PENDING or not self._queue_deadline_expired(task):
+            return False
+        task.status = TaskStatus.QUEUE_TIMEOUT
+        task.error = f"排队或等待执行锁超过 {task.queue_timeout} 秒，任务尚未开始研究"
+        task.stage = "queue_timeout"
+        self._finalize(task)
+        return True
+
+    def _cancel_queue_timer(self, task_id: str):
+        timer = self._queue_timer_by_id.pop(task_id, None)
+        if timer is not None and not timer.done():
+            timer.cancel()
+
+    def _mark_running(self, task: ResearchTask):
+        self._cancel_queue_timer(task.task_id)
+        task.status = TaskStatus.RUNNING
+        task.started_at = time.time()
+        task.stage = "initializing"
+
+    async def _run_with_timeout(self, task: ResearchTask, worker_func):
+        """获得执行锁后才标记 started 并启动研究超时。"""
+        owner = getattr(worker_func, "__self__", None)
+        lock = getattr(owner, "_execution_lock", None)
+        unlocked = getattr(owner, "execute_unlocked", None)
+        if lock is not None and unlocked is not None:
+            async with lock:
+                if self._shutdown or task.status != TaskStatus.PENDING:
+                    return
+                if self._expire_before_start(task):
+                    return
+                validate_task_llm_config(task.config)
+                self._mark_running(task)
+                return await asyncio.wait_for(unlocked(task), timeout=task.timeout)
+
+        if self._shutdown or task.status != TaskStatus.PENDING:
+            return
+        if self._expire_before_start(task):
+            return
+        self._mark_running(task)
+        return await asyncio.wait_for(worker_func(task), timeout=task.timeout)
+
+    async def _expire_queued_task(self, task_id: str):
+        """排队/等待执行锁截止；此时尚未开始研究，不能记为 running timeout。"""
+        task = self._tasks.get(task_id)
+        if task is None or not task.queue_timeout:
+            return
+        try:
+            await asyncio.sleep(max(0.0, task.queue_timeout))
+            if task.status != TaskStatus.PENDING or self._shutdown:
+                return
+            if not self._expire_before_start(task):
+                return
+            runner = self._running.get(task_id)
+            if runner is not None and not runner.done():
+                runner.cancel()
+        except asyncio.CancelledError:
+            raise
+
+    def _schedule_queue_timeout(self, task: ResearchTask):
+        if not task.queue_timeout:
+            return
+        timer = asyncio.create_task(self._expire_queued_task(task.task_id))
+        # 保存强引用，避免定时器被 GC；触发/取消后自行移除。
+        if not hasattr(self, "_queue_timers"):
+            self._queue_timers = set()
+        self._queue_timers.add(timer)
+        self._queue_timer_by_id[task.task_id] = timer
+
+        def _on_timer_done(done, tid=task.task_id):
+            self._queue_timers.discard(done)
+            if self._queue_timer_by_id.get(tid) is done:
+                self._queue_timer_by_id.pop(tid, None)
+
+        timer.add_done_callback(_on_timer_done)
+
     async def _execute_task(self, task: ResearchTask, worker_func):
         """执行单个任务（信号量槽位由 start_worker 预留）。"""
         try:
             if self._shutdown or task.status != TaskStatus.PENDING:
                 return
-            
-            task.status = TaskStatus.RUNNING
-            task.started_at = time.time()
-            
+
             try:
-                # 设置超时
-                result = await asyncio.wait_for(
-                    worker_func(task),
-                    timeout=task.timeout
-                )
-                task.result = result
-                task.status = TaskStatus.COMPLETED
+                result = await self._run_with_timeout(task, worker_func)
+                if task.status == TaskStatus.PENDING:
+                    return
+                if task.status == TaskStatus.RUNNING:
+                    task.result = result
+                    task.status = TaskStatus.COMPLETED
             except asyncio.TimeoutError:
-                task.status = TaskStatus.TIMEOUT
-                task.error = "Task execution timeout"
+                if task.status == TaskStatus.RUNNING:
+                    task.status = TaskStatus.TIMEOUT
+                    task.error = "Task execution timeout"
             except asyncio.CancelledError:
-                task.status = TaskStatus.CANCELLED
-                task.error = "Task was cancelled"
+                if task.status == TaskStatus.PENDING:
+                    task.status = TaskStatus.CANCELLED
+                    task.error = "Task was cancelled"
+                elif task.status == TaskStatus.RUNNING:
+                    task.status = TaskStatus.CANCELLED
+                    task.error = "Task was cancelled"
+                # queue_timeout 已由排队定时器写明原因，保留原状态。
             except Exception as e:
-                task.status = TaskStatus.FAILED
-                task.error = str(e)
+                if task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+                    task.status = TaskStatus.FAILED
+                    task.error = str(e)
         finally:
             self._running.pop(task.task_id, None)
             self._finalize(task)
@@ -310,10 +419,13 @@ class TaskQueue:
         # 排队中的任务不会再被调度，统一置为取消并收尾
         for task in list(self._tasks.values()):
             if task.status == TaskStatus.PENDING:
+                self._cancel_queue_timer(task.task_id)
                 task.status = TaskStatus.CANCELLED
                 self._finalize(task)
-        # 取消所有运行中的任务
-        for task in self._running.values():
+        # 停止排队计时器并取消所有运行中的任务
+        for timer in list(self._queue_timers):
+            timer.cancel()
+        for task in list(self._running.values()):
             task.cancel()
         # 等待所有任务完成
         if self._running:

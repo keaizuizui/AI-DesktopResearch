@@ -17,12 +17,12 @@ if __package__ and __package__.split(".")[0] == "gptr_service":
     from ..core.queue import queue, TaskStatus, TaskPriority, ResearchTask, QueueFullError
     from ..core.worker import worker
     from ..core.keepalive import keepalive
-    from ..config.settings import config
+    from ..config.settings import config, validate_task_llm_config, TaskCredentialError
 else:  # 兼容从 gptr_service 目录直接启动
     from core.queue import queue, TaskStatus, TaskPriority, ResearchTask, QueueFullError
     from core.worker import worker
     from core.keepalive import keepalive
-    from config.settings import config
+    from config.settings import config, validate_task_llm_config, TaskCredentialError
 
 
 logger = logging.getLogger("api")
@@ -90,7 +90,11 @@ class ResearchRequest(BaseModel):
     tone: str = Field(default="Objective", description="语气")
     config: dict = Field(default_factory=dict, description="任务级配置覆盖")
     priority: int = Field(default=2, ge=1, le=4, description="优先级 1-4")
-    timeout: int = Field(default=600, ge=60, le=3600, description="超时秒数")
+    timeout: int = Field(default=600, ge=60, le=3600, description="获得执行锁后的研究超时秒数")
+    queue_timeout: Optional[int] = Field(
+        default=None, ge=0, le=86400,
+        description="排队/等待执行锁超时秒数；0=不限制，缺省使用服务配置",
+    )
     callback_url: Optional[str] = Field(default=None, description="完成回调URL")
 
 
@@ -147,7 +151,11 @@ async def submit_research(request: ResearchRequest, background_tasks: Background
     
     if request.callback_url:
         raise HTTPException(status_code=400, detail="callback_url 暂不支持，请使用任务状态轮询")
-    
+    try:
+        validate_task_llm_config(request.config)
+    except TaskCredentialError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     priority = TaskPriority(request.priority)
     try:
         task_id = await queue.submit(
@@ -157,6 +165,7 @@ async def submit_research(request: ResearchRequest, background_tasks: Background
             config=request.config,
             priority=priority,
             timeout=request.timeout,
+            queue_timeout=request.queue_timeout,
             callback_url=request.callback_url
         )
     except QueueFullError as exc:
@@ -191,6 +200,10 @@ async def submit_batch_research(request: BatchResearchRequest):
     for task_req in request.tasks:
         if task_req.callback_url:
             raise HTTPException(status_code=400, detail="callback_url 暂不支持，请使用任务状态轮询")
+        try:
+            validate_task_llm_config(task_req.config)
+        except TaskCredentialError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     pending_count = len(queue.get_pending_tasks())
     capacity = max(0, queue.max_pending - pending_count)
@@ -210,6 +223,7 @@ async def submit_batch_research(request: BatchResearchRequest):
                 config=task_req.config,
                 priority=priority,
                 timeout=task_req.timeout,
+                queue_timeout=task_req.queue_timeout,
                 callback_url=task_req.callback_url
             )
         except QueueFullError as exc:
@@ -248,7 +262,10 @@ async def get_task_status(task_id: str):
         completed_at=task.completed_at,
         elapsed=elapsed,
         result=task.result if task.status == TaskStatus.COMPLETED else None,
-        error=task.error if task.status in [TaskStatus.FAILED, TaskStatus.TIMEOUT] else None
+        error=task.error if task.status in [
+            TaskStatus.FAILED, TaskStatus.TIMEOUT, TaskStatus.QUEUE_TIMEOUT,
+            TaskStatus.CANCELLED,
+        ] else None
     )
 
 
@@ -307,15 +324,17 @@ async def health_check():
 
 @router.post("/config/reload")
 async def reload_config():
-    """重新加载配置（从环境变量）"""
+    """从独立启动快照重建配置；与任务执行共用环境锁。"""
     keepalive.record_request()
-    
-    config.from_env()
-    config.apply_to_env()
-    queue.configure(
-        config.service.max_concurrent_tasks,
-        max_pending=config.service.max_pending_tasks,
-    )
+
+    async with worker._execution_lock:
+        config.reset()
+        config.reload_from_startup()
+        queue.configure(
+            config.service.max_concurrent_tasks,
+            max_pending=config.service.max_pending_tasks,
+            queue_timeout=config.service.queue_timeout,
+        )
     
     return {
         "status": "success",

@@ -28,6 +28,28 @@ dependencies = [
     "uvicorn>=0.30.0",
 ]
 
+[project.optional-dependencies]
+# 本机 gptr_service + 仓库内已打补丁的 gpt_researcher 运行所需核心依赖。
+# 不包含各搜索商/浏览器/向量库的可选 SDK；用到对应 provider 时再单独安装。
+gptr = [
+    "pydantic>=2.0",
+    "pydantic-settings>=2.0",
+    "aiofiles>=23.0",
+    "aiohttp>=3.9",
+    "colorama>=0.4.6",
+    "json-repair>=0.30",
+    "markdown>=3.5",
+    "tiktoken>=0.7",
+    "langchain-core>=0.3",
+    "langchain-community>=0.3",
+    "langchain-classic>=0.1",
+    "langchain-text-splitters>=0.3",
+    "langchain-openai>=0.2",
+    "arxiv>=2.1",
+    "pdfplumber>=0.11",
+    "psutil>=5.9",
+]
+
 [project.scripts]
 xiaozui-research = "cli:main"
 
@@ -45,11 +67,53 @@ packages = [
     "gptr_service.core",
     "gptr_service.config",
     "xiaozui_eval",
+    # 必须随 wheel 发布的、仓库内实际打过补丁的 GPTR 源码。
+    # 不声明上游 PyPI gpt-researcher，避免运行时被未打补丁版本遮蔽。
+    "gpt_researcher",
+    "gpt_researcher.actions",
+    "gpt_researcher.config",
+    "gpt_researcher.config.variables",
+    "gpt_researcher.context",
+    "gpt_researcher.document",
+    "gpt_researcher.llm_provider",
+    "gpt_researcher.llm_provider.generic",
+    "gpt_researcher.llm_provider.image",
+    "gpt_researcher.mcp",
+    "gpt_researcher.memory",
+    "gpt_researcher.patches",
+    "gpt_researcher.retrievers",
+    "gpt_researcher.retrievers.arxiv",
+    "gpt_researcher.retrievers.bing",
+    "gpt_researcher.retrievers.bocha",
+    "gpt_researcher.retrievers.custom",
+    "gpt_researcher.retrievers.deepseek",
+    "gpt_researcher.retrievers.duckduckgo",
+    "gpt_researcher.retrievers.exa",
+    "gpt_researcher.retrievers.google",
+    "gpt_researcher.retrievers.mcp",
+    "gpt_researcher.retrievers.pubmed_central",
+    "gpt_researcher.retrievers.searchapi",
+    "gpt_researcher.retrievers.searx",
+    "gpt_researcher.retrievers.semantic_scholar",
+    "gpt_researcher.retrievers.serpapi",
+    "gpt_researcher.retrievers.serper",
+    "gpt_researcher.scraper",
+    "gpt_researcher.scraper.arxiv",
+    "gpt_researcher.scraper.beautiful_soup",
+    "gpt_researcher.scraper.browser",
+    "gpt_researcher.scraper.browser.processing",
+    "gpt_researcher.scraper.firecrawl",
+    "gpt_researcher.scraper.pdfplumber",
+    "gpt_researcher.scraper.web_base_loader",
+    "gpt_researcher.skills",
+    "gpt_researcher.utils",
+    "gpt_researcher.vector_store",
 ]
 
 [tool.setuptools.package-dir]
 research_tool = "调研工具"
 xiaozui_eval = "eval"
+gpt_researcher = "third_party/gpt_researcher/gpt_researcher"
 
 [tool.setuptools.package-data]
 research_tool = ["*.json"]

@@ -52,7 +52,11 @@ class GuardResult:
 class InputBlockedError(RuntimeError):
     """输入命中 BLOCK；调用方必须中止处理，而不是继续使用清洗后的字符串。"""
 
-    def __init__(self, result: GuardResult):
+    def __init__(self, result: GuardResult | str):
+        if isinstance(result, str):
+            self.result = None
+            super().__init__(result)
+            return
         self.result = result
         threats = "；".join(desc for desc, _ in result.threats[:3])
         super().__init__(f"输入被安全策略阻断: {threats or 'BLOCK'}")
