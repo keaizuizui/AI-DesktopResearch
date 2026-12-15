@@ -13,7 +13,6 @@ import random
 from ..actions.agent_creator import choose_agent
 from ..actions.query_processing import get_search_results, plan_research_outline
 from ..actions.utils import stream_output
-from ..document import DocumentLoader, LangChainDocumentLoader, OnlineDocumentLoader
 from ..utils.enum import ReportSource, ReportType
 from ..utils.logging_config import get_json_handler
 
@@ -130,6 +129,15 @@ class ResearchConductor:
         has_mcp_retriever = any("mcpretriever" in r.__name__.lower() for r in self.researcher.retrievers)
         if has_mcp_retriever:
             self.logger.info("MCP retrievers configured and will be used with standard research flow")
+
+        # 本地/在线文档 loader 依赖较重，只有对应 report_source 才导入。
+        if self.researcher.report_source in (
+            ReportSource.Local.value,
+            ReportSource.Hybrid.value,
+            ReportSource.Azure.value,
+            ReportSource.LangChainDocuments.value,
+        ):
+            from ..document import DocumentLoader, LangChainDocumentLoader, OnlineDocumentLoader
 
         # Conduct research based on the source type
         if self.researcher.source_urls:

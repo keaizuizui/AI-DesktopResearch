@@ -12,15 +12,6 @@ import requests
 
 from gpt_researcher.utils.workers import WorkerPool
 
-from . import (
-    ArxivScraper,
-    BeautifulSoupScraper,
-    BrowserScraper,
-    FireCrawl,
-    NoDriverScraper,
-    PdfPlumberScraper,
-    WebBaseLoaderScraper,
-)
 
 
 class Scraper:
@@ -155,6 +146,16 @@ class Scraper:
         in the `SCRAPER_CLASSES` dictionary. If the link ends with ".pdf", it selects the
         `PdfPlumberScraper` class. If the link contains "arxiv.org", it selects the `ArxivScraper
         """
+
+        from . import (
+            ArxivScraper,
+            BeautifulSoupScraper,
+            BrowserScraper,
+            FireCrawl,
+            NoDriverScraper,
+            PdfPlumberScraper,
+            WebBaseLoaderScraper,
+        )
 
         SCRAPER_CLASSES = {
             "pdf": PdfPlumberScraper,

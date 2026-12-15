@@ -8,11 +8,6 @@ import asyncio
 from typing import Dict, List, Optional, Set
 
 from ..actions.utils import stream_output
-from ..context.compression import (
-    ContextCompressor,
-    VectorstoreCompressor,
-    WrittenContentCompressor,
-)
 
 
 class ContextManager:
@@ -52,6 +47,8 @@ class ContextManager:
                 self.researcher.websocket,
             )
 
+        from ..context.compression import ContextCompressor
+
         context_compressor = ContextCompressor(
             documents=pages,
             embeddings=self.researcher.memory.get_embeddings(),
@@ -79,6 +76,8 @@ class ContextManager:
                 f" Getting relevant content based on query: {query}...",
                 self.researcher.websocket,
                 )
+        from ..context.compression import VectorstoreCompressor
+
         vectorstore_compressor = VectorstoreCompressor(
             self.researcher.vector_store, filter=filter, prompt_family=self.researcher.prompt_family,
             **self.researcher.kwargs
@@ -142,6 +141,8 @@ class ContextManager:
                 f"🔎 Getting relevant written content based on query: {query}...",
                 self.researcher.websocket,
             )
+
+        from ..context.compression import WrittenContentCompressor
 
         written_content_compressor = WrittenContentCompressor(
             documents=written_contents,

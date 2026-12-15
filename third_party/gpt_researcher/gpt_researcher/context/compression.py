@@ -29,18 +29,9 @@ import os
 import time
 from typing import Optional
 
-from langchain_classic.retrievers import ContextualCompressionRetriever
-from langchain_classic.retrievers.document_compressors import (
-    DocumentCompressorPipeline,
-    EmbeddingsFilter,
-)
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-
 from ..memory.embeddings import OPENAI_EMBEDDING_MODEL
 from ..prompts import PromptFamily
 from ..utils.costs import estimate_embedding_cost
-from ..vector_store import VectorStoreWrapper
-from .retriever import SectionRetriever
 
 logger = logging.getLogger(__name__)
 
@@ -236,7 +227,7 @@ class VectorstoreCompressor:
 
     def __init__(
         self,
-        vector_store: VectorStoreWrapper,
+        vector_store: "object",
         max_results: int = 7,
         filter: Optional[dict] = None,
         prompt_family: type[PromptFamily] | PromptFamily = PromptFamily,
@@ -343,6 +334,8 @@ class ContextCompressor:
 
         # chunk_overlap 必须严格小于 chunk_size，否则分块会丢字（P3-10）
         chunk_overlap = min(max(20, chunk_size // 8), chunk_size - 1)
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+
         splitter = RecursiveCharacterTextSplitter(
             chunk_size=chunk_size, chunk_overlap=chunk_overlap
         )
@@ -440,6 +433,15 @@ class WrittenContentCompressor:
         Returns:
             A ContextualCompressionRetriever configured for section retrieval.
         """
+        from langchain_classic.retrievers import ContextualCompressionRetriever
+        from langchain_classic.retrievers.document_compressors import (
+            DocumentCompressorPipeline,
+            EmbeddingsFilter,
+        )
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+        from .retriever import SectionRetriever
+
         splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=100)
         relevance_filter = EmbeddingsFilter(embeddings=self.embeddings,
                                             similarity_threshold=self.similarity_threshold)

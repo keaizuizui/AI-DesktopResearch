@@ -19,8 +19,26 @@ from contextlib import asynccontextmanager
 _SERVICE_DIR = os.path.dirname(os.path.abspath(__file__))
 if not __package__:
     sys.path.insert(0, _SERVICE_DIR)
-# 添加 third_party/gpt_researcher（完整补丁版源码带你的修改）
-sys.path.insert(0, os.path.join(_SERVICE_DIR, '..', 'third_party', 'gpt_researcher'))
+# 添加 third_party/gpt_researcher（完整补丁版源码带你的修改）。
+# 源码运行必须命中该目录；wheel 运行则校验随包发布的 vendor_manifest.json。
+_VENDOR_DIST = os.path.abspath(os.path.join(
+    _SERVICE_DIR, '..', 'third_party', 'gpt_researcher'))
+if os.path.isdir(os.path.join(_VENDOR_DIST, 'gpt_researcher')):
+    sys.path.insert(0, _VENDOR_DIST)
+    if __package__:
+        from .core.vendor_guard import validate_vendored_gptr
+    else:
+        from core.vendor_guard import validate_vendored_gptr
+    validate_vendored_gptr(
+        search_paths=[_VENDOR_DIST],
+        expected_package=os.path.join(_VENDOR_DIST, 'gpt_researcher'),
+    )
+else:
+    if __package__:
+        from .core.vendor_guard import validate_vendored_gptr
+    else:
+        from core.vendor_guard import validate_vendored_gptr
+    validate_vendored_gptr()
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware

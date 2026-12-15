@@ -100,8 +100,23 @@ def missing_gptr_modules() -> list:
     )
     missing = []
     vendored_gptr = ROOT / "third_party" / "gpt_researcher" / "gpt_researcher" / "__init__.py"
-    if not vendored_gptr.is_file():
-        required = ("gpt_researcher",) + required
+    if vendored_gptr.is_file():
+        # 不要求安装 PyPI gpt-researcher；来源由 GPTR 服务启动时的 vendor guard 校验。
+        try:
+            from gptr_service.core.vendor_guard import validate_vendored_gptr
+            validate_vendored_gptr(
+                search_paths=[str(ROOT / "third_party" / "gpt_researcher")],
+                expected_package=vendored_gptr.parent,
+            )
+        except RuntimeError:
+            missing.append("gpt_researcher[patched-vendor-manifest]")
+    else:
+        # wheel/其他安装形态从已安装的补丁包读取清单；上游 PyPI 包会在此失败。
+        try:
+            from gptr_service.core.vendor_guard import validate_vendored_gptr
+            validate_vendored_gptr()
+        except (ImportError, RuntimeError):
+            missing.append("gpt_researcher[xiaozui-patched-bundle]")
     for name in required:
         try:
             if importlib.util.find_spec(name) is None:
@@ -130,10 +145,11 @@ def _gptr_dependency_startup_error(bot, cfg: dict) -> str:
     if not missing:
         return ""
     return (
-        "GPTR 本地服务自动启动失败，当前 Python 环境缺少核心依赖："
+        "GPTR 本地服务自动启动失败，当前 Python 环境缺少核心依赖或补丁版来源无效："
         + ", ".join(missing)
         + "。请安装扩展：python -m pip install \"xiaozui-research[gptr]\"；"
-        "源码运行可执行 python -m pip install -e \".[gptr]\"。"
+        "源码运行可执行 python -m pip install -e \".[gptr]\"，并恢复完整的 "
+        "third_party/gpt_researcher。不要用 PyPI gpt-researcher 替代仓库补丁版。"
         "若使用已独立运行且健康的 GPTR 服务，请检查 gptr_service_url。"
     )
 

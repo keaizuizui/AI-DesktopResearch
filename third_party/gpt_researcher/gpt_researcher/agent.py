@@ -8,15 +8,6 @@ import json
 import os
 from typing import Any, Optional
 
-from .actions import (
-    add_references,
-    choose_agent,
-    extract_headers,
-    extract_sections,
-    get_retrievers,
-    get_search_results,
-    table_of_contents,
-)
 from .config import Config
 from .llm_provider import GenericLLMProvider
 from .memory import Memory
@@ -24,13 +15,10 @@ from .prompts import get_prompt_family
 from .skills.browser import BrowserManager
 from .skills.context_manager import ContextManager
 from .skills.curator import SourceCurator
-from .skills.deep_research import DeepResearchSkill
-from .skills.image_generator import ImageGenerator
 from .skills.researcher import ResearchConductor
 from .skills.writer import ReportGenerator
 from .utils.enum import ReportSource, ReportType, Tone
 from .utils.llm import create_chat_completion
-from .vector_store import VectorStoreWrapper
 
 
 class GPTResearcher:
@@ -149,7 +137,11 @@ class GPTResearcher:
         self.research_sources = []  # The list of scraped sources including title, content and images
         self.research_images = []  # The list of selected research images
         self.documents = documents
-        self.vector_store = VectorStoreWrapper(vector_store) if vector_store else None
+        if vector_store:
+            from .vector_store import VectorStoreWrapper
+            self.vector_store = VectorStoreWrapper(vector_store)
+        else:
+            self.vector_store = None
         self.vector_store_filter = vector_store_filter
         self.websocket = websocket
         self.agent = agent
@@ -169,6 +161,7 @@ class GPTResearcher:
         if mcp_configs:
             self._process_mcp_configs(mcp_configs)
         
+        from .actions.retriever import get_retrievers
         self.retrievers = get_retrievers(self.headers, self.cfg)
         self.memory = Memory(
             self.cfg.embedding_provider, self.cfg.embedding_model, **self.cfg.embedding_kwargs
@@ -184,12 +177,16 @@ class GPTResearcher:
         self.context_manager: ContextManager = ContextManager(self)
         self.scraper_manager: BrowserManager = BrowserManager(self)
         self.source_curator: SourceCurator = SourceCurator(self)
-        self.deep_researcher: Optional[DeepResearchSkill] = None
+        self.deep_researcher = None
         if report_type == ReportType.DeepResearch.value:
+            from .skills.deep_research import DeepResearchSkill
             self.deep_researcher = DeepResearchSkill(self)
 
-        # Initialize image generator (optional - only if configured)
-        self.image_generator: Optional[ImageGenerator] = ImageGenerator(self)
+        # 图片生成默认关闭；只有显式启用时才加载对应 provider。
+        self.image_generator = None
+        if getattr(self.cfg, "image_generation_enabled", False):
+            from .skills.image_generator import ImageGenerator
+            self.image_generator = ImageGenerator(self)
         self.available_images: list = []  # Pre-generated images ready for embedding
         self._research_id: str = ""  # Unique ID for this research session
 
@@ -349,6 +346,7 @@ class GPTResearcher:
             return await self._handle_deep_research(on_progress)
 
         if not (self.agent and self.role):
+            from .actions.agent_creator import choose_agent
             await self._log_event("action", action="choose_agent")
             # Filter out encoding parameter as it's not supported by LLM APIs
             # filtered_kwargs = {k: v for k, v in self.kwargs.items() if k != 'encoding'}
@@ -520,6 +518,7 @@ class GPTResearcher:
         Returns:
             List of search results or a synthesized summary string.
         """
+        from .actions.query_processing import get_search_results
         search_results = await get_search_results(query, self.retrievers[0], query_domains=query_domains)
 
         if not aggregated_summary:
@@ -633,6 +632,7 @@ class GPTResearcher:
         Returns:
             The report with references appended.
         """
+        from .actions.markdown_processing import add_references
         return add_references(report_markdown, visited_urls)
 
     def extract_headers(self, markdown_text: str) -> list[dict]:
@@ -644,6 +644,7 @@ class GPTResearcher:
         Returns:
             List of header dictionaries.
         """
+        from .actions.markdown_processing import extract_headers
         return extract_headers(markdown_text)
 
     def extract_sections(self, markdown_text: str) -> list[dict]:
@@ -655,6 +656,7 @@ class GPTResearcher:
         Returns:
             List of section dictionaries.
         """
+        from .actions.markdown_processing import extract_sections
         return extract_sections(markdown_text)
 
     def table_of_contents(self, markdown_text: str) -> str:
@@ -666,6 +668,7 @@ class GPTResearcher:
         Returns:
             The table of contents as markdown string.
         """
+        from .actions.markdown_processing import table_of_contents
         return table_of_contents(markdown_text)
 
     def get_source_urls(self) -> list:

@@ -451,7 +451,7 @@ def test_wheel_contains_complete_patched_gptr_and_desktop_assets(built_wheel):
         source_py = [
             p for p in source_root.rglob("*.py") if "__pycache__" not in p.parts
         ]
-        assert len(source_py) == 110
+        assert len(source_py) == 109
         for source_file in source_py:
             rel = source_file.relative_to(source_root).as_posix()
             member = f"gpt_researcher/{rel}"
@@ -461,6 +461,9 @@ def test_wheel_contains_complete_patched_gptr_and_desktop_assets(built_wheel):
         query_bytes = zf.read("gpt_researcher/actions/query_processing.py")
         assert b"asyncio.to_thread" in query_bytes
         assert "gpt_researcher/patches/pdfplumber_loader.py" in names
+        assert "gpt_researcher/vendor_manifest.json" in names
+        assert "gpt_researcher/LICENSE" in names
+        assert b"Apache License" in zf.read("gpt_researcher/LICENSE")
 
         for expected in (
             "research_tool/engine.py", "research_tool/search.py",

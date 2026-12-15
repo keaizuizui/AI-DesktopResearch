@@ -122,3 +122,4 @@ gpt_researcher = "third_party/gpt_researcher/gpt_researcher"
 research_tool = ["*.json"]
 "shared.search" = ["*.json"]
 xiaozui_eval = ["questions.json"]
+gpt_researcher = ["vendor_manifest.json", "LICENSE"]
