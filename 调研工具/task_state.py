@@ -11,6 +11,7 @@ import logging
 import ntpath
 import os
 import re
+import tempfile
 import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -87,19 +88,41 @@ class StageFailed(RuntimeError):
 
 
 def _atomic_write_json(path: str, data: Any):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def _atomic_write_text(path: str, text: str):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def _is_secret_config_key(key: Any) -> bool:
@@ -207,10 +230,9 @@ class TaskStateStore:
                     self._current_task_dir(), "task.json", "状态文件")
                 _atomic_write_json(state_path, self.data)
             except (ValueError, OSError) as e:
-                # 路径越界属于程序/环境异常，不能只警告后继续假装状态已保存。
-                if isinstance(e, ValueError):
-                    raise
-                logger.warning(f"[任务状态] 写入失败 {self.state_path}: {e}")
+                # 阶段状态是恢复依据；写入失败必须中止当前操作，不能带旧状态继续。
+                logger.error(f"[任务状态] 写入失败 {self.state_path}: {e}")
+                raise
 
     @property
     def exists(self) -> bool:
@@ -219,6 +241,11 @@ class TaskStateStore:
     # ---------- 阶段状态 ----------
     def is_stage_done(self, name: str) -> bool:
         return self.data.get("stages", {}).get(name, {}).get("status") == "done"
+
+    def was_stage_started(self, name: str) -> bool:
+        """是否有该阶段的历史执行记录（用于区分老任务与半重置现场）。"""
+        stage = self.data.get("stages", {}).get(name, {})
+        return bool(stage) and int(stage.get("attempts", 0) or 0) > 0
 
     def begin_stage(self, name: str):
         stage = self.data.setdefault("stages", {}).setdefault(name, {})
@@ -239,10 +266,36 @@ class TaskStateStore:
 
     def reset_stage(self, name: str):
         """把阶段标记为未完成，任务恢复时会重新执行该阶段。"""
-        stage = self.data.setdefault("stages", {}).setdefault(name, {})
-        stage["status"] = "pending"
-        stage.pop("ended_at", None)
-        self._save()
+        with self._lock:
+            stage = self.data.setdefault("stages", {}).setdefault(name, {})
+            stage["status"] = "pending"
+            stage.pop("ended_at", None)
+            self._save()
+
+    def invalidate_stages_from(self, name: str, reason: str = ""):
+        """一次性使某阶段及其全部下游阶段失效。
+
+        不能逐个 reset + 落盘：若中途再次崩溃，上游已非 done，恢复逻辑可能
+        不再进入修复分支，而下游 writing/quality 仍被错误跳过。
+        """
+        names = list(STAGE_LABELS)
+        try:
+            start = names.index(name)
+        except ValueError:
+            names = [name, "outline_confirm", "writing", "quality", "output"]
+        else:
+            names = names[start:]
+        with self._lock:
+            for stage_name in names:
+                stage = self.data.setdefault("stages", {}).setdefault(stage_name, {})
+                stage["status"] = "pending"
+                stage.pop("ended_at", None)
+                stage.pop("error", None)
+            self.data["status"] = "running"
+            self.data["current_stage"] = ""
+            if reason:
+                self.data["recovery_reason"] = reason
+            self._save()
 
     def attempt_failed(self, name: str, error: Exception, attempts: int):
         stage = self.data.setdefault("stages", {}).setdefault(name, {})
@@ -308,11 +361,10 @@ class TaskStateStore:
 
     # ---------- 产物 ----------
     def save_artifact(self, name: str, data: Any):
-        path = self._artifact_path(name)
-        try:
+        with self._lock:
+            path = self._artifact_path(name)
+            # 大纲、素材和章节清单都是断点恢复依据，失败必须让当前阶段失败。
             _atomic_write_json(path, data)
-        except Exception as e:
-            logger.warning(f"[任务状态] 保存产物 {name} 失败: {e}")
 
     def _artifact_path(self, name: str) -> str:
         if not isinstance(name, str) or not name:
@@ -340,11 +392,9 @@ class TaskStateStore:
             return None
 
     def save_text(self, rel_path: str, text: str):
-        path = _resolve_contained_path(self._current_task_dir(), rel_path, "文本")
-        try:
+        with self._lock:
+            path = _resolve_contained_path(self._current_task_dir(), rel_path, "文本")
             _atomic_write_text(path, text)
-        except Exception as e:
-            logger.warning(f"[任务状态] 保存文本 {rel_path} 失败: {e}")
 
     def read_text(self, rel_path: str) -> str:
         path = _resolve_contained_path(self._current_task_dir(), rel_path, "文本")

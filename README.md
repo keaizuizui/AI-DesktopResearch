@@ -287,7 +287,7 @@ python -m pip install -e ".[gptr]"
 python gptr_service\main.py
 ```
 
-`gptr_service/requirements.txt` 是独立部署服务时的依赖清单，仍声明上游 `gpt-researcher`；它与桌面端 `[gptr]` extra 不是同一条安装路径。桌面端优先使用 `[gptr]`，确保运行的是本仓库 `third_party/` 中已修补的版本，不要在同一环境再安装未打补丁的上游包覆盖它。
+`gptr_service/requirements.txt` 是独立部署服务时的依赖清单，通过 `-e .[gptr]` 复用同一份完整 GPTR 依赖；不会安装 PyPI `gpt-researcher`。请在仓库根目录执行 `python -m pip install -r gptr_service/requirements.txt`，确保运行的是本仓库 `third_party/` 中已修补的版本，不要在同一环境再安装未打补丁的上游包覆盖它。
 
 凭据约定：服务按单 Key 运行，一次调研从规划到成稿使用同一个 Key，正常使用无需配置多 Key。只有在确有多个不同 Key 的调用方并发提交时，才需要分别启动独立实例。
 

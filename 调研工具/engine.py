@@ -287,6 +287,7 @@ class FusionResearchBot:
         self._batch_budget_skipped: bool = False  # 批次搜索因预算不足被跳过
         self._coverage_notes: List[str] = []  # 素材覆盖不足信号，交付层用于封面标记
         self._fetched_urls: Set[str] = set()  # 已成功获取全文的 URL，避免两轮深挖重复抓取
+        self._materials_lock = threading.RLock()  # 并行审稿/补搜共享素材库的提交锁
         self.global_context = GlobalContext(
             enabled=bool(cfg.get("enable_global_context_extraction", False)))
 
@@ -420,6 +421,44 @@ class FusionResearchBot:
             )
             logger.info(f"[ClaimLedger] 搜索结果注册 {registered} 条声明（总计 {len(self.all_materials)} 条素材）")
 
+    @staticmethod
+    def _strip_system_audit_blocks(text: str) -> str:
+        """从 ClaimLedger 输入中剔除系统核查说明，保留普通作者引用块。
+
+        只识别带固定系统标记的连续 Markdown 引用段，不能笼统删除所有 ``>``
+        引用，否则会丢掉受访者原话、政策原文等真实证据。
+        """
+        heading_re = re.compile(
+            r"^\s*>\s*(?:⚠️\s*)?\*\*[^*]*(?:"
+            r"全篇编造核查|编造检测|素材覆盖说明|质量门禁未通过|引用审计|跨章矛盾"
+            r")[^*]*\*\*"
+            r""
+        )
+        detail_re = re.compile(
+            r"^\s*>\s*(?:[-*+]\s+|\d+[.、]\s*)?(?:"
+            r"越界引用|无来源/推断|数值未命中|被质疑|跨章矛盾|"
+            r"引用支持率偏低|以上声明请|结论仅供参考"
+            r")"
+        )
+        lines = (text or "").splitlines()
+        output = []
+        skipping = False
+        for line in lines:
+            is_quote = bool(re.match(r"^\s*>", line))
+            if not is_quote:
+                skipping = False
+                output.append(line)
+                continue
+            is_system_heading = bool(heading_re.match(line))
+            is_system_detail = skipping and bool(detail_re.match(line))
+            if is_system_heading:
+                skipping = True
+            if not (is_system_heading or is_system_detail):
+                # 普通政策原文、受访者原话即使包含“引用审计”等词也保留。
+                skipping = False
+                output.append(line)
+        return "\n".join(output)
+
     def _extract_report_claims(self):
         """用确定性提取器从报告各章提取声明并注册到账本。"""
         if not _HAS_CLAIM_LEDGER or not self.claim_ledger:
@@ -441,7 +480,7 @@ class FusionResearchBot:
                 continue
             eligible_chapters += 1
             claims = extract_claims_from_llm(
-                text=chapter,
+                text=self._strip_system_audit_blocks(chapter),
                 writer=f"report.chapter_{i}",
                 default_source="报告未标注引用",
                 ledger=self.claim_ledger,
@@ -2368,7 +2407,11 @@ class FusionResearchBot:
         body = re.sub(r"^#+\s*第[^\n]*\n?", "", t).strip()
         if len(body) < 80:
             return True
-        markers = ("未收到本章正文", "请提供后润色", "未收到报告", "无法提取核心发现", "本章无素材")
+        markers = (
+            "未收到本章正文", "请提供后润色", "未收到报告", "无法提取核心发现",
+            "本章无素材", "本章生成失败", "本章补搜", "AI 知识填充未产出有效正文",
+            "AI 知识填充已关闭",
+        )
         return any(m in t for m in markers)
 
     @staticmethod
@@ -2383,6 +2426,21 @@ class FusionResearchBot:
                 max_pages = int(self.cfg.get("max_pages", 15) or 15)
             except (TypeError, ValueError):
                 max_pages = 15
+        # 最终正文写作目标是约 600 字/页，骨架的 350 字/页只用于约束草稿。
+        # 大纲可用时按实际分配页数汇总；无大纲时回退到页数总预算。
+        chapters = (getattr(self, "outline", {}) or {}).get("chapters", []) or []
+        if chapters:
+            total = 0
+            for chapter in chapters:
+                if not isinstance(chapter, dict):
+                    continue
+                try:
+                    pages = max(1, int(chapter.get("pages", 2) or 2))
+                except (TypeError, ValueError):
+                    pages = 2
+                total += pages * 600
+            if total > 0:
+                return max(500, min(total, 48000))
         return report_max_words(max_pages)
 
     @staticmethod
@@ -4581,6 +4639,12 @@ class FusionResearchBot:
                                         - len(re.findall(r'\[\?\]', ch)))
                     self.chapters_md[i] = new_ch
         result["fixed_citations"] = fixed_citations
+        previous = getattr(self, "_last_self_check", {}) or {}
+        original_invalid = set(previous.get("original_invalid_citations", []))
+        original_invalid.update(invalid_citations)
+        if original_invalid:
+            # 后续审计看到的是 [?]，重复自检也必须保留首次发现的原始越界编号。
+            result["original_invalid_citations"] = sorted(original_invalid)
         if fixed_citations:
             logger.warning(f"[自检] 已将 {fixed_citations} 处越界引用标记为 [?]")
 
@@ -4957,12 +5021,25 @@ class FusionResearchBot:
         except (TypeError, ValueError):
             limit = 50
         min_coverage = float(self.cfg.get("citation_audit_min_coverage", 0.0) or 0.0)
-        return run_citation_audit(
-            self.chapters_md,
+        audit_chapters = [self._strip_system_audit_blocks(ch) for ch in self.chapters_md]
+        audit = run_citation_audit(
+            audit_chapters,
             self.all_materials,
             reference_limit=limit,
             min_numeric_coverage=min_coverage,
         )
+        original = getattr(self, "_last_self_check", {}) or {}
+        prior_invalid = [int(n) for n in original.get("original_invalid_citations", [])]
+        # 若 [?] 已被修正为有效编号，本次审计应恢复通过；只有仍有未解决
+        # 标记时才合并首次改写前的越界编号。新出现的越界编号由当前审计捕获。
+        if prior_invalid and audit.get("unresolved_count"):
+            audit["invalid_indices"] = sorted(set(audit["invalid_indices"]) | set(prior_invalid))
+            audit["ok"] = False
+            audit["summary"] = (
+                f"原始越界编号 {audit['invalid_indices'][:8]} 已在自检中标记为 [?]；"
+                + audit.get("summary", "")
+            )
+        return audit
 
     def citation_audit(self) -> Dict:
         """公开别名，便于外部交付层复用同一份审计结果。"""
@@ -5013,6 +5090,7 @@ class FusionResearchBot:
         total_words = 0
         offtopic = []
         required = min(2, len(anchors))
+        outline_chapters = (getattr(self, "outline", {}) or {}).get("chapters", []) or []
         for idx, text in enumerate(chapters):
             text = text or ""
             m = re.search(r"^\s{0,3}#{1,6}\s+(.+)$", text, re.MULTILINE)
@@ -5027,17 +5105,90 @@ class FusionResearchBot:
             matched = [a for a in anchors if _present(a, text)]
             score = round(len(matched) / len(anchors), 2)
             words = max(count_words(text), 1)
-            # 至少命中 required 个锚点，或达到配置比例，才算没有跑题
-            on_topic = len(matched) >= required or score >= max(threshold, 0.5)
+
+            planned = {}
+            normalized_title = re.sub(r"^(?:【[^】]+】)+", "", title or "")
+            normalized_title = re.sub(r"\s+", "", normalized_title)
+            best_title_score = 0.0
+            for candidate in outline_chapters:
+                if not isinstance(candidate, dict):
+                    continue
+                candidate_title = re.sub(
+                    r"\s+", "", str(candidate.get("title", "") or ""))
+                if not candidate_title:
+                    continue
+                if normalized_title and (
+                        normalized_title == candidate_title
+                        or normalized_title in candidate_title
+                        or candidate_title in normalized_title):
+                    planned = candidate
+                    best_title_score = 1.0
+                    break
+                if normalized_title:
+                    left = set(re.findall(r"[\u4e00-\u9fff]{2}", normalized_title))
+                    right = set(re.findall(r"[\u4e00-\u9fff]{2}", candidate_title))
+                    score = len(left & right) / max(len(left | right), 1)
+                    if score > best_title_score:
+                        best_title_score = score
+                        planned = candidate
+            # 结构重排后按标题匹配；完全无相似标题时才回退到原位置。
+            if best_title_score < 0.3:
+                planned = outline_chapters[idx] if idx < len(outline_chapters) else {}
+            if not isinstance(planned, dict):
+                planned = {}
+            local_terms = [planned.get("title", ""), *(planned.get("points", []) or [])]
+            local_terms = [str(term).strip() for term in local_terms if str(term or "").strip()]
+            evidence_text = ""
+            refs = set(planned.get("material_idxs", []) or [])
+            if refs and getattr(self, "all_materials", None):
+                evidence_parts = []
+                for material in self.all_materials:
+                    mid = str(getattr(material, "material_id", "") or "")
+                    if mid and mid in refs:
+                        evidence_parts.append(
+                            f"{getattr(material, 'title', '')} {getattr(material, 'content', '')}")
+                evidence_text = "\n".join(evidence_parts)
+            # 标题行本身不能作为“正文切题”的证据；只在去掉标题后的正文匹配。
+            body = re.sub(r"^\s{0,3}#{1,6}\s+.+$", "", text, count=1, flags=re.MULTILINE)
+
+            def _term_in_chapter(term: str) -> bool:
+                if _present(term, body):
+                    return True
+                if len(term) < 4:
+                    return False
+                grams = {term[i:i + 2] for i in range(len(term) - 1)
+                         if re.match(r"[\u4e00-\u9fff]", term[i])}
+                return bool(grams) and sum(g in body for g in grams) / len(grams) >= 0.3
+
+            local_hits = [term for term in local_terms if _term_in_chapter(term)]
+            body_grams = {body[i:i + 2] for i in range(len(body) - 1)
+                          if re.match(r"[\u4e00-\u9fff]", body[i])}
+            evidence_grams = {evidence_text[i:i + 2] for i in range(len(evidence_text) - 1)
+                              if re.match(r"[\u4e00-\u9fff]", evidence_text[i])}
+            evidence_overlap = (
+                len(body_grams & evidence_grams) / max(len(body_grams), 1)
+                if evidence_grams else 0.0
+            )
+            chapter_relevant = bool(local_hits) or evidence_overlap >= 0.2
+            on_topic = (
+                len(matched) >= required
+                or score >= max(threshold, 0.5)
+                or chapter_relevant
+            )
             chapter_scores.append({
                 "index": idx,
                 "title": title,
                 "matched": matched,
+                "local_terms": local_hits,
                 "score": score,
                 "words": words,
                 "on_topic": on_topic,
             })
-            weighted_sum += score * words
+            # 本地章只证明它完成了自己的计划，不要求命中所有全局锚点。
+            # 汇总时给本地相关性明确权重，避免 on_topic=True 却仍得 0 分。
+            relevance_score = max(score, 0.75 if chapter_relevant else 0.0)
+            chapter_scores[-1]["relevance_score"] = relevance_score
+            weighted_sum += relevance_score * words
             total_words += words
             if not on_topic:
                 offtopic.append(idx)
@@ -5295,17 +5446,36 @@ class FusionResearchBot:
             return _key(m.group(1)) if m else ""
 
         def _has_substantive_content(text: str) -> bool:
-            """判断是否已有需保留的正文，不能把表格/数字密集章节当空章。
+            """区分“章节短”和“章节缺失”，已有有效内容绝不整篇替换。
 
-            统一字数口径会把 Markdown 表格标点和数字 Token 压缩，因此完整性
-            不能只看 count_words。占位提示仍可通过固定标记和较小原始正文识别。
+            表格、单段结论和引用不需要达到长文阈值；只有空正文或明确的生成
+            失败占位才交给补写。篇幅不足由写作扩写/质量阶段处理。
             """
             raw = re.sub(r"^#{1,6}[^\n]*$", "", text or "", flags=re.MULTILINE)
             compact = re.sub(r"\s+", "", raw)
+            if not compact:
+                return False
+            placeholder_markers = (
+                "本章生成失败", "未收到本章正文", "请提供后润色", "未收到报告",
+                "无法提取核心发现", "本章无素材", "内容为空", "本章补搜",
+                "AI 知识填充未产出有效正文", "AI 知识填充已关闭",
+            )
+            if any(m in (text or "") for m in placeholder_markers):
+                # 固定失败占位无论后续提示文字多长都不能视为有效正文。
+                if len(compact) < 240 or "本章补搜" in (text or "") or "本章生成失败" in (text or ""):
+                    return False
             if len(compact) >= 120:
                 return True
-            table_rows = re.findall(r"^\s*\|.+\|\s*$", text or "", flags=re.MULTILINE)
-            return len(table_rows) >= 3 and len(compact) >= 60
+            # 表头/分隔行之外只要有一行数据，就是有效表格，不要求至少三行。
+            table_rows = [
+                line for line in (text or "").splitlines()
+                if re.match(r"^\s*\|.+\|\s*$", line)
+                and not re.match(r"^\s*\|?[\s:|-]+\|?\s*$", line)
+            ]
+            if table_rows and len(compact) >= 20:
+                return True
+            # 短结论即使没有表格，只要有实质文字或来源标记也应保留。
+            return len(compact) >= 40 or bool(re.search(r"\[(?:\d+|\?)\]", text or ""))
 
         keys = [_key(m.get("title", "")) for m in chapters]
         cand_keys = [_title_of(c) for c in self.chapters_md]
@@ -5327,6 +5497,7 @@ class FusionResearchBot:
             return text
 
         aligned, missing, used = [], [], set()
+        chapter_sources: Dict[int, int] = {}
         # 1) 精确匹配优先：先把完全同名的章节锁定，避免近似匹配抢占唯一候选
         exact_hit = {}
         for i, key in enumerate(keys):
@@ -5338,7 +5509,9 @@ class FusionResearchBot:
 
         for i, key in enumerate(keys):
             if i in exact_hit:
-                text = _trim_nested(self.chapters_md[exact_hit[i]], key)
+                source_idx = exact_hit[i]
+                chapter_sources[i] = source_idx
+                text = _trim_nested(self.chapters_md[source_idx], key)
                 aligned.append(text)
                 if not _has_substantive_content(text):
                     missing.append(i)
@@ -5352,6 +5525,7 @@ class FusionResearchBot:
                     hit = idx
                     break
             if hit is not None:
+                chapter_sources[i] = hit
                 text = _trim_nested(self.chapters_md[hit], key)
                 aligned.append(text)
                 used.add(hit)
@@ -5374,28 +5548,37 @@ class FusionResearchBot:
                     if not belongs_elsewhere:
                         text = _trim_nested(self.chapters_md[i], key)
                         used.add(i)
+            if i < len(self.chapters_md) and i in used:
+                chapter_sources[i] = i
             if not _has_substantive_content(text):
                 missing.append(i)
             aligned.append(text)
 
-        if len(aligned) != len(self.chapters_md):
-            logger.warning(f"[章节校验] 按骨架对齐章节：{len(self.chapters_md)} → {len(aligned)} 章")
-        self.chapters_md = aligned
+        # 不按大纲顺序重建整个列表：那会抵消结构复审重排，并截断未登记的
+        # 数据声明/误区/附录。只原位更新匹配章，缺失章追加到正文末尾。
+        self.chapters_md = list(self.chapters_md)
+        for outline_idx, source_idx in chapter_sources.items():
+            if outline_idx < len(aligned):
+                self.chapters_md[source_idx] = aligned[outline_idx]
 
         for i in missing:
             title = chapters[i].get("title", f"第{i+1}章")
+            source_idx = chapter_sources.get(i)
             logger.warning(f"[章节校验] 第{i+1}章「{title}」缺失或为空，尝试补写")
             draft = ""
             if self.cfg.get("enable_ai_knowledge_fallback", True):
                 draft = self._write_ai_knowledge_chapter(chapters[i])
-            if draft:
-                self.chapters_md[i] = draft
-                self._persist_chapter(i, draft)
-                continue
-            self.chapters_md[i] = (
+            replacement = draft or (
                 f"### {title}\n\n"
                 f"> 本章生成失败，请在【控制面修改】输入关键词（逗号分隔），然后点击【补搜本章】重试。\n"
             )
+            if source_idx is not None and source_idx < len(self.chapters_md):
+                self.chapters_md[source_idx] = replacement
+            else:
+                self.chapters_md.append(replacement)
+                source_idx = len(self.chapters_md) - 1
+            if draft:
+                self._persist_chapter(i, draft)
 
     def _structure_review(self):
         """涌现后结构复审——重排章节、添加过渡、检测重复标题。"""
@@ -5443,6 +5626,7 @@ class FusionResearchBot:
 
 【输出要求】
 - 只输出纯JSON对象，不要解释文字
+- reorder 使用 0 基下标，必须恰好包含 0 到 {len(self.chapters_md)-1} 每个整数一次
 - 标准格式：
 {{"reorder":[0,1,2,3],"transitions":[{{"between":"第X章→第Y章","text":"过渡段内容2-3句"}}],"split_or_merge":"无/具体建议"}}
 - 如章节顺序合理，reorder返回当前顺序数组"""
@@ -5451,10 +5635,32 @@ class FusionResearchBot:
             review = safe_json_loads(raw, {})
             if isinstance(review, dict):
                 new_order = review.get("reorder", [])
-                if new_order and len(new_order) == len(self.chapters_md) and new_order != list(range(1, len(self.chapters_md)+1)):
-                    reordered = [self.chapters_md[i-1] for i in new_order if 1 <= i <= len(self.chapters_md)]
-                    self.chapters_md = reordered
-                    logger.info(f"[结构复审] 重排章节: {new_order}")
+                chapter_count = len(self.chapters_md)
+                valid_zero_based = (
+                    isinstance(new_order, list) and len(new_order) == chapter_count
+                    and all(isinstance(i, int) and not isinstance(i, bool)
+                            and 0 <= i < chapter_count for i in new_order)
+                    and len(set(new_order)) == chapter_count
+                    and set(new_order) == set(range(chapter_count))
+                )
+                # 兼容旧提示/旧模型返回的 1 基排列，但同样必须是完整排列。
+                one_based = [i - 1 for i in new_order] if isinstance(new_order, list) else []
+                valid_one_based = (
+                    not valid_zero_based and len(one_based) == chapter_count
+                    and all(0 <= i < chapter_count for i in one_based)
+                    and len(set(one_based)) == chapter_count
+                    and set(one_based) == set(range(chapter_count))
+                )
+                if valid_zero_based:
+                    if new_order != list(range(chapter_count)):
+                        self.chapters_md = [self.chapters_md[i] for i in new_order]
+                        logger.info(f"[结构复审] 重排章节: {new_order}")
+                elif valid_one_based:
+                    if one_based != list(range(chapter_count)):
+                        self.chapters_md = [self.chapters_md[i] for i in one_based]
+                        logger.info(f"[结构复审] 按兼容的一基下标重排章节: {new_order}")
+                elif new_order:
+                    logger.warning(f"[结构复审] 非法重排不是完整排列，已忽略: {new_order!r}")
                 transitions = review.get("transitions", [])
                 for t in transitions:
                     between = t.get("between", "")
@@ -5702,6 +5908,8 @@ class FusionResearchBot:
         for idx, text in zip(denoise_indices, denoised):
             self.chapters_md[idx] = text
         self._structure_review()
+        # 深度模式同样可能在结构复审中丢章；附录生成前按骨架补齐。
+        self._ensure_chapter_integrity()
         pm = self._synthesize_patterns(); rm = self._generate_reference_list()
         if pm: self.chapters_md.append(pm)
         if rm: self.chapters_md.append(rm)
@@ -5891,15 +6099,39 @@ class FusionResearchBot:
             return []
         manifest = store.load_artifact("chapter_manifest") or {}
         entries = manifest.get("chapters", []) if isinstance(manifest, dict) else []
-        count = len(entries)
-        if not count:
-            # V15/旧任务没有 manifest：扫描实际存在的 01.md..99.md。
-            for index in range(100):
-                if not store.read_text(os.path.join("chapters", f"{index+1:02d}.md")).strip():
-                    if index > 0:
-                        break
-                    continue
-                count = max(count, index + 1)
+        if entries:
+            slots: Dict[int, str] = {}
+            max_index = -1
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    raise RuntimeError("章节清单格式非法：每项必须是对象")
+                try:
+                    index = int(entry.get("index"))
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(f"章节清单包含非法 index: {entry.get('index')!r}") from exc
+                if index < 0 or index > 999:
+                    raise RuntimeError(f"章节清单 index 越界: {index}")
+                if index in slots:
+                    raise RuntimeError(f"章节清单包含重复 index: {index}")
+                rel_path = entry.get("file") or os.path.join(
+                    "chapters", f"{index+1:02d}.md")
+                text = store.read_text(rel_path)
+                if not text.strip():
+                    raise RuntimeError(f"章节清单指向的文件缺失或为空: {rel_path}")
+                slots[index] = text
+                max_index = max(max_index, index)
+            if max_index < 0:
+                return []
+            # 必须按最大 index 保留空洞，不能用条目数当作章节数后整体前移。
+            return [slots.get(i, "") for i in range(max_index + 1)]
+
+        # V15/旧任务没有 manifest：扫描全部 01.md..99.md。中间缺文件不能
+        # 提前 break，否则后面的有效章节会在恢复后被截断并重新持久化。
+        count = 0
+        for index in range(100):
+            if not store.read_text(os.path.join("chapters", f"{index+1:02d}.md")).strip():
+                continue
+            count = max(count, index + 1)
         if not count:
             return []
         loaded = store.load_chapters(count)
@@ -5969,24 +6201,33 @@ class FusionResearchBot:
         return keys
 
     def _append_materials(self, results):
-        """去重后追加素材、更新记忆库并立即保存；返回真正新增项。"""
-        existing = set()
-        for material in self.all_materials:
-            existing.update(self._material_keys(material))
-        added = []
-        for material in results or []:
-            keys = self._material_keys(material)
-            if not keys or keys & existing:
-                continue
-            existing.update(keys)
-            added.append(material)
-        if not added:
-            return []
-        self.all_materials.extend(added)
-        if getattr(self, "memory", None) is not None:
-            self.memory.add_fast(added)
-        self._save_materials()
-        return added
+        """去重后追加素材、更新记忆库并立即保存；返回真正新增项。
+
+        并行章节审稿/去噪可能同时补搜。扫描、追加和记忆入库必须是同一个
+        临界区，否则同一 URL 会在“先检查后追加”的窗口里重复进入素材库。
+        """
+        lock = getattr(self, "_materials_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._materials_lock = lock
+        with lock:
+            existing = set()
+            for material in self.all_materials:
+                existing.update(self._material_keys(material))
+            added = []
+            for material in results or []:
+                keys = self._material_keys(material)
+                if not keys or keys & existing:
+                    continue
+                existing.update(keys)
+                added.append(material)
+            if not added:
+                return []
+            self.all_materials.extend(added)
+            if getattr(self, "memory", None) is not None:
+                self.memory.add_fast(added)
+            self._save_materials()
+            return added
 
     def _on_search_reserved(self, query: str):
         self._persist_budget_state(query)
@@ -6050,6 +6291,16 @@ class FusionResearchBot:
             if getattr(self, "searcher", None) is not None:
                 self.searcher.searched_queries.update(restored_queries)
         self._report_claim_count = int(snap.get("report_claim_count", 0) or 0)
+        # 独立 outline/zero 产物可能比 pipeline 快照新，优先用于判断骨架完整性。
+        if not (self.outline or {}).get("chapters"):
+            outline_artifact = store.load_artifact("outline") or {}
+            if isinstance(outline_artifact, dict) and outline_artifact.get("chapters"):
+                self.outline = outline_artifact
+        if not str(getattr(self, "zero_draft", "") or "").strip():
+            restored_zero = store.read_text("zero_shot_draft.md")
+            if restored_zero:
+                self.zero_draft = restored_zero
+
         saved_clarification = store.data.get("clarification") or {}
         if isinstance(saved_clarification, dict):
             self.last_clarification = dict(saved_clarification)
@@ -6063,10 +6314,76 @@ class FusionResearchBot:
             elif isinstance(plan_artifact, str):
                 self._action_plan = plan_artifact
 
+        # skeleton done 与 outline/zero draft 落盘不是一个原子事务。若崩溃
+        # 发生在两者之间，必须让骨架及下游阶段重跑，不能带着空大纲跳过。
+        if store.is_stage_done("skeleton"):
+            outline_ready = bool((getattr(self, "outline", None) or {}).get("chapters"))
+            zero_ready = bool(str(getattr(self, "zero_draft", "") or "").strip())
+            # 旧任务可能只保存了大纲和最终正文。writing 已完成时 zero draft
+            # 不再是交付必需品；但大纲缺失仍说明骨架现场不可信，需要重建。
+            incomplete_skeleton = (not outline_ready) or (
+                not zero_ready and not store.is_stage_done("writing"))
+            if incomplete_skeleton:
+                logger.warning("[任务状态] 骨架阶段已完成但大纲/草稿不完整，重置骨架及下游阶段")
+                store.invalidate_stages_from(
+                    "skeleton", reason="骨架阶段完成标记与大纲/草稿产物不一致")
+
+        # writing=done 只代表某次大纲下的写作完成。大纲确认后若素材分配或
+        # 标题改变，旧章节不能直接复用，否则会出现“新大纲 + 旧正文”。
+        current_outline_hash = self._outline_version()
+        saved_outline_hash = snap.get("outline_hash")
+        if not saved_outline_hash:
+            old_manifest = store.load_artifact("chapter_manifest") or {}
+            saved_outline_hash = old_manifest.get("outline_hash")
+        hash_changed = bool(
+            saved_outline_hash and current_outline_hash
+            and saved_outline_hash != current_outline_hash)
+        half_reset_skeleton = any(
+            store.was_stage_started(stage) and not store.is_stage_done(stage)
+            for stage in ("skeleton", "outline_confirm")
+        ) and store.is_stage_done("writing")
+        if hash_changed or half_reset_skeleton:
+            logger.warning(
+                "[任务状态] 大纲版本变化或骨架阶段处于半重置状态，"
+                "旧章节不参与本次复用")
+            self.chapters_md = []
+            if store.is_stage_done("writing"):
+                store.invalidate_stages_from(
+                    "writing", reason="大纲版本变化或骨架半重置，写作/质检/输出需重跑")
+
         # 章节文件可能比 pipeline 快照更新（writing/quality 已提交但快照未更新）。
-        persisted_chapters = self._load_persisted_chapters()
+        persisted_chapters = (
+            [] if hash_changed or half_reset_skeleton
+            else self._load_persisted_chapters()
+        )
         if persisted_chapters and any((c or "").strip() for c in persisted_chapters):
             self.chapters_md = persisted_chapters
+
+        # 无 hash 的旧任务：按标题集合核对，允许结构重排，但不能把旧大纲
+        # 正文直接当作新大纲产物。结构附录不参与标题集合比较。
+        if (not saved_outline_hash and not half_reset_skeleton
+                and store.is_stage_done("writing") and self.chapters_md
+                and (self.outline or {}).get("chapters")):
+            expected_titles = [
+                re.sub(r"\s+", "", str(ch.get("title", "")))
+                for ch in self.outline.get("chapters", []) if isinstance(ch, dict)
+            ]
+            actual_titles = []
+            for text in self.chapters_md:
+                match = re.search(r"^\s{0,3}#{1,3}\s+(.+)$", text or "", re.MULTILINE)
+                if match:
+                    actual_titles.append(re.sub(r"\s+", "", match.group(1)))
+            matched = sum(
+                1 for title in expected_titles
+                if title and any(title in actual or actual in title for actual in actual_titles)
+            )
+            if expected_titles and matched < len(expected_titles):
+                logger.warning(
+                    f"[任务状态] 旧章节标题与当前大纲仅匹配 {matched}/{len(expected_titles)}，"
+                    "写作及下游阶段将基于当前大纲重跑")
+                self.chapters_md = []
+                store.invalidate_stages_from(
+                    "writing", reason="无版本哈希的旧章节标题与当前大纲不一致")
 
         mats = store.load_artifact("materials") or []
         if mats:
@@ -6302,6 +6619,14 @@ class FusionResearchBot:
 
         # 关键词直接匹配素材（替代记忆库搜索+URL匹配）
         self._auto_assign_chapter_materials()
+
+        # 所有恢复产物必须在 skeleton 阶段 done 之前落盘，避免“阶段完成但
+        # 大纲为空”的崩溃窗口。保存失败会让阶段失败并可从骨架重试。
+        if self._state_store:
+            self._state_store.save_artifact("outline", self.outline)
+            self._state_store.save_artifact("material_assessment", material_assessment)
+            self._state_store.save_text("zero_shot_draft.md", self.zero_draft or "")
+            self._snapshot_pipeline()
 
     def _step_outline_interaction(self, material_assessment):
         """步骤12: 大纲交互 —— GUI 确认/修改/回炉/补搜
@@ -6607,8 +6932,22 @@ class FusionResearchBot:
                          or self._should_enter_v15_on_resume())
                     and bool(self.chapters_md)
                 )
-                if ((data.get("status") == "completed" and self.chapters_md)
-                        or output_failed or output_awaiting_delivery):
+                research_incomplete = any(
+                    self._state_store.was_stage_started(stage)
+                    and not self._state_store.is_stage_done(stage)
+                    for stage in ("skeleton", "outline_confirm", "writing", "quality")
+                ) or (
+                    self._state_store.is_stage_done("writing")
+                    and not self._state_store.is_stage_done("quality")
+                    and data.get("status") != "completed"
+                )
+                if research_incomplete:
+                    logger.warning(
+                        "[任务状态] 检测到未完成的骨架/写作/质检阶段，"
+                        "跳过仅交付快捷路径并恢复研究流水线")
+                if (not research_incomplete and (
+                        (data.get("status") == "completed" and self.chapters_md)
+                        or output_failed or output_awaiting_delivery)):
                     # 不调用 _run_stage，避免重开/重复执行研究阶段；磁盘上的
                     # output failed 保持到实际 Word/GUI 交付成功后再 mark。
                     self.output_only_resume = True
@@ -6689,10 +7028,6 @@ class FusionResearchBot:
             "skeleton",
             lambda: self._step_skeleton_generation(self.refined_task, self._material_assessment),
         )
-        self._state_store.save_artifact("outline", self.outline)
-        self._state_store.save_artifact("material_assessment", self._material_assessment)
-        self._state_store.save_text("zero_shot_draft.md", self.zero_draft or "")
-        self._snapshot_pipeline()
 
         await self._run_stage(
             "outline_confirm",

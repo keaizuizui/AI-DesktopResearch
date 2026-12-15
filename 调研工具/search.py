@@ -719,6 +719,7 @@ class GPTRResearcherAdapter:
         config = {
             "smart_model": self.cfg.get("plan_model", "deepseek-v4-flash"),
             "fast_model": self.cfg.get("write_model", "deepseek-v4-flash"),
+            "strategic_model": self.cfg.get("plan_model", "deepseek-v4-flash"),
             "llm_api_key": self.cfg.get("llm_api_key", ""),
             "llm_base_url": self.cfg.get("llm_base_url", ""),
             "language": self.cfg.get("language", "chinese"),

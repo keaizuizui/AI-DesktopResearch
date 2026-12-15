@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """第二轮合并审查发现的恢复/引用/缓存边界回归。"""
 
+import asyncio
 import os
 import sys
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import AsyncMock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,6 +35,23 @@ def make_bot(tmp_path, task_id="research_second_review"):
     bot.memory = SimpleNamespace(clear=lambda: None, add_fast=lambda x: None)
     bot.route_config = {}
     bot._report_claim_count = 0
+    bot._synthesizer = SimpleNamespace(claim_ledger=None)
+    bot.event_log = None
+    bot._quality_gate = None
+    bot.delivery_required = False
+    bot.output_only_resume = False
+    bot._task_id = ""
+    bot._stage_retries = 0
+    bot._material_assessment = {}
+    bot.raw_task = "原题"
+    bot.refined_task = "原题"
+    bot.plan_text = ""
+    bot.plan_directions = []
+    bot.plan_core_questions = []
+    bot.plan_coverage = {}
+    bot.search_batches = []
+    bot.zero_draft = ""
+    bot.report_title = "报告"
     return bot, store
 
 
@@ -119,6 +141,234 @@ def test_append_same_cached_material_twice_only_ingests_once(tmp_path):
     assert second == []
     assert len(bot.all_materials) == 1
     assert len(added) == 1
+
+
+def test_sparse_chapter_manifest_preserves_real_indices(tmp_path):
+    bot, store = make_bot(tmp_path, "research_sparse_chapters")
+    store.save_text("chapters/01.md", "第一章正文")
+    store.save_text("chapters/03.md", "第三章正文")
+    store.save_artifact("chapter_manifest", {"chapters": [
+        {"index": 0, "file": "chapters/01.md"},
+        {"index": 2, "file": "chapters/03.md"},
+    ]})
+
+    assert bot._load_persisted_chapters() == ["第一章正文", "", "第三章正文"]
+
+
+def test_sparse_manifest_missing_file_fails_instead_of_shifting_chapters(tmp_path):
+    bot, store = make_bot(tmp_path, "research_sparse_missing")
+    store.save_text("chapters/03.md", "第三章正文")
+    store.save_artifact("chapter_manifest", {"chapters": [
+        {"index": 0, "file": "chapters/01.md"},
+        {"index": 2, "file": "chapters/03.md"},
+    ]})
+
+    with pytest.raises(RuntimeError, match="01.md"):
+        bot._load_persisted_chapters()
+
+
+def test_legacy_sparse_chapters_without_manifest_keep_later_files(tmp_path):
+    bot, store = make_bot(tmp_path, "research_legacy_sparse")
+    store.save_text("chapters/01.md", "第一章正文")
+    store.save_text("chapters/03.md", "第三章正文")
+
+    assert bot._load_persisted_chapters() == ["第一章正文", "", "第三章正文"]
+
+
+def test_concurrent_material_appends_are_atomic_and_saved_once_per_batch(tmp_path):
+    bot, _ = make_bot(tmp_path, "research_concurrent_materials")
+    ingested = []
+    ingest_lock = threading.Lock()
+
+    def add_fast(items):
+        # 故意扩大竞态窗口；若追加过程没有整体锁，URL 会重复入库。
+        time.sleep(0.02)
+        with ingest_lock:
+            ingested.extend(items)
+
+    saved = []
+    bot.memory = SimpleNamespace(add_fast=add_fast)
+    bot._save_materials = lambda: saved.append(len(bot.all_materials))
+    material = SearchResult(url="https://same", title="same", content="100亿元")
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(bot._append_materials, [[material] for _ in range(6)]))
+
+    assert sum(len(items) for items in results) == 1
+    assert len(bot.all_materials) == 1
+    assert len(ingested) == 1
+    assert saved == [1]
+
+
+def test_incomplete_skeleton_resets_downstream_stages_and_reruns_generation(tmp_path):
+    bot, store = make_bot(tmp_path, "research_skeleton_incomplete")
+    store.begin_stage("skeleton")
+    store.finish_stage("skeleton")
+    for stage in ("outline_confirm", "writing", "quality", "output"):
+        store.begin_stage(stage)
+        store.finish_stage(stage)
+    store.save_artifact("pipeline", {"outline": {"chapters": []}, "zero_draft": ""})
+    bot._restore_from_state()
+    rerun = []
+
+    async def scenario():
+        async def run_stage(name, fn, critical=True):
+            rerun.append(name)
+            if name == "skeleton":
+                fn()
+            return None
+
+        bot._run_stage = run_stage
+        bot._step_prepare_task = lambda task: task
+        bot._step_v15_deep_mode = lambda task: False
+        bot._step_clarify = lambda task: None
+        bot._step_setup_search_matrix = lambda: None
+        bot._step_generate_plan = lambda task: None
+        bot._step_confirm_plan = lambda: None
+        bot._step_deep_search = AsyncMock()
+        bot._step_gap_detection = lambda: None
+        bot._step_outline_iteration = lambda: {"chapters": [{"title": "新大纲"}]}
+        bot._step_skeleton_generation = lambda *args: setattr(
+            bot, "outline", {"chapters": [{"title": "新大纲"}]})
+        bot._step_outline_interaction = lambda assessment: None
+        bot._step_write_and_polish = lambda: None
+        bot._step_quality_check = lambda: None
+        bot._step_output_to_gui = lambda: None
+        bot._finish_engine_run = lambda: None
+        bot._normalize_outline_material_refs = lambda: None
+        bot._recover_report_claims_if_needed = lambda: 0
+        await bot.run("原题")
+
+    asyncio.run(scenario())
+
+    assert store.is_stage_done("skeleton") is False
+    assert store.is_stage_done("writing") is False
+    assert "skeleton" in rerun
+    assert "writing" in rerun
+
+
+def test_completed_status_does_not_force_output_only_when_writing_was_reset(tmp_path):
+    bot, store = make_bot(tmp_path, "research_completed_writing_reset")
+    for stage in ("skeleton", "outline_confirm", "writing", "quality", "output"):
+        store.begin_stage(stage)
+        store.finish_stage(stage)
+    store.data["status"] = "completed"
+    store.data["pipeline_mode"] = "regular"
+    store.reset_stage("writing")
+    store.data["status"] = "completed"
+    store._save()
+    store.save_artifact("pipeline", {
+        "outline": {"chapters": [{"title": "新大纲"}]},
+        "outline_hash": bot._outline_version(),
+        "chapters_md": ["### 旧大纲\n\n旧正文"],
+    })
+    bot.cfg["resume_task_id"] = store.task_id
+    bot._restore_from_state()
+    calls = []
+
+    async def scenario():
+        async def run_stage(name, fn, critical=True):
+            calls.append(name)
+            if name in ("skeleton", "writing", "quality", "output"):
+                result = fn()
+                if asyncio.iscoroutine(result):
+                    await result
+            return None
+
+        bot._run_stage = run_stage
+        bot._step_prepare_task = lambda task: task
+        bot._step_v15_deep_mode = lambda task: False
+        bot._step_clarify = lambda task: None
+        bot._step_setup_search_matrix = lambda: None
+        bot._step_generate_plan = lambda task: None
+        bot._step_confirm_plan = lambda: None
+        bot._step_deep_search = AsyncMock()
+        bot._step_gap_detection = lambda: None
+        bot._step_outline_iteration = lambda: {"chapters": [{"title": "新大纲"}]}
+        bot._step_skeleton_generation = lambda *args: None
+        bot._step_outline_interaction = lambda assessment: None
+        bot._step_write_and_polish = lambda: calls.append("write_fn")
+        bot._step_quality_check = lambda: calls.append("quality_fn")
+        bot._step_output_to_gui = lambda: None
+        bot._finish_engine_run = lambda: None
+        bot._normalize_outline_material_refs = lambda: None
+        bot._recover_report_claims_if_needed = lambda: 0
+        await bot.run("原题")
+
+    asyncio.run(scenario())
+
+    assert bot.output_only_resume is False
+    assert "write_fn" in calls
+    assert "quality_fn" in calls
+
+
+def test_writing_done_with_stale_outline_hash_is_invalidated(tmp_path):
+    bot, store = make_bot(tmp_path, "research_stale_outline_hash")
+    store.begin_stage("writing")
+    store.finish_stage("writing")
+    store.save_artifact("pipeline", {
+        "outline": {"chapters": [{"title": "新大纲"}]},
+        "outline_hash": "old-hash",
+        "chapters_md": ["### 旧大纲\n\n旧正文"],
+    })
+    bot._restore_from_state()
+
+    assert store.is_stage_done("writing") is False
+    assert bot.chapters_md == []
+
+
+def test_legacy_outline_without_hash_cannot_rebadge_mismatched_chapters(tmp_path):
+    bot, store = make_bot(tmp_path, "research_legacy_mismatched_outline")
+    for stage in ("skeleton", "outline_confirm", "writing"):
+        store.begin_stage(stage)
+        store.finish_stage(stage)
+    chapters = ["### 旧大纲\n\n旧正文内容"]
+    store.save_chapters(chapters)
+    store.save_artifact("pipeline", {
+        "outline": {"chapters": [{"title": "新大纲"}]},
+        "chapters_md": chapters,
+    })
+    bot._restore_from_state()
+
+    assert store.is_stage_done("writing") is False
+    assert bot.chapters_md == []
+
+
+def test_half_reset_skeleton_without_hash_invalidates_stale_writing(tmp_path):
+    bot, store = make_bot(tmp_path, "research_half_reset_no_hash")
+    for stage in ("skeleton", "outline_confirm", "writing", "quality", "output"):
+        store.begin_stage(stage)
+        store.finish_stage(stage)
+    store.reset_stage("skeleton")
+    store.reset_stage("outline_confirm")
+    store.save_artifact("pipeline", {"outline": {"chapters": []}})
+
+    bot._restore_from_state()
+
+    assert store.is_stage_done("writing") is False
+    assert store.is_stage_done("quality") is False
+    assert store.is_stage_done("output") is False
+    assert bot.chapters_md == []
+
+
+def test_atomic_stage_reset_covers_all_downstream_stages_once(tmp_path):
+    bot, store = make_bot(tmp_path, "research_atomic_reset")
+    for stage in ("skeleton", "outline_confirm", "writing", "quality", "output"):
+        store.begin_stage(stage)
+        store.finish_stage(stage)
+    calls = []
+    real_save = store._save
+
+    def counting_save():
+        calls.append(1)
+        return real_save()
+
+    store._save = counting_save
+    store.invalidate_stages_from("skeleton", reason="骨架现场不完整")
+
+    assert len(calls) == 1
+    for stage in ("skeleton", "outline_confirm", "writing", "quality", "output"):
+        assert store.is_stage_done(stage) is False
 
 
 def test_citation_attribution_and_sentence_final_reference():
