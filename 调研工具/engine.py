@@ -6,10 +6,19 @@
 """
 
 import os, sys, re, json, time, asyncio, logging, threading, inspect
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Optional, Tuple, Set
 from dataclasses import dataclass, field
 from datetime import datetime
 from v16_1_utils import smart_truncate
+from report_contract import (
+    count_words,
+    report_max_words,
+    split_chapters,
+    split_text_by_words,
+    preserve_citation_markers,
+)
+from citation_audit import citation_audit as run_citation_audit
 
 # 诚实系统 —— 临时添加shared路径，导入后立即移除，避免search模块冲突
 _shared_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'shared')
@@ -1877,7 +1886,7 @@ class FusionResearchBot:
                 "suggest": "回炉重造骨架"
             })
 
-        total_len = len(draft)
+        total_len = count_words(draft)
         if total_len > skeleton_words * 1.2:
             logger.warning(f"[骨架超预算] 全文{total_len}字，超出预算{skeleton_words}字的20%。")
         else:
@@ -2348,9 +2357,17 @@ class FusionResearchBot:
 
     @staticmethod
     def _chapter_char_count(text: str) -> int:
-        """章节正文字数（剔除标题行和空白），用于页数达成校验。"""
-        body = re.sub(r"^#{1,6}[^\n]*$", "", text or "", flags=re.MULTILINE)
-        return len(re.sub(r"\s+", "", body))
+        """章节正文字数（统一中英口径，剔除标题行、空白和引用标记）。"""
+        return count_words(text)
+
+    def _report_max_words(self, max_pages: int = None) -> int:
+        """报告篇幅上限，口径与 count_words 一致。"""
+        if max_pages is None:
+            try:
+                max_pages = int(self.cfg.get("max_pages", 15) or 15)
+            except (TypeError, ValueError):
+                max_pages = 15
+        return report_max_words(max_pages)
 
     @staticmethod
     def _is_valid_search_query(q: str, min_len: int = 4) -> bool:
@@ -3036,8 +3053,8 @@ class FusionResearchBot:
             if self.cfg.get("enable_self_check_writing", True):
                 draft = self._factcheck_chapter(draft, ch["title"], idx)
             draft = self._sanitize_chapter_output(self.critic_and_rewrite(draft, ch["title"]))
-            if self.cfg.get("enable_fabrication_check", False):
-                draft = self._fabrication_check(draft, ch["title"])
+            # 编造核查改为全篇一次（_step_quality_check → _fabrication_check_all），
+            # 不再逐章调用 LLM，避免 N 次调用和“只看前 15 条素材”的假阳性。
             self.global_context.update_from_chapter(draft, ch["title"], self.llm)
             self._persist_chapter(idx, draft)
             return idx, draft
@@ -3149,6 +3166,56 @@ class FusionResearchBot:
 
         return chapter_md
 
+    def _denoise_chapters_parallel(self, chapters=None, titles=None,
+                                   max_workers: int = None) -> List[str]:
+        """P5 并行去噪：按章节下标提交任务，结果仍按原下标回填。
+
+        每个任务只依赖自己的章节文本和标题，因此返回顺序与串行逐章处理
+        完全一致；单章失败时保留原文，不影响其他章节。
+        """
+        source = self.chapters_md if chapters is None else chapters
+        source = [source] if isinstance(source, str) else list(source)
+        if not source:
+            return []
+        if titles is None:
+            titles = [f"第{i + 1}章" for i in range(len(source))]
+        else:
+            titles = list(titles)
+            if len(titles) < len(source):
+                titles.extend(f"第{i + 1}章" for i in range(len(titles), len(source)))
+
+        try:
+            workers = int(max_workers if max_workers is not None
+                          else self.cfg.get("denoise_max_workers",
+                                            self.cfg.get("denoise_workers", 3)))
+        except (TypeError, ValueError):
+            workers = 3
+        workers = max(1, min(workers, len(source)))
+
+        def _one(i: int):
+            try:
+                return i, self.chapter_level_denoise(source[i], titles[i])
+            except Exception as e:
+                logger.warning(f"[降噪] 第{i + 1}章跳过: {e}")
+                return i, source[i]
+
+        if (not self.cfg.get("enable_parallel_denoise", True)
+                or workers <= 1 or len(source) <= 1):
+            results = []
+            for i in range(len(source)):
+                _, text = _one(i)
+                results.append(text)
+            return results
+
+        results = list(source)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_one, i): i for i in range(len(source))}
+            for future in as_completed(futures):
+                i, text = future.result()
+                # 关键：按原始下标回填，不按完成顺序追加
+                results[i] = text
+        return results
+
     def _factcheck_chapter(self, chapter_text: str, chapter_title: str, chapter_idx: int) -> str:
         if self._is_placeholder_chapter(chapter_text):
             return chapter_text
@@ -3216,39 +3283,319 @@ class FusionResearchBot:
             return self._agent_call("writer", [{"role": "user", "content": refine_prompt}], max_tokens=3000)
         return chapter_text
 
+    # ──────────────────────────────────────────────────────────
+    # P1 全篇编造核查（替代逐章 N 次 LLM 的旧路径）
+    # ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _norm_fact_numbers(text: str) -> set:
+        """提取用于核对的数字，容忍千分位/全角数字。"""
+        trans = str.maketrans("０１２３４５６７８９．", "0123456789.")
+        text = (text or "").translate(trans)
+        text = text.replace(",", "").replace("，", "")
+        return set(re.findall(r"\d+(?:\.\d+)?", text))
+
+    @staticmethod
+    def _fact_grams(text: str) -> set:
+        """中文二元组 + 英文词，用于确定性证据检索。"""
+        text = text or ""
+        chars = re.findall(r"[\u4e00-\u9fff]", text)
+        grams = {chars[i] + chars[i + 1] for i in range(max(0, len(chars) - 1))}
+        grams.update(w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9&+._-]{1,}", text))
+        return grams
+
+    def _extract_fabrication_claims(self, chapters=None, max_claims=None) -> List[Dict]:
+        """规则抽取全篇关键断言，零 LLM 调用。
+
+        旧实现逐章调用 LLM 提取断言；这里改为一次性规则抽取，且保留章节
+        下标，后续复核结果可以精确回填。
+        """
+        source = self.chapters_md if chapters is None else chapters
+        chapters = [source] if isinstance(source, str) else list(source)
+        try:
+            max_claims = int(max_claims if max_claims is not None
+                             else self.cfg.get("fabrication_max_claims", 30))
+        except (TypeError, ValueError):
+            max_claims = 30
+        titles = []
+        for ch in (getattr(self, "outline", {}) or {}).get("chapters", []) or []:
+            if isinstance(ch, dict):
+                titles.append(ch.get("title", ""))
+            else:
+                titles.append(str(ch))
+
+        claims: List[Dict] = []
+        seen = set()
+        for ci, text in enumerate(chapters):
+            if not text:
+                continue
+            head = text[:200]
+            if any(x in head for x in ("参考文献与数据来源", "数据可靠性声明",
+                                       "研究声明", "免责声明", "附录", "【AI训练知识】")):
+                continue
+            body = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+            # 质量门禁/覆盖说明是系统提示，不作为正文断言
+            body = re.sub(r"^\s*>\s?.*$", "", body, flags=re.MULTILINE)
+            for sentence in re.split(r"(?<=[。！？!?；;])\s*|\n+", body):
+                raw = sentence.strip()
+                if not raw or raw.startswith("[") or raw.startswith("来源:"):
+                    continue
+                s = re.sub(r"\[(?:\d+|\?)\]", "", raw)
+                s = re.sub(r"^\s{0,3}#{1,6}\s*", "", s)
+                s = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s*", "", s)
+                s = re.sub(r"[|*_~]+", " ", s).strip()
+                if not (12 <= len(s) <= 220):
+                    continue
+                has_number = bool(re.search(r"\d", s))
+                has_assertion = bool(re.search(
+                    r"(最|首次|唯一|第一|领先|增长|下降|超过|达到|占据|占比|同比|环比|翻倍|份额)", s))
+                if not (has_number or has_assertion):
+                    continue
+                key = re.sub(r"\s+", "", s)
+                if key in seen:
+                    continue
+                seen.add(key)
+                claims.append({
+                    "claim": s,
+                    "chapter_index": ci,
+                    "chapter_title": titles[ci] if ci < len(titles) else f"第{ci + 1}章",
+                })
+                if len(claims) >= max_claims:
+                    return claims
+        return claims
+
+    def _fabrication_candidates(self, claim: str, materials: List, top_k: int = 3) -> List[Dict]:
+        """在**全部素材**中检索与断言最相关的证据，而不是只取前 15 条。"""
+        claim_nums = self._norm_fact_numbers(claim)
+        # 年份通常不是事实核心；素材省略年份时不应因此判定为编造
+        claim_core_nums = {
+            n for n in claim_nums
+            if not (n.isdigit() and len(n) == 4 and 1900 <= int(n) <= 2100)
+        }
+        claim_grams = self._fact_grams(claim)
+        scored = []
+        for idx, material in enumerate(materials or []):
+            title = getattr(material, "title", "") or (
+                material.get("title", "") if isinstance(material, dict) else "")
+            content = getattr(material, "content", "") or (
+                material.get("content", "") if isinstance(material, dict) else "")
+            url = getattr(material, "url", "") or (
+                material.get("url", "") if isinstance(material, dict) else "")
+            corpus = f"{title}\n{content}"
+            corpus_nums = self._norm_fact_numbers(corpus)
+            corpus_grams = self._fact_grams(corpus)
+            overlap = (len(claim_grams & corpus_grams) / max(len(claim_grams), 1)
+                       if claim_grams else 0.0)
+            if claim_core_nums:
+                numbers_hit = claim_core_nums.issubset(corpus_nums)
+            else:
+                numbers_hit = bool(claim_nums) and claim_nums.issubset(corpus_nums)
+            # 数字命中优先，其次才是词面重合；无关素材得分为 0
+            score = overlap + (1.0 if numbers_hit else 0.0)
+            if score <= 0:
+                continue
+            scored.append((score, idx, title, url, content, numbers_hit, overlap))
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        candidates = []
+        for score, idx, title, url, content, numbers_hit, overlap in scored[:max(1, top_k)]:
+            snippet = content or ""
+            if claim_nums:
+                m = re.search(r"\d[\d,，.]*", snippet)
+                if m:
+                    start = max(0, m.start() - 180)
+                    snippet = snippet[start:start + 500]
+                else:
+                    snippet = snippet[:500]
+            else:
+                snippet = snippet[:500]
+            candidates.append({
+                "material_index": idx,
+                "title": title,
+                "url": url,
+                "snippet": snippet,
+                "score": round(score, 3),
+                "numbers_hit": numbers_hit,
+                "lexical_overlap": round(overlap, 3),
+            })
+        return candidates
+
+    def _fabrication_review(self, claims: List[Dict], materials=None) -> Dict:
+        """批量复核断言是否有素材依据。
+
+        复核前先对全部素材做一次检索；LLM 只看到每条断言最相关的少量证据，
+        因此不会因为“前 15 条素材里没有”而把后面素材支持的事实误判为编造。
+        LLM 不可用或返回异常时，用确定性规则兜底。
+        """
+        materials = list(getattr(self, "all_materials", []) if materials is None else materials)
+        claims = [
+            {"claim": c, "chapter_index": 0, "chapter_title": ""} if isinstance(c, str) else dict(c)
+            for c in (claims or [])
+        ]
+        try:
+            batch_size = max(1, int(self.cfg.get("fabrication_batch_size", 8)))
+        except (TypeError, ValueError):
+            batch_size = 8
+        llm_calls = 0
+        reviewed: List[Dict] = []
+
+        for start in range(0, len(claims), batch_size):
+            batch = claims[start:start + batch_size]
+            prepared = []
+            for i, item in enumerate(batch, 1):
+                candidates = self._fabrication_candidates(item.get("claim", ""), materials)
+                prepared.append({"id": i, "item": item, "candidates": candidates})
+
+            findings = {}
+            if prepared:
+                prompt_parts = [
+                    "【任务】逐条判断断言能否在给定素材中找到依据。只判断素材是否明确支持，"
+                    "不要用常识补充；找不到明确依据就判 false。",
+                    "【断言】",
+                ]
+                for p in prepared:
+                    prompt_parts.append(
+                        f"{p['id']}. (第{p['item'].get('chapter_index', 0) + 1}章) {p['item'].get('claim', '')}")
+                prompt_parts.append("【素材】")
+                for p in prepared:
+                    prompt_parts.append(f"断言{p['id']}的候选素材：")
+                    if not p["candidates"]:
+                        prompt_parts.append("（无候选素材）")
+                    for c in p["candidates"]:
+                        prompt_parts.append(
+                            f"[素材#{c['material_index'] + 1}] {c['title']} {c['url']}\n{c['snippet']}")
+                prompt_parts.append(
+                    '输出JSON数组：[{"id":1,"found_in_source":true/false,'
+                    '"evidence_material":素材编号或0,"reason":"简短理由"}]')
+                try:
+                    raw = self._agent_call(
+                        "evaluator",
+                        [{"role": "user", "content": "\n".join(prompt_parts)}],
+                        max_tokens=1200, json_mode=True)
+                    llm_calls += 1
+                    parsed = safe_json_loads(raw, [])
+                    if isinstance(parsed, list):
+                        for row in parsed:
+                            if isinstance(row, dict) and "id" in row:
+                                findings[int(row["id"])] = row
+                except Exception as e:
+                    logger.warning(f"[编造核查] LLM 复核失败，使用确定性兜底: {e}")
+
+            for p in prepared:
+                item = p["item"]
+                candidates = p["candidates"]
+                row = findings.get(p["id"], {})
+                found = row.get("found_in_source") if isinstance(row, dict) else None
+                evidence = None
+                if isinstance(found, str):
+                    found = found.strip().lower() in ("true", "1", "yes", "是")
+                if found is None:
+                    # 确定性兜底：数字必须命中；无数字时要求足够的词面重合
+                    best = candidates[0] if candidates else None
+                    claim_nums = self._norm_fact_numbers(item.get("claim", ""))
+                    if best is None:
+                        found = False
+                    elif claim_nums:
+                        found = bool(best["numbers_hit"])
+                    else:
+                        found = best["lexical_overlap"] >= 0.18
+                    evidence = best
+                else:
+                    try:
+                        ev_no = int(row.get("evidence_material") or 0)
+                    except (TypeError, ValueError):
+                        ev_no = 0
+                    evidence = next(
+                        (c for c in candidates if c["material_index"] + 1 == ev_no),
+                        candidates[0] if candidates else None)
+                reviewed.append({
+                    "claim": item.get("claim", ""),
+                    "chapter_index": item.get("chapter_index", 0),
+                    "chapter_title": item.get("chapter_title", ""),
+                    "found_in_source": bool(found),
+                    "evidence": evidence,
+                    "reason": (row.get("reason") if isinstance(row, dict) else "") or "",
+                })
+
+        supported = sum(1 for r in reviewed if r["found_in_source"])
+        total = len(reviewed)
+        ratio = round(supported / total, 2) if total else 1.0
+        flagged = [r for r in reviewed if not r["found_in_source"]]
+        return {
+            "claims": reviewed,
+            "total": total,
+            "supported": supported,
+            "ratio": ratio,
+            "flagged": flagged,
+            "llm_calls": llm_calls,
+            "materials_scanned": len(materials),
+        }
+
+    def _fabrication_check_all(self, chapters=None) -> Dict:
+        """全篇编造核查：一次抽取 + 批量复核，结果按章节下标回填提示。"""
+        if not self.cfg.get("enable_fabrication_check", False):
+            return {"status": "disabled"}
+        if not getattr(self, "all_materials", None):
+            return {"status": "no_materials"}
+
+        use_self = chapters is None
+        source = self.chapters_md if use_self else chapters
+        target = [source] if isinstance(source, str) else list(source)
+        claims = self._extract_fabrication_claims(target)
+        if not claims:
+            result = {"status": "no_claims", "total": 0, "supported": 0, "ratio": 1.0,
+                      "flagged": [], "annotations": {}}
+            self._last_fabrication_report = result
+            return result
+
+        review = self._fabrication_review(claims)
+        threshold = float(self.cfg.get("fabrication_min_support_ratio", 0.4))
+        result = {
+            "status": "checked",
+            "threshold": threshold,
+            **review,
+            "annotations": {},
+        }
+        if review["ratio"] < threshold and review["flagged"]:
+            by_chapter: Dict[int, List[Dict]] = {}
+            for row in review["flagged"]:
+                by_chapter.setdefault(int(row.get("chapter_index", 0)), []).append(row)
+            for idx, rows in by_chapter.items():
+                if not (0 <= idx < len(target)):
+                    continue
+                if "> **全篇编造核查**" in target[idx]:
+                    continue
+                lines = [
+                    f"\n\n> **全篇编造核查**：本章 {len(rows)} 条关键断言未在素材中找到明确依据，请人工核实。",
+                ]
+                for row in rows[:3]:
+                    lines.append(f"> - {row['claim'][:100]}")
+                target[idx] += "\n".join(lines)
+                result["annotations"][idx] = len(rows)
+            if use_self:
+                self.chapters_md = target
+        self._last_fabrication_report = result
+        logger.info(
+            f"[编造核查] 全篇{review['total']}条断言，可信度{review['ratio']:.0%}，"
+            f"扫描素材{review['materials_scanned']}条，LLM调用{review['llm_calls']}次")
+        return result
+
     def _fabrication_check(self, chapter_text: str, chapter_title: str) -> str:
-        """轻量级编造检测"""
+        """单章兼容入口：复用全篇核查的检索与复核逻辑，不再只喂前 15 条素材。"""
         if not self.cfg.get("enable_fabrication_check", False):
             return chapter_text
-        if not chapter_text or not self.all_materials:
+        if not chapter_text or not getattr(self, "all_materials", None):
             return chapter_text
-        mats = []
-        for i, m in enumerate(self.all_materials[:15]):
-            t = getattr(m, "title", "") or ""
-            c = getattr(m, "content", "") or ""
-            mats.append(f"[{i+1}] {t}: {smart_truncate(c, 300)}")
-        mt = "\n".join(mats)
-        if not mt:
+        claims = self._extract_fabrication_claims([chapter_text])
+        if not claims:
             return chapter_text
-        prompt = f"""提取5个关键事实断言，判断是否在素材中有依据
-【章节】{chapter_title}
-【内容】{smart_truncate(chapter_text, 4000)}
-【素材】{smart_truncate(mt, 5000)}
-输出JSON: [{{"claim":"断言","found_in_source":true/false}}]"""
-        try:
-            raw = self._agent_call("evaluator", [{"role":"user","content":prompt}], max_tokens=800, json_mode=True)
-            chk = safe_json_loads(raw, []) if isinstance(raw, str) and raw.strip().startswith("[") else []
-            if not isinstance(chk, list): return chapter_text
-        except Exception:
-            return chapter_text
-        ok = sum(1 for c in chk if c.get("found_in_source"))
-        n = len(chk)
-        r = ok / max(n, 1) if n > 0 else 1.0
-        logger.info(f"[编造检测] {chapter_title} 可信度{r:.0%}")
-        if r < 0.4:
-            u = [c for c in chk if not c.get("found_in_source")]
-            dd = "".join(f"\n- {str(c.get(chr(99)+chr(108)+chr(97)+chr(105)+chr(109),chr(39)))[:80]}" for c in u[:3])
-            chapter_text += f"\n\n> **编造检测**：仅{r:.0%}事实有依据，请人工核实。{dd}"
+        review = self._fabrication_review(claims)
+        threshold = float(self.cfg.get("fabrication_min_support_ratio", 0.4))
+        logger.info(f"[编造检测] {chapter_title} 可信度{review['ratio']:.0%}")
+        if review["ratio"] < threshold:
+            lines = [f"\n\n> **编造检测**：仅{review['ratio']:.0%}事实有依据，请人工核实。"]
+            for row in review["flagged"][:3]:
+                lines.append(f"\n- {row['claim'][:80]}")
+            chapter_text += "".join(lines)
         return chapter_text
 
     def critic_and_rewrite_legacy(self, chapter_text: str, chapter_title: str) -> str:
@@ -3608,11 +3955,17 @@ class FusionResearchBot:
             cleaned.append("\n".join(new_lines))
 
         combined = "\n\n---CHAPTER_BREAK---\n\n".join(cleaned)
-        # 分片统稿——解决大报告只处理前7000字的问题
-        chunk_size = 5000
-        overlap = 200
-        total_len = len(combined)
-        if total_len <= chunk_size + overlap:
+        # 分片统稿——按统一中英字数口径切块，分片边界不切断引用标记
+        try:
+            chunk_words = int(self.cfg.get("editor_chunk_words", 5000) or 5000)
+        except (TypeError, ValueError):
+            chunk_words = 5000
+        try:
+            overlap_words = int(self.cfg.get("editor_overlap_words", 200) or 200)
+        except (TypeError, ValueError):
+            overlap_words = 200
+        chunks = split_text_by_words(combined, chunk_words, overlap_words)
+        if len(chunks) <= 1:
             # 小报告：一次性统稿
             prompt = f"""【角色】资深商业报告总编辑
 【任务】全篇润色和统稿
@@ -3647,23 +4000,28 @@ class FusionResearchBot:
             if "---CHAPTER_BREAK---" in edited:
                 parts = [p.strip() for p in edited.split("---CHAPTER_BREAK---") if p.strip()]
                 if len(parts) == len(cleaned):
-                    return parts
+                    return [preserve_citation_markers(cleaned[i], parts[i])
+                            for i in range(len(parts))]
                 logger.warning(
                     f"[EditorAgent] 全文统稿章节数不匹配（{len(parts)} vs {len(cleaned)}），改为逐章统稿")
             else:
+                # 编辑没保留分隔符时，按标题切章兜底，避免直接落入逐章统稿
+                sections = split_chapters(edited)
+                if len(sections) == len(cleaned):
+                    parts = [s["raw"] for s in sections]
+                    return [preserve_citation_markers(cleaned[i], parts[i])
+                            for i in range(len(parts))]
                 logger.warning("[EditorAgent] 全文统稿未返回章节分隔符，改为逐章统稿")
             return self._editorial_review_chapters(cleaned)
         else:
-            # 大报告：分片统稿，每片5000字，重叠200字
-            logger.info(f"[EditorAgent] 报告共{total_len}字，采用分片统稿（每片{chunk_size}字，重叠{overlap}字）")
+            # 大报告：按统一字数口径分片统稿，分片间保留重叠
+            logger.info(
+                f"[EditorAgent] 报告共{count_words(combined)}字，采用分片统稿"
+                f"（每片{chunk_words}字，重叠{overlap_words}字，共{len(chunks)}片）")
             edited_chunks = []
-            start = 0
-            chunk_idx = 0
-            while start < total_len:
-                chunk = combined[start:start + chunk_size + overlap]
-                chunk_idx += 1
+            for chunk_idx, chunk in enumerate(chunks, 1):
                 prompt = f"""【角色】资深商业报告总编辑
-【任务】全篇润色和统稿（第{chunk_idx}片，共约{(total_len + chunk_size - 1) // chunk_size}片）
+【任务】全篇润色和统稿（第{chunk_idx}片，共{len(chunks)}片）
 
 【保留清单——绝对不得改动】
 - 所有具体数据、数字、百分比
@@ -3689,20 +4047,26 @@ class FusionResearchBot:
 【报告内容（第{chunk_idx}片）】
 {chunk}"""
                 try:
-                    edited = self._agent_call("editor", [{"role": "user", "content": prompt}], max_tokens=4000)
+                    edited = self._agent_call(
+                        "editor", [{"role": "user", "content": prompt}], max_tokens=4000)
                     edited_chunks.append(edited)
                 except Exception as e:
                     raise RuntimeError(f"EditorAgent 第{chunk_idx}片统稿失败: {e}") from e
-                start += chunk_size
             # 拼接分片结果
             full_edited = "\n\n".join(edited_chunks)
             if "---CHAPTER_BREAK---" in full_edited:
                 parts = [p.strip() for p in full_edited.split("---CHAPTER_BREAK---") if p.strip()]
                 if len(parts) == len(cleaned):
-                    return parts
+                    return [preserve_citation_markers(cleaned[i], parts[i])
+                            for i in range(len(parts))]
                 logger.warning(
                     f"[EditorAgent] 分片统稿章节数不匹配（{len(parts)} vs {len(cleaned)}），改为逐章统稿")
             else:
+                sections = split_chapters(full_edited)
+                if len(sections) == len(cleaned):
+                    parts = [s["raw"] for s in sections]
+                    return [preserve_citation_markers(cleaned[i], parts[i])
+                            for i in range(len(parts))]
                 logger.warning("[EditorAgent] 分片统稿未返回章节分隔符，改为逐章统稿")
             return self._editorial_review_chapters(cleaned)
 
@@ -3748,6 +4112,7 @@ class FusionResearchBot:
                 continue
             if not re.search(r"^###\s+", out, re.MULTILINE):
                 out = f"### {title}\n\n{out}"
+            out = preserve_citation_markers(ch, out)
             reviewed.append(out)
         if failures == len(chapters):
             raise RuntimeError("EditorAgent 逐章统稿全部失败")
@@ -4100,10 +4465,11 @@ class FusionResearchBot:
             return {"status": "skipped"}
         full_text = "\n".join(self.chapters_md)
         total_chars = len(full_text)
+        total_words = max(count_words(full_text), 1)
 
-        # 数字密度检查
+        # 数字密度检查（统一中英字数口径）
         numbers = re.findall(r'\d+\.?\d*%?', full_text)
-        num_density = len(numbers) / max(total_chars / 1000, 1)
+        num_density = len(numbers) / max(total_words / 1000, 1)
 
         # 引用密度检查
         citations = re.findall(r'\[\d+\]', full_text)
@@ -4122,6 +4488,9 @@ class FusionResearchBot:
 
         result = {
             "total_chars": total_chars,
+            "total_words": total_words,
+            "max_words": self._report_max_words(),
+            "word_budget_ok": total_words <= self._report_max_words() * 1.15,
             "num_density": round(num_density, 1),
             "num_density_ok": num_density >= 3,
             "cite_density": round(cite_density, 1),
@@ -4169,7 +4538,8 @@ class FusionResearchBot:
             logger.warning(f"[自检] 已将 {fixed_citations} 处越界引用标记为 [?]")
 
         result["all_ok"] = (result["num_density_ok"] and result["cite_density_ok"]
-                            and result["overlap_ok"] and result["citation_ok"])
+                            and result["overlap_ok"] and result["citation_ok"]
+                            and result.get("word_budget_ok", True))
 
         if result["invalid_citations"]:
             logger.warning(f"[自检] ⚠️ 引用编号越界: {result['invalid_citations'][:10]}")
@@ -4184,6 +4554,10 @@ class FusionResearchBot:
                 logger.warning("  → 引用密度不足（每章应>=2个引用标注），素材匹配可能不充分")
             if not result["overlap_ok"]:
                 logger.warning("  → 章节间内容重复度偏高，建议合并或缩减")
+            if not result.get("word_budget_ok", True):
+                logger.warning(
+                    f"  → 报告篇幅 {result.get('total_words')} 字，超出上限 "
+                    f"{result.get('max_words')} 字的15%")
             if self.cfg.get("density_retry_enabled", False) and not result["num_density_ok"]:
                 lo = [i for i,ch in enumerate(self.chapters_md) if len(re.findall(r"\d+\.?\d*%?",ch))/max(len(ch)/1000,1) < 3]
                 if lo and self.state.search_budget > 0:
@@ -4529,6 +4903,111 @@ class FusionResearchBot:
             self.chapters_md[0] = "\n".join(lines) + self.chapters_md[0]
             logger.info("[质量门禁] 已在报告开头插入未通过说明")
 
+    def _citation_audit(self) -> Dict:
+        """P3 引用编号审计：校验范围、空 URL，并生成编号到 URL 的映射。"""
+        try:
+            limit = int(self.cfg.get("reference_list_limit", 50) or 0)
+        except (TypeError, ValueError):
+            limit = 50
+        min_coverage = float(self.cfg.get("citation_audit_min_coverage", 0.0) or 0.0)
+        return run_citation_audit(
+            self.chapters_md,
+            self.all_materials,
+            reference_limit=limit,
+            min_numeric_coverage=min_coverage,
+        )
+
+    def citation_audit(self) -> Dict:
+        """公开别名，便于外部交付层复用同一份审计结果。"""
+        return self._citation_audit()
+
+    def _topic_relevance_stats(self, chapters=None) -> Dict:
+        """P2 主题相关性统计：用任务主题词衡量各章是否跑题。
+
+        纯确定性计算，不调用 LLM。返回逐章命中数、加权相关度和跑题章节。
+        没有主题词时返回 ``status=no_anchors``，不惩罚报告。
+        """
+        source = self.chapters_md if chapters is None else chapters
+        chapters = [source] if isinstance(source, str) else list(source)
+        anchors = list(getattr(self, "topic_keywords", None) or [])
+        if not anchors:
+            anchors = self._task_anchors(
+                getattr(self, "refined_task", "") or getattr(self, "raw_task", ""))
+        anchors = [a for a in dict.fromkeys(anchors) if a]
+        if not anchors:
+            return {
+                "status": "no_anchors",
+                "topic_relevance": 1.0,
+                "topic_relevance_ok": True,
+                "offtopic_chapters": [],
+                "offtopic_ratio": 0.0,
+                "chapter_scores": [],
+                "anchors": [],
+            }
+
+        def _present(anchor: str, text: str) -> bool:
+            if re.fullmatch(r"[A-Za-z0-9&+._-]+", anchor):
+                return bool(re.search(
+                    rf"(?<![A-Za-z0-9]){re.escape(anchor)}(?![A-Za-z0-9])",
+                    text, re.IGNORECASE))
+            if anchor in text:
+                return True
+            if len(anchor) >= 4 and any(anchor[i:i + 3] in text for i in range(len(anchor) - 2)):
+                return True
+            return False
+
+        threshold = float(self.cfg.get("quality_min_topic_relevance", 0.34))
+        structural_markers = (
+            "参考文献与数据来源", "数据可靠性声明", "研究声明", "免责声明",
+            "方法论", "附录", "【AI训练知识】",
+        )
+        chapter_scores = []
+        weighted_sum = 0.0
+        total_words = 0
+        offtopic = []
+        required = min(2, len(anchors))
+        for idx, text in enumerate(chapters):
+            text = text or ""
+            m = re.search(r"^\s{0,3}#{1,6}\s+(.+)$", text, re.MULTILINE)
+            title = m.group(1).strip() if m else ""
+            head = f"{title}\n{text[:200]}"
+            if not text.strip() or any(x in head for x in structural_markers):
+                chapter_scores.append({
+                    "index": idx, "title": title, "matched": [], "score": 1.0,
+                    "words": 0, "on_topic": True, "structural": True,
+                })
+                continue
+            matched = [a for a in anchors if _present(a, text)]
+            score = round(len(matched) / len(anchors), 2)
+            words = max(count_words(text), 1)
+            # 至少命中 required 个锚点，或达到配置比例，才算没有跑题
+            on_topic = len(matched) >= required or score >= max(threshold, 0.5)
+            chapter_scores.append({
+                "index": idx,
+                "title": title,
+                "matched": matched,
+                "score": score,
+                "words": words,
+                "on_topic": on_topic,
+            })
+            weighted_sum += score * words
+            total_words += words
+            if not on_topic:
+                offtopic.append(idx)
+
+        topic_relevance = round(weighted_sum / total_words, 2) if total_words else 0.0
+        offtopic_ratio = round(len(offtopic) / max(len(chapters), 1), 2)
+        return {
+            "status": "ok",
+            "topic_relevance": topic_relevance,
+            "topic_relevance_ok": topic_relevance >= threshold and not offtopic,
+            "threshold": threshold,
+            "offtopic_chapters": offtopic,
+            "offtopic_ratio": offtopic_ratio,
+            "chapter_scores": chapter_scores,
+            "anchors": anchors,
+        }
+
     def _quality_scorer(self) -> Dict:
         """多维度报告质量自动评分。
         basic模式：纯统计（数据密度/来源覆盖/引用完整性），零LLM成本。
@@ -4540,11 +5019,13 @@ class FusionResearchBot:
             return {"status": "no_content"}
         
         full_text = "".join(self.chapters_md)
-        total_chars = max(len(full_text), 1)
+        total_chars = len(full_text)
+        total_words = max(count_words(full_text), 1)
         
         import re
         numbers = re.findall(r'\d+\.?\d*%?', full_text)
-        num_density = round(len(numbers) / (total_chars / 1000), 1)
+        # 统一中英字数口径：数据密度按每千字（中文逐字+英文词）计算
+        num_density = round(len(numbers) / (total_words / 1000), 1)
         
         unique_refs = set(re.findall(r'\[(\d+)\]', full_text))
         source_coverage = len(unique_refs)
@@ -4554,7 +5035,7 @@ class FusionResearchBot:
         para_count = max(len(paragraphs), 1)
         cite_density = round(len(citations) / para_count, 1) if para_count > 0 else 0
         
-        chapter_lens = [len(ch) for ch in self.chapters_md if len(ch) > 50]
+        chapter_lens = [count_words(ch) for ch in self.chapters_md if count_words(ch) > 50]
         if len(chapter_lens) >= 2:
             avg_len = sum(chapter_lens) / len(chapter_lens)
             deviations = [abs(cl - avg_len) / max(avg_len, 1) for cl in chapter_lens]
@@ -4564,6 +5045,8 @@ class FusionResearchBot:
         
         result = {
             "total_chars": total_chars,
+            "total_words": total_words,
+            "max_words": self._report_max_words(),
             "chapter_count": len(self.chapters_md),
             "num_density_per_1k": num_density,
             "num_density_ok": num_density >= self.cfg.get("quality_min_data_density", 3.0),
@@ -4572,6 +5055,20 @@ class FusionResearchBot:
             "cite_density_per_para": cite_density,
             "chapter_balance": balance_score,
         }
+
+        # P2 主题相关性：跑题章节会拉低综合分
+        topic_stats = self._topic_relevance_stats()
+        result["topic_relevance"] = topic_stats.get("topic_relevance", 1.0)
+        result["topic_relevance_ok"] = topic_stats.get("topic_relevance_ok", True)
+        result["offtopic_chapters"] = topic_stats.get("offtopic_chapters", [])
+        result["topic_anchors"] = topic_stats.get("anchors", [])
+
+        # P3 引用审计结果（质量阶段另行写入 _last_citation_audit）
+        audit = getattr(self, "_last_citation_audit", None)
+        if audit:
+            result["citation_audit_ok"] = bool(audit.get("ok"))
+            result["invalid_citation_indices"] = audit.get("invalid_indices", [])
+            result["citation_url_coverage"] = audit.get("numeric_citation_coverage")
 
         # 引用支持率：只统计报告正文声明，避免搜索阶段的素材标题声明稀释分母
         ledger = getattr(self, "claim_ledger", None)
@@ -4621,13 +5118,20 @@ class FusionResearchBot:
             scores.append(max(0.0, result["citation_support_ratio"]))
         if "logic_score" in result:
             scores.append(float(result["logic_score"]))
-        result["overall_quality"] = round(sum(scores) / len(scores), 2) if scores else 0.0
+        scores.append(max(0.0, min(1.0, float(result.get("topic_relevance", 1.0)))))
+        overall = sum(scores) / len(scores) if scores else 0.0
+        # 跑题报告不能靠数据密度/引用量把分数撑住：未通过主题门槛时再乘惩罚系数
+        if (self.cfg.get("quality_topic_penalty", True)
+                and not result.get("topic_relevance_ok", True)):
+            overall *= max(0.5, 0.5 + 0.5 * float(result.get("topic_relevance", 0.0)))
+        result["overall_quality"] = round(overall, 2)
         
         logger.info(
             f"[质量评分] 综合{result['overall_quality']:.0%} | "
             f"数据密度:{result['num_density_per_1k']}/千字 | "
             f"来源:{result['unique_sources']}个 | "
             f"支持率:{result.get('citation_support_ratio', '—')} | "
+            f"主题相关:{result.get('topic_relevance', '—')} | "
             f"均衡度:{result['chapter_balance']:.0%}"
         )
         return result
@@ -5123,11 +5627,20 @@ class FusionResearchBot:
         self.final_draft = self.zero_draft
         self.write_chapters(self.final_draft)
         self._append_v15_appendix()
-        for idx, ch_text in enumerate(self.chapters_md):
-            chs = self.outline.get("chapters", [])
-            ct = chs[idx].get("title", f"第{idx+1}章") if idx < len(chs) else f"第{idx+1}章"
-            if idx < len(chs) and not any(kw in ct for kw in ["声明","误区","附录"]):
-                self.chapters_md[idx] = self.chapter_level_denoise(ch_text, ct)
+        chs = self.outline.get("chapters", [])
+        denoise_indices = [
+            idx for idx, ch_text in enumerate(self.chapters_md)
+            if not (idx < len(chs) and any(
+                kw in chs[idx].get("title", "") for kw in ["声明", "误区", "附录"]))
+        ]
+        denoise_titles = [
+            chs[idx].get("title", f"第{idx+1}章") if idx < len(chs) else f"第{idx+1}章"
+            for idx in denoise_indices
+        ]
+        denoised = self._denoise_chapters_parallel(
+            [self.chapters_md[idx] for idx in denoise_indices], denoise_titles)
+        for idx, text in zip(denoise_indices, denoised):
+            self.chapters_md[idx] = text
         self._structure_review()
         pm = self._synthesize_patterns(); rm = self._generate_reference_list()
         if pm: self.chapters_md.append(pm)
@@ -5811,17 +6324,16 @@ class FusionResearchBot:
         self.final_draft = self.zero_draft
         self.write_chapters(self.final_draft)
 
-        for idx, ch_text in enumerate(self.chapters_md):
-            chapters_list = self.outline.get("chapters", [])
-            if idx < len(chapters_list):
-                ch_title = chapters_list[idx].get("title", f"第{idx+1}章")
-            else:
-                ch_title = f"第{idx+1}章"
-            try:
-                self.chapters_md[idx] = self.chapter_level_denoise(ch_text, ch_title)
-                self._persist_chapter(idx, self.chapters_md[idx])
-            except Exception as e:
-                logger.warning(f"[降噪] 第{idx+1}章跳过: {e}")
+        chapters_list = self.outline.get("chapters", [])
+        denoise_titles = [
+            chapters_list[idx].get("title", f"第{idx+1}章")
+            if idx < len(chapters_list) else f"第{idx+1}章"
+            for idx in range(len(self.chapters_md))
+        ]
+        denoised = self._denoise_chapters_parallel(self.chapters_md, denoise_titles)
+        for idx, text in enumerate(denoised):
+            self.chapters_md[idx] = text
+            self._persist_chapter(idx, text)
 
         # 最终缺口检查必须审视定稿章节，而不是最初的骨架草稿
         self.final_draft = "\n".join(self.chapters_md)
@@ -5863,6 +6375,20 @@ class FusionResearchBot:
         # 报告后自检
         self._post_generation_self_check()
 
+        # P1 全篇编造核查：一次抽取全篇断言、检索全部素材后批量复核
+        try:
+            self._last_fabrication_report = self._fabrication_check_all()
+        except Exception as e:
+            logger.warning(f"[编造核查] 全篇核查失败(非致命): {e}")
+            self._last_fabrication_report = {"status": "error", "error": str(e)}
+
+        # P3 引用编号审计：校验越界/空 URL，并生成编号到 URL 映射
+        try:
+            self._last_citation_audit = self._citation_audit()
+        except Exception as e:
+            logger.warning(f"[引用审计] 执行失败(非致命): {e}")
+            self._last_citation_audit = {"ok": True, "status": "error", "error": str(e)}
+
         # 数据防坑检查（单位搞混/趋势造假/张冠李戴/跨章一致性）
         self._last_data_trap = self._data_trap_check()
         fixed_conflicts = self._fix_cross_chapter_conflicts(
@@ -5875,6 +6401,19 @@ class FusionResearchBot:
         coverage_notes = []
         if source_diversity.get("data_limited"):
             coverage_notes.append(source_diversity.get("reason") or "来源多样性不足")
+        report = getattr(self, "_last_fabrication_report", {}) or {}
+        if report.get("status") == "checked" and report.get("flagged"):
+            coverage_notes.append(
+                f"编造核查：{len(report['flagged'])} 条断言无素材依据")
+        audit = getattr(self, "_last_citation_audit", {}) or {}
+        if audit and not audit.get("ok", True):
+            parts = []
+            if audit.get("invalid_indices"):
+                parts.append(f"越界编号 {audit['invalid_indices'][:6]}")
+            if audit.get("empty_url_indices"):
+                parts.append(f"无 URL 编号 {audit['empty_url_indices'][:6]}")
+            if parts:
+                coverage_notes.append("引用审计：" + "；".join(parts))
         if getattr(self, "_batch_budget_skipped", False):
             coverage_notes.append("批次搜索因预算不足被跳过")
         ai_chapters = sum(1 for ch in self.chapters_md if "【AI训练知识】" in ch)
