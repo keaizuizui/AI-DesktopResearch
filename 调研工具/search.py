@@ -345,47 +345,89 @@ class SearchScorer:
         self.cfg = cfg
 
     def score_batch(self, results: List[SearchResult], query: str) -> List[SearchResult]:
+        """一次调用批量评分前 5 条，避免逐条 LLM 往返拖慢搜索。
+
+        批量调用失败时保留适配器给出的相关度/信源等级，不再退化成 5 次
+        串行模型调用；未返回的条目同样保留原评分。
+        """
         if not results or not self.llm.available:
             return results
-        scored = []
-        for r in results[:5]:
-            prompt = f"""【角色】信息质量评估专家
-【任务】评估搜索结果的质量和相关性
+
+        candidates = results[:5]
+        grade_scores = {"S": 9.0, "A": 7.5, "B": 6.0, "C": 4.0}
+        for result in candidates:
+            if result.llm_score > 0:
+                continue
+            grade = getattr(result.grade, "value", result.grade) or "B"
+            source_score = grade_scores.get(str(grade).upper(), 6.0)
+            relevance = min(1.0, max(0.0, float(result.relevance_score or 0)))
+            result.llm_score = source_score * 0.6 + (1 + relevance * 9) * 0.4
+
+        items = []
+        for index, r in enumerate(candidates, 1):
+            items.append({
+                "index": index,
+                "title": r.title,
+                "content": smart_truncate(r.content, 1200),
+            })
+
+        prompt = f"""【角色】信息质量评估专家
+【任务】一次性评估下列搜索结果的相关性、信息密度与来源可靠性。
 
 【用户查询】{query}
-【来源标题】{r.title}
-【来源内容】{smart_truncate(r.content, 1500)}
-
-【评估维度】
-- score：1-10分，评估相关性和信息密度
-- facts：提取3-5个核心事实，必须包含具体数据
-- reliability：high/medium/low，评估来源可信度
-- reason：一句话评估理由，说明打分依据
+【搜索结果】{json.dumps(items, ensure_ascii=False)}
 
 【输出要求】
-- 只输出纯JSON对象，不要任何其他文字
-- 确保JSON语法100%正确
-- 标准格式：
-{{"score": 8,"facts": ["核心事实1","核心事实2","核心事实3"],"reliability": "high","reason": "评估理由"}}"""
-            try:
-                raw = self.llm.fast(
-                    [{"role": "user", "content": prompt}],
-                    system=AGENT_PROMPTS["evaluator"],
-                    max_tokens=600, json_mode=True
-                )
-                data = safe_json_loads(raw, {})
-                if isinstance(data, dict):
-                    r.llm_score = float(data.get("score", 5))
-                    r.facts = data.get("facts", [])
-                    r.reliability = data.get("reliability", "medium")
-                else:
-                    r.llm_score = 5.0
-            except Exception as e:
-                logger.debug(f"[打分失败] {e}")
-                r.llm_score = 5.0
-            scored.append(r)
-        scored.extend(results[5:])
-        return scored
+- 只输出纯 JSON 对象，不要 Markdown 或解释
+- results 必须包含每个输入条目的 index（从 1 开始）
+- score 为 1-10 的数字；facts 为 2-4 条来自原文的核心事实
+- reliability 只能是 high / medium / low；reason 为一句话理由
+- 无法确认的信息不要编造
+
+【标准格式】
+{{"results":[{{"index":1,"score":8,"facts":["事实1"],"reliability":"high","reason":"相关且有数据"}}]}}"""
+
+        try:
+            raw = self.llm.fast(
+                [{"role": "user", "content": prompt}],
+                system=AGENT_PROMPTS["evaluator"],
+                max_tokens=1000, json_mode=True,
+            )
+            data = safe_json_loads(raw, {})
+            evaluations = data.get("results", []) if isinstance(data, dict) else []
+            if isinstance(evaluations, dict):
+                evaluations = list(evaluations.values())
+            by_index = {}
+            for position, evaluation in enumerate(evaluations or [], 1):
+                if not isinstance(evaluation, dict):
+                    continue
+                try:
+                    index = int(evaluation.get("index", position))
+                except (TypeError, ValueError):
+                    index = position
+                by_index[index] = evaluation
+
+            for index, r in enumerate(candidates, 1):
+                evaluation = by_index.get(index)
+                if not evaluation:
+                    continue
+                try:
+                    r.llm_score = min(10.0, max(1.0, float(
+                        evaluation.get("score", r.llm_score or 5))))
+                except (TypeError, ValueError):
+                    pass
+                facts = evaluation.get("facts")
+                if isinstance(facts, list):
+                    r.facts = [str(fact) for fact in facts if fact][:5]
+                reliability = evaluation.get("reliability")
+                if reliability in ("high", "medium", "low"):
+                    r.reliability = reliability
+                if evaluation.get("reason"):
+                    r.score_reason = str(evaluation["reason"])[:300]
+        except Exception as e:
+            logger.debug(f"[批量打分失败，保留规则评分] {e}")
+
+        return results
 
 def _extract_plan_key_info(plan_text: str) -> tuple:
     """从plan_text提取调研方向和核心追问，用于注入GPT Researcher。"""

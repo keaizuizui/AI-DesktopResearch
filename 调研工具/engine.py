@@ -6,6 +6,7 @@
 """
 
 import os, sys, re, json, time, asyncio, logging, threading, inspect
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict, Optional, Tuple, Set
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -60,9 +61,11 @@ from shared.search.models import CLAIM_SELF_PUBLISHED
 class GlobalContext:
     """跨章节上下文——防止前后矛盾、重复啰嗦
 
-    支持注入主题簇信息，让后续章节扩写时能感知其他主题簇的关键信息。
+    当前事实摘要尚未接入章节写作提示，因此默认关闭逐章 LLM 提取，避免
+    产生没有消费方的模型调用。需要实验该上下文时可显式开启。
     """
-    def __init__(self):
+    def __init__(self, enabled: bool = False):
+        self.enabled = bool(enabled)
         self.core_facts = []
         self.key_conclusions = []
         self.cluster_briefing: str = ""  # 主题簇简报
@@ -72,8 +75,8 @@ class GlobalContext:
         self.cluster_briefing = briefing
 
     def update_from_chapter(self, chapter_content, chapter_title, llm):
-        """从章节中提取核心事实和结论（分块提取，解决长章节截断问题）"""
-        if not llm or not llm.available:
+        """从章节中提取核心事实和结论（实验功能，默认关闭）。"""
+        if not self.enabled or not llm or not llm.available:
             return
         max_chunk = 3000
         all_facts = []
@@ -275,7 +278,9 @@ class FusionResearchBot:
         self._supplement_triggered: bool = False
         self._batch_budget_skipped: bool = False  # 批次搜索因预算不足被跳过
         self._coverage_notes: List[str] = []  # 素材覆盖不足信号，交付层用于封面标记
-        self.global_context = GlobalContext()  # 
+        self._fetched_urls: Set[str] = set()  # 已成功获取全文的 URL，避免两轮深挖重复抓取
+        self.global_context = GlobalContext(
+            enabled=bool(cfg.get("enable_global_context_extraction", False)))
 
         # 素材分层注入 — 聚类器 + 综合器
         self._clusterer = MaterialClusterer(
@@ -1332,8 +1337,15 @@ class FusionResearchBot:
                 from deep_scraper import deep_scrape_results
                 top_n = self.cfg.get("deep_scrape_top_n", 15)
                 logger.info(f"[DeepScraper] 对 Top {top_n} 高价值URL做全文抓取...")
-                # 将 all_materials 转为 list of dict（deep_scraper 需要）
-                scrape_input = [{"url": m.url, "title": m.title, "content": m.content, "llm_score": m.llm_score} for m in self.all_materials if m.url]
+                # 将 all_materials 转为 list of dict（deep_scraper 需要）；
+                # 第一轮已成功获取全文的 URL 不再重复请求。
+                fetched_urls = getattr(self, "_fetched_urls", set())
+                scrape_input = [
+                    {"url": m.url, "title": m.title, "content": m.content,
+                     "llm_score": m.llm_score}
+                    for m in self.all_materials
+                    if m.url and m.url not in fetched_urls
+                ]
                 # deep_scraper/search-agent 按约定在每次外部抓取前调用；
                 # SearchManager 同时负责预算预留与查询去重。
                 reserve_search = (
@@ -1441,7 +1453,11 @@ class FusionResearchBot:
         
         enhanced_count = 0
         max_enhance = min(20, len(self.all_materials))  # 最多处理20条
-        
+        fetched_urls = getattr(self, "_fetched_urls", None)
+        if fetched_urls is None:
+            fetched_urls = set()
+            self._fetched_urls = fetched_urls
+
         # 按优先级排序：高分优先，短内容优先
         sorted_materials = sorted(
             self.all_materials,
@@ -1452,9 +1468,9 @@ class FusionResearchBot:
         )
         
         for m in sorted_materials[:max_enhance]:
-            if not m.url:
+            if not m.url or m.url in fetched_urls:
                 continue
-                
+
             # Tier 1: 高分素材必提取
             should_extract = False
             if m.llm_score >= 8:
@@ -1475,6 +1491,7 @@ class FusionResearchBot:
             try:
                 extra = self.searcher.enhancer.extract_article(m.url)
                 if extra and len(extra) > 500:
+                    fetched_urls.add(m.url)
                     # 智能合并：保留更长的内容
                     if len(extra) > len(m.content or ""):
                         old_len = len(m.content or "")
@@ -2959,10 +2976,17 @@ class FusionResearchBot:
                         self._persist_chapter(idx, draft)
                         return idx, draft
                 raise RuntimeError(f"第{idx+1}章正文生成失败（占位或空正文）：{draft[:80]}")
-            # 返回校验：按 页数×600 字判定篇幅，不足时扩写重试一次
-            if self._chapter_char_count(draft) < target_words:
+            # 返回校验：进入合理篇幅区间后不再为轻微差距整篇重写。
+            try:
+                min_ratio = float(self.cfg.get("chapter_min_length_ratio", 0.9))
+            except (TypeError, ValueError):
+                min_ratio = 0.9
+            min_ratio = min(1.0, max(0.6, min_ratio))
+            min_words = target_words * min_ratio
+            if self._chapter_char_count(draft) < min_words:
                 logger.warning(
-                    f"[写作] 第{idx+1}章字数不足（{self._chapter_char_count(draft)}<{target_words}），扩写重试一次"
+                    f"[写作] 第{idx+1}章字数低于容忍下限"
+                    f"（{self._chapter_char_count(draft)}<{int(min_words)}），扩写重试一次"
                 )
                 retry_p = p + (
                     f"\n【篇幅不足】当前正文约{self._chapter_char_count(draft)}字，"
@@ -2973,10 +2997,15 @@ class FusionResearchBot:
                 )
                 if not self._is_placeholder_chapter(longer) and self._chapter_char_count(longer) > self._chapter_char_count(draft):
                     draft = longer
-            # 超限收敛：超过目标 1.15 倍时精简一次，避免素材充足后总页数失控
+            # 超限收敛：超过配置上限时精简一次，避免素材充足后总页数失控
+            try:
+                max_ratio = float(self.cfg.get("chapter_max_length_ratio", 1.15))
+            except (TypeError, ValueError):
+                max_ratio = 1.15
+            max_ratio = max(1.0, max_ratio)
             over = self._chapter_char_count(draft)
-            if over > target_words * 1.15:
-                logger.warning(f"[写作] 第{idx+1}章字数超限（{over}>{int(target_words * 1.15)}），精简一次")
+            if over > target_words * max_ratio:
+                logger.warning(f"[写作] 第{idx+1}章字数超限（{over}>{int(target_words * max_ratio)}），精简一次")
                 trim_p = (
                     f"请把下面这一章从约{over}字压缩到{target_words}字左右。"
                     "必须保留全部数据、编号引用与案例四要素，只删除重复论述、套话与同义复述，直接输出正文：\n\n"
@@ -3390,20 +3419,39 @@ class FusionResearchBot:
             # 段落太少，无法做双向验证，直接用legacy
             return self.critic_and_rewrite_legacy(chapter_text, chapter_title)
 
-        # 并行执行双向审稿
+        # 双向审稿是两次只读调用，可并行等待；任一路失败仍回退单审。
         fwd_critique = None
         rev_critique = None
-        try:
-            raw_fwd = self._agent_call("factcheck", [{"role": "user", "content": critic_prompt_fwd}], max_tokens=1500, json_mode=True)
-            fwd_critique = safe_json_loads(raw_fwd, {})
-        except Exception as e:
-            logger.warning(f"[审稿] 正向审稿失败: {e}")
 
-        try:
-            raw_rev = self._agent_call("factcheck", [{"role": "user", "content": critic_prompt_rev}], max_tokens=1500, json_mode=True)
-            rev_critique = safe_json_loads(raw_rev, {})
-        except Exception as e:
-            logger.warning(f"[审稿] 反向审稿失败: {e}")
+        def _review(prompt, direction):
+            raw = self._agent_call(
+                "factcheck", [{"role": "user", "content": prompt}],
+                max_tokens=1500, json_mode=True)
+            return safe_json_loads(raw, {})
+
+        if self.cfg.get("enable_parallel_review", True):
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="chapter-review") as executor:
+                fwd_future = executor.submit(_review, critic_prompt_fwd, "正向")
+                rev_future = executor.submit(_review, critic_prompt_rev, "反向")
+                for direction, future in (("正向", fwd_future), ("反向", rev_future)):
+                    try:
+                        critique = future.result()
+                        if direction == "正向":
+                            fwd_critique = critique
+                        else:
+                            rev_critique = critique
+                    except Exception as e:
+                        logger.warning(f"[审稿] {direction}审稿失败: {e}")
+        else:
+            for direction, prompt in (("正向", critic_prompt_fwd), ("反向", critic_prompt_rev)):
+                try:
+                    critique = _review(prompt, direction)
+                    if direction == "正向":
+                        fwd_critique = critique
+                    else:
+                        rev_critique = critique
+                except Exception as e:
+                    logger.warning(f"[审稿] {direction}审稿失败: {e}")
 
         # 任意一方失败，回退
         if not isinstance(fwd_critique, dict) or not isinstance(rev_critique, dict):

@@ -536,6 +536,14 @@ DEFAULT_CONFIG = {
     #   核心约束：新内容必须有素材支撑，不增加幻觉风险
     "enable_expand_gap_fill": True,
     "expand_min_materials": 3,                  # 章节素材低于此数触发补搜
+    # 章节达到目标篇幅的 90% 即不做普通扩写；超过 115% 才精简。
+    # 低于 60% 仍保留原有的定向补搜重写，防止章节空心化。
+    "chapter_min_length_ratio": 0.9,
+    "chapter_max_length_ratio": 1.15,
+    # GlobalContext 事实摘要尚未注入写作提示，默认不消耗额外模型调用。
+    "enable_global_context_extraction": False,
+    # 双向审稿可并行执行；关闭后恢复顺序调用。
+    "enable_parallel_review": True,
     # 两次补搜仍无素材时，用 AI 训练知识填充章节，标题标注【AI训练知识】
     # 关闭后：日志报错，可在【控制面修改】输入关键词（逗号分隔）后点【补搜本章】
     "enable_ai_knowledge_fallback": True,
