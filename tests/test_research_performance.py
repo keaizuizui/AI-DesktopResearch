@@ -185,6 +185,30 @@ def test_chapter_within_length_tolerance_does_not_trigger_expansion():
     assert bot.chapters_md[0] == draft
 
 
+def test_chapter_integrity_never_replaces_substantive_table_with_ai_fallback():
+    chapter = (
+        "### 数据表章节\n\n"
+        "| 指标 | 2024 | 2025 |\n|---|---:|---:|\n"
+        + "".join(f"| 企业{i} | {100+i}亿元 | {120+i}亿元 |\n" for i in range(5))
+    )
+    bot = bare_bot(
+        cfg={"enable_ai_knowledge_fallback": True},
+        outline={"chapters": [{"title": "数据表章节"}]},
+        chapters_md=[chapter],
+    )
+    replaced = []
+    bot._write_ai_knowledge_chapter = lambda ch: (
+        replaced.append(ch["title"]) or "### 数据表章节\n\n【AI训练知识】替代"
+    )
+    bot._persist_chapter = lambda *args: None
+
+    bot._ensure_chapter_integrity()
+
+    assert replaced == []
+    assert "|---|" in bot.chapters_md[0]
+    assert "【AI训练知识】替代" not in bot.chapters_md[0]
+
+
 def test_global_context_is_disabled_by_default_to_avoid_unconsumed_llm_calls():
     llm = RecordingLLM('{"core_facts":["事实"],"key_conclusions":["结论"]}')
     context = GlobalContext()

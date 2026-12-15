@@ -557,6 +557,21 @@ DEFAULT_CONFIG = {
     "quality_min_data_density": 3.0,           # 数据密度最低标准：每千字至少N个数字
     "quality_min_source_coverage": 3,          # 来源覆盖度最低标准：至少N个不同引用源
     "quality_min_support_ratio": 0.6,          # 引用支持率最低标准：有来源且数值可核验的声明占比
+    # 主题相关性进评分：章节命中主题词比例低于阈值时视为跑题并扣分
+    "quality_min_topic_relevance": 0.34,
+    "quality_topic_penalty": True,
+    # 引用编号审计：含数字句子中带引用的最低占比；0=只审计不因覆盖率判失败
+    "citation_audit_min_coverage": 0.0,
+    # 报告口径：编辑分片按统一字数口径切块
+    "editor_chunk_words": 5000,
+    "editor_overlap_words": 200,
+    # 并行去噪：按下标回填，结果与串行一致
+    "enable_parallel_denoise": True,
+    "denoise_max_workers": 3,
+    # 全篇编造核查：规则抽取断言 + 检索全部素材后批量复核
+    "fabrication_max_claims": 30,
+    "fabrication_batch_size": 8,
+    "fabrication_min_support_ratio": 0.4,
 }
 
 CONFIG_FILENAME = "research_config.json"
