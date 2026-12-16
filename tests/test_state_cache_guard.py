@@ -5,6 +5,9 @@
 import json
 import os
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -144,6 +147,84 @@ class TestTaskStatePaths:
 
         assert store.load_artifact("outline") == {"sections": ["一"]}
         assert store.read_text(os.path.join("chapters", "01.md")) == "正文"
+
+
+class TestDurableWrites:
+    def test_concurrent_atomic_writes_use_unique_temp_files(self, tmp_path, monkeypatch):
+        import task_state
+
+        tmp_paths = []
+        real_mkstemp = task_state.tempfile.mkstemp
+
+        def recording_mkstemp(*args, **kwargs):
+            fd, path = real_mkstemp(*args, **kwargs)
+            tmp_paths.append(path)
+            return fd, path
+
+        monkeypatch.setattr(task_state.tempfile, "mkstemp", recording_mkstemp)
+        store = _make_store(tmp_path)
+        tmp_paths.clear()
+
+        def write(index):
+            store.save_artifact(f"item_{index}", {"index": index})
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(write, range(6)))
+
+        for index in range(6):
+            assert store.load_artifact(f"item_{index}") == {"index": index}
+        assert len(tmp_paths) == len(set(tmp_paths))
+        assert not list(Path(store.task_dir).rglob("*.tmp"))
+
+    def test_critical_state_write_failure_is_not_silently_ignored(self, tmp_path, monkeypatch):
+        import task_state
+
+        store = _make_store(tmp_path)
+
+        def fail_write(path, data):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(task_state, "_atomic_write_json", fail_write)
+
+        with pytest.raises(OSError, match="disk full"):
+            store.begin_stage("search")
+
+    def test_artifact_and_text_writes_use_task_store_lock(self, tmp_path, monkeypatch):
+        import task_state
+
+        store = _make_store(tmp_path)
+        observed = []
+        real_json = task_state._atomic_write_json
+        real_text = task_state._atomic_write_text
+
+        def json_spy(path, data):
+            observed.append(("json", store._lock._is_owned()))
+            return real_json(path, data)
+
+        def text_spy(path, text):
+            observed.append(("text", store._lock._is_owned()))
+            return real_text(path, text)
+
+        monkeypatch.setattr(task_state, "_atomic_write_json", json_spy)
+        monkeypatch.setattr(task_state, "_atomic_write_text", text_spy)
+
+        store.save_artifact("outline", {"chapters": []})
+        store.save_text("zero_shot_draft.md", "草稿")
+
+        assert observed == [("json", True), ("text", True)]
+
+    def test_artifact_write_failure_is_visible_to_caller(self, tmp_path, monkeypatch):
+        import task_state
+
+        store = _make_store(tmp_path)
+
+        def fail_write(path, data):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(task_state, "_atomic_write_json", fail_write)
+
+        with pytest.raises(OSError, match="disk full"):
+            store.save_artifact("pipeline", {"chapters_md": ["正文"]})
 
 
 class TestConfigSnapshot:

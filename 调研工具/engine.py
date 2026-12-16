@@ -17,6 +17,9 @@ from report_contract import (
     split_chapters,
     split_text_by_words,
     preserve_citation_markers,
+    _normalize_for_match,
+    _sentence_spans,
+    citation_sentence_similarity,
 )
 from citation_audit import citation_audit as run_citation_audit
 
@@ -422,34 +425,50 @@ class FusionResearchBot:
             logger.info(f"[ClaimLedger] 搜索结果注册 {registered} 条声明（总计 {len(self.all_materials)} 条素材）")
 
     @staticmethod
-    def _strip_system_audit_blocks(text: str) -> str:
-        """只排除带明确系统标题的核查块，保留普通政策原文和受访者引述。"""
+    def _iter_report_lines(text: str):
+        """逐行产出 ``(line, is_system_audit)``，保留原始换行。"""
         heading_re = re.compile(
-            r"^\s*>\s*(?:⚠️\s*)?\*\*[^*]*(?:"
+            r"^\s*>\s*(?:⚠️\s*)?\*\*(?:"
             r"全篇编造核查|编造检测|素材覆盖说明|质量门禁未通过|引用审计|跨章矛盾"
-            r")[^*]*\*\*"
+            r")(?=[：:*]|（|$)"
         )
-        detail_re = re.compile(
-            r"^\s*>\s*(?:[-*+]\s+|\d+[.、]\s*)?(?:"
-            r"越界引用|无来源/推断|数值未命中|被质疑|跨章矛盾|"
-            r"引用支持率偏低|以上声明请|结论仅供参考"
-            r")"
+        author_quote_re = re.compile(
+            r"^\s*>\s*(?:[-*+]\s+|\d+[.、]\s*)?"
+            r"(?:受访者原话|政策原文|访谈原文|当事人陈述|原文摘录)\s*[：:]"
         )
-        output = []
         skipping = False
-        for line in (text or "").splitlines():
+        for line in (text or "").splitlines(keepends=True):
             if not re.match(r"^\s*>", line):
                 skipping = False
-                output.append(line)
+                yield line, False
                 continue
-            is_heading = bool(heading_re.match(line))
-            is_detail = skipping and bool(detail_re.match(line))
-            if is_heading:
+            if heading_re.match(line):
                 skipping = True
-            if not (is_heading or is_detail):
+                yield line, True
+                continue
+            if author_quote_re.match(line):
+                # 即使作者引述紧接系统块，也属于需要保留/审计的正文。
                 skipping = False
-                output.append(line)
-        return "\n".join(output)
+                yield line, False
+                continue
+            if skipping:
+                yield line, True
+                continue
+            yield line, False
+
+    @classmethod
+    def _strip_system_audit_blocks(cls, text: str) -> str:
+        """剔除连续的系统核查引用块，保留普通政策原文和受访者引述。"""
+        return "".join(
+            line for line, is_system in cls._iter_report_lines(text)
+            if not is_system)
+
+    @classmethod
+    def _transform_report_body(cls, text: str, transform) -> str:
+        """只转换报告正文行，系统提示块原样保留。"""
+        return "".join(
+            line if is_system else transform(line)
+            for line, is_system in cls._iter_report_lines(text))
 
     def _extract_report_claims(self):
         """用确定性提取器从报告各章提取声明并注册到账本。"""
@@ -2413,24 +2432,27 @@ class FusionResearchBot:
 
     def _report_max_words(self, max_pages: int = None) -> int:
         """报告篇幅上限，口径与 count_words 一致。"""
+        explicit_pages = max_pages is not None
         if max_pages is None:
             try:
                 max_pages = int(self.cfg.get("max_pages", 15) or 15)
             except (TypeError, ValueError):
                 max_pages = 15
-        # 最终写作用约 600 字/页；report_max_words 的 350 字/页只用于骨架。
+        # 显式总页数是调用方的明确预算，不能被编辑后的单章页数求和覆盖。
+        # 默认按大纲实际页数汇总，避免把骨架的 350 字/页用于最终 600 字/页。
         chapters = (getattr(self, "outline", {}) or {}).get("chapters", []) or []
-        total = 0
-        for chapter in chapters:
-            if not isinstance(chapter, dict):
-                continue
-            try:
-                pages = max(1, int(chapter.get("pages", 2) or 2))
-            except (TypeError, ValueError):
-                pages = 2
-            total += pages * 600
-        if total > 0:
-            return max(500, min(total, 48000))
+        if not explicit_pages:
+            total = 0
+            for chapter in chapters:
+                if not isinstance(chapter, dict):
+                    continue
+                try:
+                    pages = max(1, int(chapter.get("pages", 2) or 2))
+                except (TypeError, ValueError):
+                    pages = 2
+                total += pages * 600
+            if total > 0:
+                return max(500, min(total, 48000))
         return report_max_words(max_pages)
 
     @staticmethod
@@ -4581,8 +4603,12 @@ class FusionResearchBot:
         else:
             max_overlap = 0
 
+        check_chapters = [
+            self._strip_system_audit_blocks(ch) for ch in self.chapters_md]
+        check_text = "\n".join(check_chapters)
+        total_words = max(count_words(check_text), 1)
         result = {
-            "total_chars": total_chars,
+            "total_chars": len(check_text),
             "total_words": total_words,
             "max_words": self._report_max_words(),
             "word_budget_ok": total_words <= self._report_max_words() * 1.15,
@@ -4593,7 +4619,9 @@ class FusionResearchBot:
             "max_chapter_overlap": round(max_overlap * 100, 1),
             "overlap_ok": max_overlap < 0.3,
         }
-        # 引用编号必须落在 1..参考文献实际列出的范围内
+        # 引用编号必须落在 1..参考文献实际列出的范围内。系统提示中的示例
+        # 编号不是正文引用，不能再次标记或计入历史 baseline。
+        citations = re.findall(r"\[\d+\]", check_text)
         invalid_citations = []
         try:
             ref_limit = int(self.cfg.get("reference_list_limit", 50) or 0)
@@ -4616,14 +4644,19 @@ class FusionResearchBot:
 
         # 越界引用通常是模型编造的编号：确定性标记为 [?]，避免读者误以为有来源
         fixed_citations = 0
+        invalid_before_by_chapter = [0] * len(self.chapters_md)
         if invalid_citations and self.chapters_md:
             bad = set(invalid_citations)
 
             def _mark_invalid(m):
                 return "[?]" if int(m.group(1)) in bad else m.group(0)
 
-            for i, ch in enumerate(self.chapters_md):
-                new_ch = re.sub(r'\[(\d+)\]', _mark_invalid, ch)
+            for i, ch in enumerate(check_chapters):
+                invalid_before_by_chapter[i] = sum(
+                    1 for number in re.findall(r"\[(\d+)\]", ch)
+                    if int(number) in bad)
+                new_ch = self._transform_report_body(
+                    ch, lambda line: re.sub(r'\[(\d+)\]', _mark_invalid, line))
                 if new_ch != ch:
                     fixed_citations += (len(re.findall(r'\[\?\]', new_ch))
                                         - len(re.findall(r'\[\?\]', ch)))
@@ -4634,6 +4667,42 @@ class FusionResearchBot:
         original_invalid.update(invalid_citations)
         if original_invalid:
             result["original_invalid_citations"] = sorted(original_invalid)
+            baseline = previous.get("citation_repair_baseline")
+            if not isinstance(baseline, dict):
+                baseline = {}
+            # 按原事实句保存越界证据，而不是比较全章引用净增量。后者会被
+            # 删除旧引用或在无关句新增 [1] 误导。稳定 key 防止重复自检累积。
+            records = baseline.get("records")
+            if not isinstance(records, list):
+                records = []
+            known = {
+                (item.get("chapter"), item.get("normalized"), item.get("number"))
+                for item in records if isinstance(item, dict)
+            }
+            for index, chapter in enumerate(check_chapters):
+                for start, end in _sentence_spans(chapter):
+                    sentence = chapter[start:end]
+                    numbers = [
+                        int(n) for n in re.findall(r"\[(\d+)\]", sentence)
+                        if int(n) in set(invalid_citations)
+                    ]
+                    if not numbers:
+                        continue
+                    normalized = _normalize_for_match(sentence)
+                    for number in numbers:
+                        identity = (index, normalized, number)
+                        if identity in known:
+                            continue
+                        known.add(identity)
+                        records.append({
+                            "chapter": index,
+                            "number": number,
+                            "normalized": normalized,
+                            # 保留少量原文用于跨章/合并句的模糊定位；不含整章。
+                            "sample": sentence.strip()[:240],
+                        })
+            baseline = {"version": 2, "records": records}
+            result["citation_repair_baseline"] = baseline
         if fixed_citations:
             logger.warning(f"[自检] 已将 {fixed_citations} 处越界引用标记为 [?]")
 
@@ -4682,6 +4751,12 @@ class FusionResearchBot:
                     self.chapters_md[i] += f"\n\n> ⚠️ [本地测试] 本章数据密度 {ch_density:.1f}/千字（标准≥3），建议补搜后重新生成。"
 
         self._last_self_check = result
+        if self._state_store and result.get("original_invalid_citations"):
+            # 仅保存审计基线，不把可能含大量正文/敏感信息的完整自检结果落盘。
+            self._state_store.save_artifact("citation_audit_state", {
+                "original_invalid_citations": result["original_invalid_citations"],
+                "citation_repair_baseline": result.get("citation_repair_baseline", {}),
+            })
         return result
 
     def _data_trap_check(self) -> Dict:
@@ -5019,13 +5094,48 @@ class FusionResearchBot:
         )
         original = getattr(self, "_last_self_check", {}) or {}
         prior_invalid = [int(n) for n in original.get("original_invalid_citations", [])]
-        if prior_invalid and audit.get("unresolved_count"):
-            audit["invalid_indices"] = sorted(set(audit["invalid_indices"]) | set(prior_invalid))
-            audit["ok"] = False
-            audit["summary"] = (
-                f"原始越界编号 {audit['invalid_indices'][:8]} 已在自检中标记为 [?]；"
-                + audit.get("summary", "")
-            )
+        if prior_invalid:
+            baseline = original.get("citation_repair_baseline") or {}
+            records = baseline.get("records") if isinstance(baseline, dict) else None
+            unresolved_history = []
+            if isinstance(records, list) and records:
+                # 按事实句核对，不要求原章其他有效引用保持不变。统稿合并句
+                # 后仍可通过文本相似度定位；完全找不到原事实则不能算修复。
+                all_sentences = []
+                for chapter in audit_chapters:
+                    for start, end in _sentence_spans(chapter):
+                        sentence = chapter[start:end]
+                        if _normalize_for_match(sentence):
+                            all_sentences.append(sentence)
+                for record in records:
+                    if not isinstance(record, dict):
+                        continue
+                    origin = str(record.get("sample") or record.get("normalized") or "")
+                    best_sentence, best_ratio = "", 0.0
+                    for sentence in all_sentences:
+                        ratio = citation_sentence_similarity(origin, sentence)
+                        if ratio > best_ratio:
+                            best_sentence, best_ratio = sentence, ratio
+                    if best_ratio < 0.45:
+                        unresolved_history.append(record)
+                        continue
+                    markers = re.findall(r"\[(?:\d+|\?)\]", best_sentence)
+                    if "[?]" in markers or not markers:
+                        unresolved_history.append(record)
+            else:
+                # 旧版本只有计数基线，无法定位事实；保守沿用当前未解决标记。
+                unresolved_history = (
+                    [{}] * int(audit.get("unresolved_count", 0) or 0))
+            if unresolved_history or audit.get("unresolved_count"):
+                audit["historical_invalid_indices"] = sorted(prior_invalid)
+                audit["invalid_indices"] = sorted(
+                    set(audit["invalid_indices"]) | set(prior_invalid))
+                audit["ok"] = False
+                audit["summary"] = (
+                    f"原始越界编号 {prior_invalid[:8]} 的引用未确认修复"
+                    "（需在原事实句保留有效来源，不能仅删除 [?] 或原句）；"
+                    + audit.get("summary", "")
+                )
         return audit
 
     def citation_audit(self) -> Dict:
@@ -5443,6 +5553,15 @@ class FusionResearchBot:
 
         keys = [_key(m.get("title", "")) for m in chapters]
         cand_keys = [_title_of(c) for c in self.chapters_md]
+        structural_titles = (
+            "参考文献与数据来源", "数据可靠性声明", "研究声明", "免责声明",
+            "常见调研误区", "核心模式与方法论", "附录",
+        )
+
+        def _is_structural_chapter(text: str) -> bool:
+            match = re.search(r"^\s{0,3}#{1,3}\s+(.+)$", text or "", re.MULTILINE)
+            title = match.group(1) if match else ""
+            return any(marker in title for marker in structural_titles)
 
         def _trim_nested(text: str, own_key: str) -> str:
             """裁掉章节内嵌的其他章标题（骨架提取越界会带入下一章内容）。"""
@@ -5472,9 +5591,11 @@ class FusionResearchBot:
                     break
 
         for i, key in enumerate(keys):
+            source_idx = None
             if i in exact_hit:
-                chapter_sources[i] = exact_hit[i]
-                text = _trim_nested(self.chapters_md[exact_hit[i]], key)
+                source_idx = exact_hit[i]
+                chapter_sources[i] = source_idx
+                text = _trim_nested(self.chapters_md[source_idx], key)
                 aligned.append(text)
                 if not _has_substantive_content(text):
                     missing.append(i)
@@ -5503,16 +5624,27 @@ class FusionResearchBot:
                     if len(re.sub(r"\s+", "", self.chapters_md[i] or "")) >= 300:
                         text = self.chapters_md[i]
                         used.add(i)
+                        chapter_sources[i] = i
                 else:
+                    # 附录、来源和可靠性声明不是大纲业务章，不能因左移到
+                    # 某个位置就被当成缺失章的正文。
+                    if _is_structural_chapter(self.chapters_md[i]):
+                        text = ""
+                        if not _has_substantive_content(text):
+                            missing.append(i)
+                        aligned.append(text)
+                        continue
+                    # 已被其他大纲章占用的标题也不能改判给当前章。即使对应
+                    # 大纲章已经匹配过，重复标题仍属于它自己的重复/附录，
+                    # 不能因为“不在 unused keys 中”就按位置强行认领。
                     belongs_elsewhere = any(
                         j != i and (cand_keys[i] == keys[j] or _overlap(cand_keys[i], keys[j]) >= 0.3)
-                        for j in range(len(keys)) if j not in used
+                        for j in range(len(keys))
                     )
                     if not belongs_elsewhere:
                         text = _trim_nested(self.chapters_md[i], key)
                         used.add(i)
-            if i < len(self.chapters_md) and i in used:
-                chapter_sources[i] = i
+                        chapter_sources[i] = i
             if not _has_substantive_content(text):
                 missing.append(i)
             aligned.append(text)
@@ -5540,7 +5672,8 @@ class FusionResearchBot:
                 self.chapters_md.append(replacement)
                 source_idx = len(self.chapters_md) - 1
             if draft:
-                self._persist_chapter(i, draft)
+                # 文件名必须对应实际槽位；大纲 i 在结构重排后可能完全不同。
+                self._persist_chapter(source_idx, draft)
 
     def _structure_review(self):
         """涌现后结构复审——重排章节、添加过渡、检测重复标题。"""
@@ -6239,6 +6372,9 @@ class FusionResearchBot:
             if getattr(self, "searcher", None) is not None:
                 self.searcher.searched_queries.update(restored_queries)
         self._report_claim_count = int(snap.get("report_claim_count", 0) or 0)
+        citation_audit_state = store.load_artifact("citation_audit_state")
+        if isinstance(citation_audit_state, dict):
+            self._last_self_check = citation_audit_state
 
         # 独立 outline/zero 产物可能比 pipeline 快照新，优先用于判断骨架完整性。
         if not (self.outline or {}).get("chapters"):
@@ -6294,6 +6430,8 @@ class FusionResearchBot:
         if hash_changed or half_reset:
             logger.warning("[任务状态] 大纲版本变化或骨架半重置，旧正文不参与复用")
             self.chapters_md = []
+            self._last_self_check = {}
+            store.save_artifact("citation_audit_state", {})
             if any(store.is_stage_done(stage) for stage in ("writing", "quality", "output")):
                 store.invalidate_stages_from(
                     "writing", reason="大纲版本变化或骨架半重置，写作及下游需重跑")
@@ -6360,16 +6498,18 @@ class FusionResearchBot:
         self._state_store.save_chapters(self.chapters_md)
         self._state_store.save_text("report.md", "\n\n".join(self.chapters_md))
         outline_hash = self._outline_version()
-        outline_titles = [c.get("title", "") for c in self.outline.get("chapters", [])]
         entries = []
         for index, text in enumerate(self.chapters_md):
             if not (text or "").strip():
                 continue
-            title = outline_titles[index] if index < len(outline_titles) else ""
+            title_match = re.search(
+                r"^\s{0,3}#{1,6}\s+(.+)$", text or "", re.MULTILINE)
+            actual_title = title_match.group(1).strip() if title_match else ""
             entries.append({
                 "index": index,
                 "file": f"chapters/{index+1:02d}.md",
-                "title": title,
+                # 结构重排后文件位置不再等于大纲位置；必须记录真实标题。
+                "title": actual_title,
                 "outline_hash": outline_hash,
                 "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             })
@@ -6379,36 +6519,59 @@ class FusionResearchBot:
         })
 
     def _load_reusable_chapters(self, chapters):
-        """只复用与当前大纲版本/标题/正文哈希一致的章节。"""
+        """按真实章节身份复用正文，返回 ``大纲下标 -> 正文``。
+
+        文件槽位只表示当前报告顺序，不保证等于大纲下标。重排后必须通过正文
+        标题匹配回大纲；匹配不唯一或 hash 不一致时宁可重写，也不按位置错配。
+        """
         store = self._state_store
         if not store:
             return {}
         import hashlib
-        existing = store.load_chapters(len(chapters))
+        existing = store.load_chapters(max(len(chapters), 100))
         manifest = store.load_artifact("chapter_manifest") or {}
         expected_hash = self._outline_version()
+        manifest_has_entries = bool(manifest.get("chapters"))
         entries = {int(e.get("index", -1)): e
                    for e in manifest.get("chapters", []) if isinstance(e, dict)}
         reusable = {}
-        for index, text in existing.items():
-            title = chapters[index].get("title", "")
-            entry = entries.get(index)
+        claimed_outline_indices = set()
+        for file_index, text in sorted(existing.items()):
+            entry = entries.get(file_index)
             if entry:
                 if entry.get("outline_hash") != expected_hash:
-                    continue
-                if entry.get("title", "") != title:
                     continue
                 actual_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 if entry.get("sha256") != actual_hash:
                     continue
-            else:
-                # 旧版本没有清单：至少确认章节标题仍出现在正文中。
-                normalized_title = re.sub(r"\s+", "", title or "")
-                normalized_text = re.sub(r"\s+", "", text[:500])
-                if normalized_title and normalized_title not in normalized_text:
-                    logger.warning(f"[恢复] 第{index+1}章标题与旧正文不符，将重新生成")
+            elif manifest_has_entries:
+                # 有 manifest 但该槽位未登记，可能是旧报告遗留或部分写入；
+                # 不能让它绕过当前 outline hash 校验。
+                if manifest.get("outline_hash") != expected_hash:
                     continue
-            reusable[index] = text
+
+            title_match = re.search(
+                r"^\s{0,3}#{1,6}\s+(.+)$", text[:2000], re.MULTILINE)
+            actual_title = title_match.group(1).strip() if title_match else ""
+            candidates = []
+            for outline_index, chapter in enumerate(chapters):
+                if outline_index in claimed_outline_indices:
+                    continue
+                expected_title = chapter.get("title", "")
+                similarity = self._chapter_text_similarity(actual_title, expected_title)
+                if similarity >= 0.82:
+                    candidates.append((similarity, outline_index))
+            if not candidates:
+                # 无标题旧稿无法证明身份，不能仅凭文件位置复用。
+                logger.warning(f"[恢复] 第{file_index+1}章无法唯一匹配当前大纲，将重新生成")
+                continue
+            candidates.sort(reverse=True)
+            if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
+                logger.warning(f"[恢复] 第{file_index+1}章标题匹配不唯一，将重新生成")
+                continue
+            _, outline_index = candidates[0]
+            reusable[outline_index] = text
+            claimed_outline_indices.add(outline_index)
         return reusable
 
     # ============================================================

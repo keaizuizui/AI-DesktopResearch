@@ -208,6 +208,27 @@ def _normalize_for_match(text: str) -> str:
     return re.sub(r"[\s。！？!?；;，,、：:]+", "", text)
 
 
+def _citation_fact_tokens(text: str) -> set:
+    """年份、金额、比例等事实锚点；排除 [1] 这类引用编号。"""
+    body = _CITATION_RE.sub("", text or "")
+    return set(re.findall(r"\d+(?:\.\d+)?%?", body))
+
+
+def citation_sentence_similarity(source: str, target: str) -> float:
+    """字符相似度 + 数字/年份重合，避免不同年份的数据句只因句式相近而错配。"""
+    source_norm = _normalize_for_match(source)
+    target_norm = _normalize_for_match(target)
+    if not source_norm or not target_norm:
+        return 0.0
+    ratio = SequenceMatcher(None, source_norm, target_norm).ratio()
+    source_tokens = _citation_fact_tokens(source)
+    if source_tokens:
+        target_tokens = _citation_fact_tokens(target)
+        recall = len(source_tokens & target_tokens) / len(source_tokens)
+        ratio += 0.9 * recall
+    return ratio
+
+
 def preserve_citation_markers(source: str, rewritten: str) -> str:
     """按对应句子及出现次数保全引用，避免同号标记在别处存在就被判为已恢复。"""
     source = source or ""
@@ -235,6 +256,7 @@ def preserve_citation_markers(source: str, rewritten: str) -> str:
     planned: Dict[int, Counter] = {}
     unmatched: List[str] = []
     pending_citation_only: List[str] = []
+    source_records: List[Tuple[str, List[str]]] = []
 
     for src_sent in source_units:
         src_cites = _CITATION_RE.findall(src_sent)
@@ -244,17 +266,62 @@ def preserve_citation_markers(source: str, rewritten: str) -> str:
         if not src_norm:
             pending_citation_only.extend(src_cites)
             continue
-        best_idx, best_ratio = -1, 0.0
-        for i, target_sent in enumerate(target_sentences):
-            ratio = SequenceMatcher(None, src_norm, _normalize_for_match(target_sent)).ratio()
-            if ratio > best_ratio:
-                best_idx, best_ratio = i, ratio
-        if best_idx < 0 or best_ratio < 0.45:
-            unmatched.extend(src_cites + pending_citation_only)
-            pending_citation_only.clear()
-            continue
-        planned.setdefault(best_idx, Counter()).update(src_cites + pending_citation_only)
-        pending_citation_only.clear()
+        source_records.append((src_norm, src_cites + pending_citation_only))
+        pending_citation_only = []
+
+    # 保持源句/目标句顺序的对齐。一个目标句可对应多个源句（统稿合并句），
+    # 但一个源句只选一个目标句，避免不同事实的引用无序堆积。
+    n, m = len(source_records), len(target_sentences)
+    ratios: List[List[float]] = []
+    for src_norm, _ in source_records:
+        row = []
+        for target_sent in target_sentences:
+            ratio = citation_sentence_similarity(src_norm, target_sent)
+            row.append(ratio if ratio >= 0.45 else 0.0)
+        ratios.append(row)
+
+    dp = [[0.0] * (m + 1) for _ in range(n + 1)]
+    choices = [[""] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            candidates = [
+                (dp[i - 1][j], "skip_source"),
+                (dp[i][j - 1], "skip_target"),
+            ]
+            if ratios[i - 1][j - 1] > 0:
+                candidates.append((
+                    dp[i - 1][j - 1] + ratios[i - 1][j - 1], "match"))
+                if i > 1 and choices[i - 1][j] in ("match", "merge"):
+                    # 前一源句已经落在同一个目标句，当前句才能合并进来。
+                    candidates.append((
+                        dp[i - 1][j] + ratios[i - 1][j - 1], "merge"))
+            # 同分时优先匹配，其次合并，保证可重复的回溯路径。
+            best_value, best_choice = max(
+                candidates,
+                key=lambda item: (item[0], item[1] in ("match", "merge")))
+            dp[i][j] = best_value
+            choices[i][j] = best_choice
+
+    i, j = n, m
+    matched: List[Tuple[int, List[str]]] = []
+    while i > 0 and j > 0:
+        choice = choices[i][j]
+        if choice in ("match", "merge"):
+            matched.append((j - 1, source_records[i - 1][1]))
+            i -= 1
+            if choice == "match":
+                j -= 1
+        elif choice == "skip_source":
+            unmatched.extend(source_records[i - 1][1])
+            i -= 1
+        else:
+            j -= 1
+    while i > 0:
+        unmatched.extend(source_records[i - 1][1])
+        i -= 1
+    unmatched.reverse()
+    for target_idx, cites in matched:
+        planned.setdefault(target_idx, Counter()).update(cites)
 
     insertions: List[Tuple[int, str]] = []
     for idx, required in planned.items():
