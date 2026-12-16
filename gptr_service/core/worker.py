@@ -228,6 +228,8 @@ class GPTRWorker:
                 cfg = researcher.cfg
                 cfg.smart_llm_model = task.config.get("smart_model", config.llm.smart_model)
                 cfg.fast_llm_model = task.config.get("fast_model", config.llm.fast_model)
+                cfg.strategic_llm_model = task.config.get(
+                    "strategic_model", config.llm.strategic_model)
                 cfg.smart_llm_provider = "openai"
                 cfg.fast_llm_provider = "openai"
                 cfg.strategic_llm_provider = "openai"

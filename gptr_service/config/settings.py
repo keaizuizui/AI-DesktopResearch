@@ -220,6 +220,8 @@ class ConfigManager:
         self.llm.base_url = llm_cfg.get("base_url", self.llm.base_url)
         self.llm.smart_model = llm_cfg.get("smart_model", self.llm.smart_model)
         self.llm.fast_model = llm_cfg.get("fast_model", self.llm.fast_model)
+        self.llm.strategic_model = llm_cfg.get(
+            "strategic_model", self.llm.strategic_model)
         self.llm.temperature = llm_cfg.get("temperature", self.llm.temperature)
 
         search_cfg = cfg.get("search", {})
@@ -284,6 +286,12 @@ class ConfigManager:
             self.llm.fast_model = fast_llm.split(":", 1)[1]
         else:
             self.llm.fast_model = fast_llm or self.llm.fast_model
+
+        strategic_llm = os.getenv("STRATEGIC_LLM") or os.getenv("STRATEGIC_LLM_MODEL", "")
+        if ":" in strategic_llm:
+            self.llm.strategic_model = strategic_llm.split(":", 1)[1]
+        else:
+            self.llm.strategic_model = strategic_llm or self.llm.strategic_model
 
         # 搜索 Key 默认独立于 LLM Key。旧部署如需复用全局 LLM Key，必须显式开启；
         # 任务级 LLM Key 永远不会进入这里（任务覆盖只写 OPENAI_API_KEY）。

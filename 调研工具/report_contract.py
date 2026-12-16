@@ -6,6 +6,7 @@
 """
 
 import re
+from collections import Counter
 from difflib import SequenceMatcher
 from typing import Dict, List, Optional, Tuple
 
@@ -208,33 +209,40 @@ def _normalize_for_match(text: str) -> str:
 
 
 def preserve_citation_markers(source: str, rewritten: str) -> str:
-    """确保重写稿不丢原稿中的 ``[n]`` / ``[?]`` 引用标记。
-
-    先按句子匹配原稿与重写稿；能在重写稿中找到对应句子时，把缺失标记补在
-    该句末。实在找不到对应句时，把剩余标记补到全文末尾，至少保留可追溯性。
-    """
+    """按对应句子及出现次数保全引用，避免同号标记在别处存在就被判为已恢复。"""
     source = source or ""
     rewritten = rewritten or ""
-    source_markers = _CITATION_RE.findall(source)
-    if not source_markers:
+    if not _CITATION_RE.search(source):
         return rewritten
-    missing = [m for m in source_markers if m not in rewritten]
-    if not missing:
-        return rewritten
+
+    # “事实句。[1]”可能把 [1] 切到下一段开头或独立片段，先并回前一源句。
+    source_units: List[str] = []
+    for src_start, src_end in _sentence_spans(source):
+        piece = source[src_start:src_end]
+        leading = re.match(r"^\s*((?:\[\d+\]\s*)+)([\s\S]*)$", piece)
+        if leading and source_units and _normalize_for_match(leading.group(2)):
+            source_units[-1] += leading.group(1)
+            piece = leading.group(2)
+        if not _normalize_for_match(piece) and _CITATION_RE.search(piece) and source_units:
+            source_units[-1] += piece
+        else:
+            source_units.append(piece)
 
     target_text = rewritten
     target_spans = _sentence_spans(target_text)
     target_sentences = [target_text[s:e] for s, e in target_spans]
-    insertions: List[Tuple[int, str]] = []
+    target_counts = [Counter(_CITATION_RE.findall(s)) for s in target_sentences]
+    planned: Dict[int, Counter] = {}
+    unmatched: List[str] = []
+    pending_citation_only: List[str] = []
 
-    for src_start, src_end in _sentence_spans(source):
-        src_sent = source[src_start:src_end]
+    for src_sent in source_units:
         src_cites = _CITATION_RE.findall(src_sent)
-        need = [c for c in src_cites if c in missing]
-        if not need:
+        if not src_cites:
             continue
         src_norm = _normalize_for_match(src_sent)
         if not src_norm:
+            pending_citation_only.extend(src_cites)
             continue
         best_idx, best_ratio = -1, 0.0
         for i, target_sent in enumerate(target_sentences):
@@ -242,28 +250,30 @@ def preserve_citation_markers(source: str, rewritten: str) -> str:
             if ratio > best_ratio:
                 best_idx, best_ratio = i, ratio
         if best_idx < 0 or best_ratio < 0.45:
+            unmatched.extend(src_cites + pending_citation_only)
+            pending_citation_only.clear()
             continue
-        tgt_start, tgt_end = target_spans[best_idx]
-        tgt_sent = target_text[tgt_start:tgt_end]
-        if all(c in tgt_sent for c in need):
+        planned.setdefault(best_idx, Counter()).update(src_cites + pending_citation_only)
+        pending_citation_only.clear()
+
+    insertions: List[Tuple[int, str]] = []
+    for idx, required in planned.items():
+        need = required - target_counts[idx]
+        if not need:
             continue
+        tgt_start, tgt_end = target_spans[idx]
         pos = tgt_end
-        # 不要把标记插到换行之后
         while pos > tgt_start and target_text[pos - 1] in "\r\n":
             pos -= 1
-        add = "".join(c for c in need if c not in tgt_sent)
-        if add:
-            insertions.append((pos, add))
-            for c in need:
-                if c in missing:
-                    missing.remove(c)
+        markers = "".join(marker * count for marker, count in need.items())
+        insertions.append((pos, markers))
 
-    if insertions:
-        for pos, add in sorted(insertions, key=lambda x: x[0], reverse=True):
-            target_text = target_text[:pos] + add + target_text[pos:]
+    for pos, add in sorted(insertions, key=lambda x: x[0], reverse=True):
+        target_text = target_text[:pos] + add + target_text[pos:]
 
-    if missing:
-        target_text = target_text.rstrip() + " " + "".join(missing)
+    unmatched.extend(pending_citation_only)
+    if unmatched:
+        target_text = target_text.rstrip() + " " + "".join(unmatched)
     return target_text
 
 

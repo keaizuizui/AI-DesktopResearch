@@ -9,6 +9,7 @@ import re
 from typing import Dict, Iterable, List, Optional
 
 _CITATION_RE = re.compile(r"\[(\d+)\]")
+_UNRESOLVED_CITATION_RE = re.compile(r"\[\?\]")
 _NUMBER_SENTENCE_RE = re.compile(r"\d")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;\n])")
 
@@ -84,6 +85,7 @@ def citation_audit(chapters: Optional[Iterable], materials: Optional[Iterable],
 
     invalid_indices: List[int] = []
     empty_url_indices: List[int] = []
+    unresolved_count = len(_UNRESOLVED_CITATION_RE.findall(full_text))
     used_numbers = sorted(set(cited_numbers))
     for n in used_numbers:
         if n not in mapping:
@@ -97,6 +99,7 @@ def citation_audit(chapters: Optional[Iterable], materials: Optional[Iterable],
         per_chapter.append({
             "index": idx,
             "citation_count": len(nums),
+            "unresolved_count": len(_UNRESOLVED_CITATION_RE.findall(chapter)),
             "unique_numbers": sorted(set(nums)),
             "invalid_numbers": sorted({n for n in nums if n not in mapping}),
             "empty_url_numbers": sorted({n for n in nums if n in mapping and not mapping[n].get("url")}),
@@ -115,9 +118,11 @@ def citation_audit(chapters: Optional[Iterable], materials: Optional[Iterable],
             cited_numeric_sentences += 1
     coverage = round(cited_numeric_sentences / numeric_sentences, 2) if numeric_sentences else 1.0
 
-    ok = (not invalid_indices and not empty_url_indices
+    ok = (not invalid_indices and not empty_url_indices and not unresolved_count
           and coverage >= float(min_numeric_coverage or 0.0))
     summary_parts = []
+    if unresolved_count:
+        summary_parts.append(f"未解决引用 [?] {unresolved_count} 处")
     if invalid_indices:
         summary_parts.append(f"越界引用 {len(invalid_indices)} 个：{invalid_indices[:8]}")
     if empty_url_indices:
@@ -129,6 +134,7 @@ def citation_audit(chapters: Optional[Iterable], materials: Optional[Iterable],
     return {
         "ok": ok,
         "citation_count": len(citations),
+        "unresolved_count": unresolved_count,
         "unique_numbers": used_numbers,
         "invalid_indices": sorted(invalid_indices),
         "empty_url_indices": sorted(empty_url_indices),
