@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xiaozui-research"
-version = "1.2.3"
+version = "1.2.4"
 description = "小醉桌面研究：受控的单人桌面调研流水线"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -59,6 +59,9 @@ xiaozui-research = "cli:main"
 [tool.setuptools]
 # 桌面 CLI 以顶层模块 cli.py 暴露；中文源码目录映射为 research_tool。
 # 显式列出包，避免依赖 调研工具/eval 是否有 __init__.py。
+# 不使用 include-package-data 的旧 SOURCES 清单，防止历史缓存把被忽略的
+# research_config.json 重新带进 wheel；非 Python 资源由下方 package-data 白名单提供。
+include-package-data = false
 py-modules = ["cli"]
 packages = [
     "research_tool",
@@ -119,7 +122,9 @@ xiaozui_eval = "eval"
 gpt_researcher = "third_party/gpt_researcher/gpt_researcher"
 
 [tool.setuptools.package-data]
-research_tool = ["*.json"]
+# 只打包明确公开的示例配置；禁止通配符把被 .gitignore 忽略的
+# research_config.json（可能含加密 API Key 和本机路径）带入 wheel。
+research_tool = ["research_config.example.json"]
 "shared.search" = ["*.json"]
 xiaozui_eval = ["questions.json"]
 gpt_researcher = ["vendor_manifest.json", "LICENSE"]

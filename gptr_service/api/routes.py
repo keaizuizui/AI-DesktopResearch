@@ -128,7 +128,7 @@ class TaskStatusResponse(BaseModel):
 class ServiceStatusResponse(BaseModel):
     """服务状态响应"""
     status: str
-    version: str = "1.2.3"
+    version: str = "1.2.4"
     uptime: float
     tasks: dict
     config: dict

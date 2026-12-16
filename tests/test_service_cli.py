@@ -456,7 +456,9 @@ def test_wheel_config_and_runtime_dependencies_include_research_pipeline():
     assert "shared.search" in packages
     assert "xiaozui_eval" in packages
     package_data = project["tool"]["setuptools"]["package-data"]
-    assert "*.json" in package_data["research_tool"]
+    assert "research_config.example.json" in package_data["research_tool"]
+    assert "*.json" not in package_data["research_tool"]
+    assert project["tool"]["setuptools"]["include-package-data"] is False
     assert "*.json" in package_data["shared.search"]
     assert "questions.json" in package_data["xiaozui_eval"]
 

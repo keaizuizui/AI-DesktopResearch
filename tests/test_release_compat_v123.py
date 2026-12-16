@@ -53,6 +53,18 @@ def test_vendor_hash_accepts_lf_and_crlf_without_ignoring_content_changes(
         raise AssertionError("正文发生变化后，来源清单校验必须失败")
 
 
+def test_research_tool_package_data_never_includes_real_local_config():
+    import tomllib
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    patterns = project["tool"]["setuptools"]["package-data"]["research_tool"]
+    assert "research_config.example.json" in patterns
+    assert "research_config.json" not in patterns
+    assert "*.json" not in patterns
+    assert not any("research_config*" in pattern and "example" not in pattern
+                   for pattern in patterns)
+
+
 def test_current_vendor_manifest_matches_checkout_after_line_ending_normalization():
     from gptr_service.core.vendor_guard import verify_vendor_files
 
