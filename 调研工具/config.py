@@ -754,6 +754,29 @@ class LLMClient:
     def available(self) -> bool:
         return self._client is not None
 
+    @staticmethod
+    def _usage_value(usage, name):
+        """兼容 OpenAI SDK usage 对象及旧版仅含 total_tokens 的响应。"""
+        if usage is None:
+            return None
+        return getattr(usage, name, None)
+
+    @classmethod
+    def _usage_details_value(cls, usage, detail_name, name):
+        details = cls._usage_value(usage, detail_name)
+        return cls._usage_value(details, name)
+
+    @staticmethod
+    def _emit_call_event(fields):
+        # 只输出标量元数据；禁止把 messages、响应正文或异常正文放入事件。
+        try:
+            logger.info("[LLMCall] %s", json.dumps(
+                fields, ensure_ascii=False, separators=(",", ":"), default=str,
+            ))
+        except Exception:
+            # 观测不能影响原有模型调用与错误传播。
+            logger.debug("[LLMCall] 事件序列化失败", exc_info=True)
+
     def chat(
         self,
         messages: List[Dict[str, str]],
@@ -763,6 +786,11 @@ class LLMClient:
         json_mode: bool = False,
         timeout: int = 120,
         system: Optional[str] = None,
+        role: str = "direct",
+        model_role: Optional[str] = None,
+        route: Optional[str] = None,
+        chapter_index: Optional[int] = None,
+        chunk_index: Optional[int] = None,
     ) -> str:
         if not self.available:
             raise RuntimeError("大模型 API Key 未配置")
@@ -791,19 +819,47 @@ class LLMClient:
         }
         use_json_mode = json_mode and self.cfg.get("json_mode_available", True)
         for attempt in range(3):
+            attempt_started = time.perf_counter()
+            base_event = {
+                "event": "llm_call",
+                "role": role,
+                "model_role": model_role or role,
+                "route": route,
+                "model": m,
+                "attempt": attempt + 1,
+                "max_attempts": 3,
+                "chapter_index": chapter_index,
+                "chunk_index": chunk_index,
+            }
             try:
                 if use_json_mode and attempt == 0:
                     kwargs["response_format"] = {"type": "json_object"}
                 elif "response_format" in kwargs:
                     del kwargs["response_format"]
                 resp = self._client.chat.completions.create(**kwargs)
-                result = resp.choices[0].message.content or ""
-                # token 统计回调
-                if self._token_callback and hasattr(resp, 'usage') and resp.usage:
+                choice = resp.choices[0]
+                result = choice.message.content or ""
+                usage = getattr(resp, "usage", None)
+                total_tokens = self._usage_value(usage, "total_tokens")
+                # token 统计回调保持原有单整数签名
+                if self._token_callback and total_tokens is not None:
                     try:
-                        self._token_callback(resp.usage.total_tokens)
+                        self._token_callback(total_tokens)
                     except Exception:
                         pass
+                self._emit_call_event({
+                    **base_event,
+                    "status": "success",
+                    "elapsed_ms": int((time.perf_counter() - attempt_started) * 1000),
+                    "finish_reason": getattr(choice, "finish_reason", None),
+                    "input_tokens": self._usage_value(usage, "prompt_tokens"),
+                    "output_tokens": self._usage_value(usage, "completion_tokens"),
+                    "reasoning_tokens": self._usage_details_value(
+                        usage, "completion_tokens_details", "reasoning_tokens"),
+                    "total_tokens": total_tokens,
+                    "raw_output_chars": len(result),
+                    "error_type": None,
+                })
                 # Prompt 缓存统计（每 50 次调用输出一次）
                 stats = self._prompt_builder.get_stats()
                 if stats["total_builds"] > 0 and stats["total_builds"] % 50 == 0:
@@ -811,11 +867,27 @@ class LLMClient:
                 return result
             except Exception as e:
                 err_msg = str(e)
+                error_type = type(e).__name__
+                self._emit_call_event({
+                    **base_event,
+                    "status": "retry" if attempt < 2 else "final_failure",
+                    "elapsed_ms": int((time.perf_counter() - attempt_started) * 1000),
+                    "finish_reason": None,
+                    "input_tokens": None,
+                    "output_tokens": None,
+                    "reasoning_tokens": None,
+                    "total_tokens": None,
+                    "raw_output_chars": None,
+                    "error_type": error_type,
+                })
                 if "response_format" in err_msg.lower() or "json_object" in err_msg.lower():
-                    logger.warning(f"[API] response_format 不支持，降级重试")
+                    logger.warning("[API] response_format 不支持，降级重试")
                     use_json_mode = False
                 else:
-                    logger.warning(f"[API错误] {e} (attempt {attempt+1}/3)")
+                    logger.warning(
+                        "[API错误] type=%s (attempt %s/3)",
+                        error_type, attempt + 1,
+                    )
                 if attempt < 2:
                     time.sleep(2 ** attempt)
         raise RuntimeError("大模型 API 连续失败")

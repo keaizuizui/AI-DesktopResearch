@@ -6,6 +6,8 @@
 """
 
 import os, sys, re, json, time, asyncio, logging, threading, inspect
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Optional, Tuple, Set
 from dataclasses import dataclass, field
@@ -70,6 +72,22 @@ from shared.search.models import CLAIM_SELF_PUBLISHED
 # ============================================================
 # 全局上下文管理
 # ============================================================
+
+# 仅用于 LLM 日志归因；使用 ContextVar 避免并发章节共享 self 状态。
+_current_chapter_index: ContextVar[Optional[int]] = ContextVar(
+    "llm_call_chapter_index", default=None,
+)
+
+
+@contextmanager
+def chapter_call_index(index: int):
+    """在章节处理作用域内为所有 _agent_call 提供 1-based 章节号。"""
+    token = _current_chapter_index.set(index)
+    try:
+        yield
+    finally:
+        _current_chapter_index.reset(token)
+
 
 class GlobalContext:
     """跨章节上下文——防止前后矛盾、重复啰嗦
@@ -583,6 +601,14 @@ class FusionResearchBot:
             "backtester": self.llm.factcheck,  # backtester fallback到factcheck
             "reviewer": self.llm.editor,       # reviewer fallback到editor
         }
+
+        # 仅作为日志元数据传入，LLMClient 不会把它们发给模型；保留调用方
+        # 显式传入的同名字段，避免覆盖特殊调用的归因。
+        kwargs.setdefault("role", role)
+        kwargs.setdefault("model_role", model_role)
+        kwargs.setdefault("route", getattr(self, "route", None))
+        kwargs.setdefault("chapter_index", _current_chapter_index.get())
+        kwargs.setdefault("chunk_index", None)
 
         method = method_map.get(model_role)
         if method:
@@ -3179,7 +3205,8 @@ class FusionResearchBot:
         # 重试时 chapters_md 可能已有部分内容，先清空，已落盘章节由 existing 复用
         self.chapters_md = []
         for i, ch in enumerate(chapters):
-            _, d = _w1(i, ch)
+            with chapter_call_index(i + 1):
+                _, d = _w1(i, ch)
             self.chapters_md.append(d)
 
         if not self.chapters_md or not any(c.strip() for c in self.chapters_md):
@@ -4184,7 +4211,8 @@ class FusionResearchBot:
 {chunk}"""
                 try:
                     edited = self._agent_call(
-                        "editor", [{"role": "user", "content": prompt}], max_tokens=4000)
+                        "editor", [{"role": "user", "content": prompt}], max_tokens=4000,
+                        chunk_index=chunk_idx)
                     edited_chunks.append(edited)
                 except Exception as e:
                     raise RuntimeError(f"EditorAgent 第{chunk_idx}片统稿失败: {e}") from e
@@ -4235,7 +4263,9 @@ class FusionResearchBot:
 【本章内容】
 {ch}"""
             try:
-                out = self._agent_call("editor", [{"role": "user", "content": prompt}], max_tokens=4000).strip()
+                out = self._agent_call(
+                    "editor", [{"role": "user", "content": prompt}], max_tokens=4000,
+                    chapter_index=i + 1).strip()
             except Exception as e:
                 failures += 1
                 reviewed.append(ch)
