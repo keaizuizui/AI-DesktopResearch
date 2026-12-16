@@ -36,7 +36,7 @@ from task_state import StageFailed, list_unfinished_tasks
 class ResearchGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("小醉桌面研究 v1.0")
+        self.root.title("小醉桌面研究 v1.2.3")
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
         win_w = min(1450, max(1000, screen_w - 40))
@@ -1225,24 +1225,49 @@ class ResearchGUI:
         self.final_report_path = path
         self._safe_ui(self._show_final)
 
+    def _delivery_warning_summary(self) -> str:
+        """生成真实的交付质量摘要；文件生成成功不等于门禁通过。"""
+        bot = getattr(self, "bot", None)
+        if not bot:
+            return ""
+        warnings = []
+        gate = getattr(bot, "_last_gate_result", None)
+        if gate is not None and getattr(gate, "passed", True) is False:
+            summary = getattr(gate, "summary", "") or "质量门禁未通过"
+            warnings.append(summary)
+        notes = getattr(bot, "_coverage_notes", None) or []
+        ai_chapters = sum(
+            1 for text in (getattr(bot, "chapters_md", None) or [])
+            if "【AI训练知识】" in (text or "")
+        )
+        if ai_chapters:
+            warnings.append(f"{ai_chapters} 章包含 AI 训练知识补写")
+        citation_notes = [str(n) for n in notes if "引用" in str(n) and "无法可靠归位" in str(n)]
+        if citation_notes:
+            warnings.append(f"{len(citation_notes)} 章存在引用未归位，详见报告提示与日志")
+        return "；".join(warnings)
+
     def _show_final(self):
-        self.report_info.config(text=f"报告已生成\n\n路径：\n{self.final_report_path}")
+        warning_summary = self._delivery_warning_summary()
+        title = "报告已生成（有质量警告）" if warning_summary else "报告已生成"
+        self.report_info.config(text=f"{title}\n\n路径：\n{self.final_report_path}")
         self.notebook.select(self.report_tab)
-        self.status_label.config(text="全部完成")
+        self.status_label.config(text=title)
         self.progress.stop()
-        
+        quality_msg = f"\n\n质量提示：{warning_summary}" if warning_summary else ""
+
         # 显示缓存统计（本地端调试用）
         try:
             if hasattr(self, 'bot') and self.bot and hasattr(self.bot, 'searcher'):
                 cache_stats = self.bot.searcher.cache.get_stats()
                 if cache_stats and cache_stats.get("enabled") and cache_stats.get("session_hits", 0) > 0:
                     cache_msg = f"\n\n缓存统计：\n命中率: {cache_stats['hit_rate']}\n节省费用: {cache_stats['estimated_savings']}\n缓存条目: {cache_stats['cached_items']}条"
-                    messagebox.showinfo("完成", f"报告已生成！\n\n{self.final_report_path}{cache_msg}")
+                    messagebox.showinfo("完成", f"{title}！\n\n{self.final_report_path}{quality_msg}{cache_msg}")
                     return
         except (ValueError, TypeError):
             pass
-        
-        messagebox.showinfo("完成", f"报告已生成！\n\n{self.final_report_path}")
+
+        messagebox.showinfo("完成", f"{title}！\n\n{self.final_report_path}{quality_msg}")
 
     def open_report_dir(self):
         if self.final_report_path and os.path.exists(self.final_report_path):

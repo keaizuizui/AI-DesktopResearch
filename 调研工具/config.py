@@ -427,8 +427,8 @@ def get_merged_domain_priority(cfg: dict = None) -> dict:
 DEFAULT_CONFIG = {
     "llm_api_key": "",
     "llm_base_url": "https://api.deepseek.com/v1",
-    "plan_model": "deepseek-v4-flash",
-    "write_model": "deepseek-v4-flash",
+    "plan_model": "deepseek-flash",
+    "write_model": "deepseek-flash",
     "search_api_key": "",
     "search_api_endpoint": "https://api.deepseek.com/v1/tools/search",
     "search_provider": "deepseek",
@@ -766,7 +766,7 @@ class LLMClient:
     ) -> str:
         if not self.available:
             raise RuntimeError("大模型 API Key 未配置")
-        m = model or self.cfg.get("write_model", "deepseek-v4-flash")
+        m = model or self.cfg.get("write_model", "deepseek-flash")
         temp = temperature if temperature is not None else self.cfg.get("temperature_write", 0.7)
         # 复制消息字典，避免改写调用方传入的首条 system 消息
         msgs = [dict(m) for m in messages]
@@ -826,7 +826,7 @@ class LLMClient:
         self._prompt_builder.build(system, {"user": str(messages)})
         return self.chat(
             messages,
-            model=self.cfg.get("plan_model", "deepseek-v4-flash"),
+            model=self.cfg.get("plan_model", "deepseek-flash"),
             temperature=kwargs.pop("temperature", self.cfg.get("temperature_plan", 0.7)),
             system=system,
             **kwargs
@@ -837,7 +837,7 @@ class LLMClient:
         self._prompt_builder.build(system, {"user": str(messages)})
         return self.chat(
             messages,
-            model=self.cfg.get("plan_model", "deepseek-v4-flash"),
+            model=self.cfg.get("plan_model", "deepseek-flash"),
             temperature=kwargs.pop("temperature", 0.7),
             system=system,
             **kwargs
@@ -849,7 +849,7 @@ class LLMClient:
         self._prompt_builder.build(system, {"user": str(messages)})
         return self.chat(
             messages,
-            model=self.cfg.get("write_model", "deepseek-v4-flash"),
+            model=self.cfg.get("write_model", "deepseek-flash"),
             temperature=kwargs.pop("temperature", self.cfg.get("temperature_write", 0.7)),
             system=system,
             **kwargs
@@ -860,7 +860,7 @@ class LLMClient:
         self._prompt_builder.build(system, {"user": str(messages)})
         return self.chat(
             messages,
-            model=self.cfg.get("plan_model", "deepseek-v4-flash"),
+            model=self.cfg.get("plan_model", "deepseek-flash"),
             temperature=kwargs.pop("temperature", 0.3),
             system=system,
             **kwargs
@@ -871,7 +871,7 @@ class LLMClient:
         self._prompt_builder.build(system, {"user": str(messages)})
         return self.chat(
             messages,
-            model=self.cfg.get("plan_model", "deepseek-v4-flash"),
+            model=self.cfg.get("plan_model", "deepseek-flash"),
             temperature=kwargs.pop("temperature", 0.5),
             system=system,
             **kwargs

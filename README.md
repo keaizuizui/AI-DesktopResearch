@@ -1,4 +1,4 @@
-# 小醉桌面研究 v1.2.2
+# 小醉桌面研究 v1.2.3
 
 > 让AI成为代码的粘合剂，一条受控的工程流水线：人负责需求，AI负责提问、规划、写作和复核，代码负责边界、预算、证据和交付。
 
@@ -6,7 +6,7 @@
 
 只需要输入需求，确定调研规划页码数量，该软件就会完成澄清反问、调研规划、多轮搜索、素材评估、章节扩写、缺口补搜、质量复核，最后生成带来源附录的 Word 报告、Excel 数据附录、图表和精炼版。
 
-**【请注意】** 在本项目当前开放阶段，更推荐使用 `deepseek-v4-flash` + DeepSeek 搜索 API 接口；未来如产生更好的 AI 模型和接口，推荐用户自行改造。
+**【请注意】** 在本项目当前开放阶段，更推荐使用 `deepseek-flash` + DeepSeek 搜索 API 接口；未来如产生更好的 AI 模型和接口，推荐用户自行改造。
 
 ![主界面](docs/assets/gui-main.png)
 
@@ -193,8 +193,8 @@ notepad 调研工具\research_config.json
 {
   "llm_api_key": "sk-你的-deepseek-key",
   "llm_base_url": "https://api.deepseek.com/v1",
-  "plan_model": "deepseek-v4-flash",
-  "write_model": "deepseek-v4-flash",
+  "plan_model": "deepseek-flash",
+  "write_model": "deepseek-flash",
   "output_dir": "output"
 }
 ```
@@ -205,7 +205,7 @@ notepad 调研工具\research_config.json
 |---|---|---|
 | `llm_api_key` | 是 | DeepSeek Key；GUI 保存后加密写入 `research_config.json`，也可用 `OPENAI_API_KEY` 注入 |
 | `llm_base_url` | 是 | 默认 DeepSeek；兼容 OpenAI 协议的服务可替换 |
-| `plan_model` / `write_model` | 是 | 规划与写作模型；默认 `deepseek-v4-flash`，可换成账号可用模型 |
+| `plan_model` / `write_model` | 是 | 规划与写作模型；默认 `deepseek-flash`，可换成账号可用模型 |
 | `search_api_key` | 否 | 桌面侧 DeepSeek 搜索 Key；留空时由桌面端复用 `llm_api_key`。独立部署的 GPTR 服务默认不做这一隐式回退，需显式配置 `DEEPSEEK_API_KEY`，或设置 `GPTR_DEEPSEEK_FALLBACK_TO_LLM=1` |
 | `search_api_endpoint` | 否 | 默认 `https://api.deepseek.com/v1/tools/search` |
 | `output_dir` | 否 | 报告、图表、Excel 输出目录，默认 `output` |
@@ -427,7 +427,9 @@ python test_engine.py --quick
 python -m unittest test_audit_fixes -v   # 在 调研工具/ 目录内运行
 ```
 
-新增的 `tests/` 覆盖预算、恢复、素材身份、引用归因、缓存、输入防护、GPTR 服务和 CLI。v1.2.2 的离线回归为 **364 项通过**，另通过历史引擎、22 项综合回归、11 项守卫和 14 项审计自测。默认使用 mock/临时状态，不调用真实 API、不启动 Ollama、不访问网络。完整真实端到端调研需要配置 Key 与本机服务；`test_broad_research.py` 是手动实时脚本，不属于默认离线测试。
+新增的 `tests/` 覆盖预算、恢复、素材身份、引用归因、缓存、输入防护、GPTR 服务、CLI、章节有效性、查询守卫和浏览器工作线程。v1.2.3 的 Windows 离线回归为 **559 项通过、4 项跳过**；跳过项仅因当前账户没有创建 Windows 符号链接的权限，具备权限的环境会执行对应安全断言。另通过历史引擎、22 项综合回归、11 项守卫和 14 项审计自测。默认使用 mock/临时状态，不调用真实 API、不启动 Ollama、不访问网络。完整真实端到端调研需要配置 Key 与本机服务；`test_broad_research.py` 是手动实时脚本，不属于默认离线测试。
+
+v1.2.3 已用真实 GUI 任务的素材副本完成写作/恢复复测：坏章不再进入最终报告，引用不再集中堆积，GUI 正确显示质量警告，精炼版正常生成。该次复测的确定性门禁仍未通过，说明“结构完整”和“来源支持率达标”是两件事；关键数据仍需人工复核。
 
 评测脚手架与单元测试分开：题库、指标口径和运行方式见 [eval/README.md](eval/README.md)。默认先跑 2–3 题验证链路，不承诺开箱即跑完 20 题。
 
@@ -439,7 +441,9 @@ python -m unittest test_audit_fixes -v   # 在 调研工具/ 目录内运行
 - 不保证所有数据都能被公开来源验证；报告会标注数据受限和未知缺口。
 - 本地 embedding 是可选增强；关闭或不可用时按词面相关性筛选，检索覆盖不变，语义排序质量下降。
 - 某章两次补搜仍无素材时，默认用 AI 训练知识补写该章，并在标题标注【AI训练知识】；可在配置中关闭（`enable_ai_knowledge_fallback`）。关闭后日志会提示，可在【控制面修改】输入关键词（逗号分隔）后点【补搜本章】重试。
-- 质量评分是工程自检，不是事实仲裁。
+- 质量评分是工程自检，不是事实仲裁；质量门禁失败或存在 AI 补章、引用未归位时，GUI 会显示“报告已生成（有质量警告）”，文件生成成功不等于门禁通过。
+- 章节有效性检查会拦截空稿、模型索要原文的元回复、明显截断、表格残缺和连续引用堆积；无法可靠归位的引用不会再集中追加到章末。严重坏章会使写作阶段失败并保留现场，可从失败阶段重试，不会作为已完成正文复用。
+- 计划书仍可展示核心追问、调研方向和用户回答，便于确认与修改；这些执行信息不会作为独立章节进入最终报告。
 - 页数是写作预算，不是 A4 渲染页数：正文按约 600 字/页估算，精炼版按约 800 字/页估算，Word 实际排版页数会随字体、表格和图表变化。
 - 超深度模式已接入统一质量阶段，但不经过常规的 `outline_confirm` 等交互阶段，章节结构约束弱于常规模式；【AI训练知识】章节不计入无来源声明。
 

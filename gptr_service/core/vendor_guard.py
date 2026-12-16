@@ -131,8 +131,17 @@ def verify_vendor_files(package_dir: Optional[Path] = None) -> dict:
         if not path.is_file():
             mismatched.append((relative, "missing"))
             continue
-        actual = hashlib.sha256(path.read_bytes()).hexdigest()
-        if actual != expected_hash:
+        raw = path.read_bytes()
+        actual = hashlib.sha256(raw).hexdigest()
+        # Git autocrlf 会按平台切换工作区换行；换行差异不代表补丁内容变化。
+        # 原始哈希和统一 LF 后哈希任一匹配即可，正文改动仍会失败。
+        lf_bytes = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        candidates = {
+            actual,
+            hashlib.sha256(lf_bytes).hexdigest(),
+            hashlib.sha256(lf_bytes.replace(b"\n", b"\r\n")).hexdigest(),
+        }
+        if expected_hash not in candidates:
             mismatched.append((relative, actual))
 
     actual_py_files = {

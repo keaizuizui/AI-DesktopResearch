@@ -6,10 +6,10 @@
 """
 
 import os
-import re, time, asyncio, json, atexit, threading
+import re, time, asyncio, json, atexit, threading, unicodedata
 from typing import List, Dict, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict
+from dataclasses import dataclass
 
 import requests
 
@@ -70,7 +70,16 @@ class DeepSeekAdapter(BaseSearchAdapter):
         )
 
     def search(self, query: str, max_results: int = 5) -> List[SearchResult]:
-        results = self._adapter.search(query, max_results)
+        # 适配器是直连路径的最后一道查询闸门；托管 SearchManager 可注入
+        # 带年份上下文的清理器。拒绝时不发起 HTTP，也不抛断主流程。
+        sanitizer = getattr(self, "query_sanitizer", None)
+        result = (sanitizer(query) if callable(sanitizer)
+                  else sanitize_search_query(query))
+        if not result.valid:
+            logger.info("[查询守卫拒绝] DeepSeekAdapter reason=%s query=%r",
+                        result.reason, (query or "")[:160])
+            return []
+        results = self._adapter.search(result.query, max_results)
         return [_shared_to_search_result(r) for r in results]
 
 
@@ -477,7 +486,9 @@ def _build_enriched_query(refined_task: str, plan_text: str) -> str:
         return re.sub(r'^\*+|\*+$', '', head).strip()[:16]
 
     # 任务主体取第一段，只切掉已知的补充段落标记，避免误伤【调研主题】这类主体
+    refined_task = re.sub(r'【\s*时间锚定[^】]*】', '', refined_task or "")
     task_brief = re.split(r'【\s*(?:用户补充信息|澄清问题自动回答|建议调研方向|核心追问)', refined_task, maxsplit=1)[0].strip()
+    task_brief = re.sub(r"\s+", " ", task_brief).strip()
     task_brief = (task_brief or refined_task)[:120].rstrip('。；;，,')
     parts = [task_brief] if task_brief else []
     # 优先取“方向X”标题行，避免把方向下的解释段当成关键词
@@ -566,10 +577,12 @@ def _repair_mojibake(text: str) -> str:
 
 class GPTRResearcherAdapter:
     def __init__(self, cfg: dict, llm: LLMClient, gptr_retriever: str = "deepseek",
-                 budget=None, reserve_search=None, execute_reserved_search=None):
+                 budget=None, reserve_search=None, execute_reserved_search=None,
+                 sanitize_query=None):
         self.cfg = cfg
         self.llm = llm
         self.gptr_retriever = gptr_retriever  # 动态 retriever
+        self.query_sanitizer = sanitize_query
         # 仅约束 GPTR 失败后的 DeepSeek 直连回退；HTTP 主研究内部查询数不可知。
         self.budget = budget
         # 主 SearchManager 的统一预留/执行入口；直接独立使用时保留 budget 兼容路径。
@@ -610,6 +623,16 @@ class GPTRResearcherAdapter:
             f"[GPTR Service] {reason}（{self._gptr_base_url}），已熔断，"
             f"{_GPTR_COOLDOWN_SECONDS // 60} 分钟内不再尝试"
         )
+
+    def _sanitize_external_query(self, query: str) -> str:
+        """GPTR HTTP 与回退查询共用的最后文本闸门；无效时抛 ValueError。"""
+        sanitizer = self.query_sanitizer or sanitize_search_query
+        result = sanitizer(query)
+        if not result.valid:
+            logger.info("[查询守卫拒绝] GPTR reason=%s query=%r",
+                        result.reason, (query or "")[:160])
+            raise ValueError(f"query_guard: {result.reason}")
+        return result.query
 
     def _is_duplicate_query(self, query: str) -> bool:
         if self.query_deduplicator is None:
@@ -717,9 +740,9 @@ class GPTRResearcherAdapter:
     def _gptr_request_config(self) -> dict:
         """构造任务配置；独立搜索 Key 只在显式配置时覆盖服务端凭据。"""
         config = {
-            "smart_model": self.cfg.get("plan_model", "deepseek-v4-flash"),
-            "fast_model": self.cfg.get("write_model", "deepseek-v4-flash"),
-            "strategic_model": self.cfg.get("plan_model", "deepseek-v4-flash"),
+            "smart_model": self.cfg.get("plan_model", "deepseek-flash"),
+            "fast_model": self.cfg.get("write_model", "deepseek-flash"),
+            "strategic_model": self.cfg.get("plan_model", "deepseek-flash"),
             "llm_api_key": self.cfg.get("llm_api_key", ""),
             "llm_base_url": self.cfg.get("llm_base_url", ""),
             "language": self.cfg.get("language", "chinese"),
@@ -734,6 +757,7 @@ class GPTRResearcherAdapter:
     async def _research_round(self, query: str) -> str:
         """通过 GPT-Researcher Service 执行研究（HTTP调用）。
         配置直接透传cfg，避免重复组装。"""
+        query = self._sanitize_external_query(query)
         try:
             try:
                 client = self._get_gptr_client()
@@ -822,6 +846,10 @@ class GPTRResearcherAdapter:
             self.cfg.get("search_api_endpoint", ""),
         )
         for q in queries:
+            try:
+                q = self._sanitize_external_query(q)
+            except ValueError:
+                continue
             if managed_fallback:
                 if self._is_duplicate_query(q):
                     logger.info("[DeepSeek回退] 重复查询跳过: %s", q[:80])
@@ -943,7 +971,7 @@ class GPTRResearcherAdapter:
             for q in sub_queries:
                 try:
                     tid = await client.submit_async(
-                        query=q[:400],
+                        query=self._sanitize_external_query(q)[:400],
                         report_type=self.cfg.get("report_type", "research_report"),
                         tone=self.cfg.get("report_tone", "Objective"),
                         config=self._gptr_request_config(),
@@ -1107,6 +1135,203 @@ def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str
     return cleaned[:30]
 
 
+# ─── 搜索入口查询守卫 ───────────────────────────────────────────────
+# 只做确定性的文本清理/拒绝，不调用模型，也不改写研究主题。查询身份、
+# 缓存键、预算预留和实际适配器必须使用同一个清理结果。
+QUERY_MAX_CHARS = 400
+
+_QUERY_PROMPT_PATTERNS = [
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"忽略(?:以上|之前|先前).{0,16}(?:指令|提示|规则)|"
+        r"系统提示词|system\s+prompt|developer\s+message|"
+        r"ignore\s+(?:all\s+)?previous\s+instructions",
+        r"只(?:输出|返回|给出|列出).{0,36}(?:JSON|数组|查询|结果|列表|代码)|"
+        r"不要(?:解释|说明|添加解释|输出其他)|无需解释",
+        r"输出格式为|返回格式为|标准格式\s*[:：]|【输出要求】|"
+        r'"query"\s*:|\bquery\s*字段|查询数组|搜索词数组',
+        r"根据(?:以下|上述|下列).{0,100}(?:生成|输出|撰写|列出)."
+        r"{0,60}(?:查询|搜索|JSON|内容|报告)",
+        r"待删除项|删除项清单|逐条标注|"
+        r"原文片段\s*[-—–]\s*类型\s*[-—–]\s*处理动作",
+        r"(?:检索|搜索|查找)(?:该|本)主题|查询式\s*[:：]|检索式\s*[:：]",
+        r"此处填写|请填写|待填写|占位符|placeholder|\bTODO\b|\bTBD\b|"
+        r"<(?:主题词|关键词|行业名称|城市名称|query|topic|keyword)[^>]*>|"
+        r"\{(?:主题词|关键词|行业名称|城市名称|query|topic|keyword)\}",
+    )
+]
+
+# 这些是用户对报告口径/章节安排的回答，不是检索主题。只删除明确短语，
+# 不删除“全国”“区域”“比较”等可能具有独立检索意义的词。
+_QUERY_ORAL_FRAGMENT_PATTERNS = [
+    re.compile(pattern)
+    for pattern in (
+        r"全国口径",
+        r"区域(?:仅|只)(?:时|作|做|需|要|简要|简单)?",
+        r"(?:简要|简单|粗略)(?:比较|对比|分析)",
+        r"(?:不|无需|不用|不需要|不要|无须)"
+        r"(?:单独|另|另行)?"
+        r"(?:拆(?:分)?|成|设(?:立)?|列(?:出)?)"
+        r"(?:为|成)?"
+        r"(?:单独)?"
+        r"(?:章节|章|小节)",
+    )
+]
+
+_QUERY_YEAR_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
+_QUERY_YEAR_METRIC_RE = re.compile(
+    r"市场规模|规模|增速|增长率|同比增长|份额|市场占比|占有率|排名|排行榜|前十"
+)
+_QUERY_YEAR_EXEMPT_RE = re.compile(
+    r"最新|最近|当前|目前|今年|近\s*\d+\s*年|未来|预测|预计|展望|"
+    r"规划|目标|路线图|对比|比较|相较|相比|同比|环比|复合增长|CAGR",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class QuerySanitizeResult:
+    query: str
+    valid: bool = True
+    reason: str = ""
+    changed: bool = False
+    original: str = ""
+    target_year: Optional[int] = None
+
+
+def _coerce_research_year(value) -> Optional[int]:
+    try:
+        year = int(value)
+    except (TypeError, ValueError):
+        return None
+    return year if 2000 <= year <= 2100 else None
+
+
+def extract_research_year(text: str) -> Optional[int]:
+    """从任务说明中提取核心研究年份；显式研究动作优先于截止/当前日期。"""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    normalized = unicodedata.normalize("NFKC", text)
+    explicit_patterns = (
+        r"(?:题目|任务|主题|调研|研究|分析|评估|测算|报告)"
+        r"[^。；;\n]{0,24}?(20\d{2})\s*年",
+        r"(?:目标|核心|基准|报告|数据|统计|分析)?\s*年份"
+        r"\s*[:：为是]?\s*(20\d{2})",
+        r"(20\d{2})\s*年\s*(?:度)?"
+        r"(?:市场|行业|报告|数据|分析|研究|规模|增速|份额)",
+    )
+    for pattern in explicit_patterns:
+        match = re.search(pattern, normalized)
+        if match:
+            year = _coerce_research_year(match.group(1))
+            if year is not None:
+                return year
+
+    # 无显式线索时取第一个不像“当前日期/截止时间”的年份，避免把运行日
+    # 当成研究基准年；仍无法判断则返回 None，由调用方保持原查询不变。
+    for match in _QUERY_YEAR_RE.finditer(normalized):
+        prefix = normalized[max(0, match.start() - 12):match.start()]
+        if re.search(r"当前|今天|今日|日期|截止|截至|生成时间", prefix):
+            continue
+        year = _coerce_research_year(match.group(1))
+        if year is not None:
+            return year
+    return None
+
+
+def sanitize_search_query(
+    query: str,
+    *,
+    target_year: Optional[int] = None,
+    current_year: Optional[int] = None,
+    year_drift_action: str = "correct",
+    allowed_years=None,
+) -> QuerySanitizeResult:
+    """清理并校验一条即将外发的搜索查询。
+
+    - 提示词/示例/占位符、多段说明和超长文本直接拒绝；
+    - 明确的用户口语/章节指令从查询中剥离；
+    - ``target_year`` 为空时绝不修改年份；设置后也只修正单一、无显式
+      时效/预测/比较语义且落在目标年之后近一年窗口的指标查询。
+    """
+    original = query if isinstance(query, str) else ""
+    target = _coerce_research_year(target_year)
+    if not isinstance(query, str):
+        return QuerySanitizeResult("", False, "not_text", original=original,
+                                    target_year=target)
+
+    text = query.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return QuerySanitizeResult("", False, "empty", original=original,
+                                    target_year=target)
+    if len(text) > QUERY_MAX_CHARS:
+        return QuerySanitizeResult("", False, "too_long", original=original,
+                                    target_year=target)
+    if any(ord(ch) < 32 and ch not in "\n\t" for ch in text):
+        return QuerySanitizeResult("", False, "control_char", original=original,
+                                    target_year=target)
+
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+    if len(lines) >= 2:
+        return QuerySanitizeResult("", False, "multiline_instruction",
+                                    original=original, target_year=target)
+
+    text = unicodedata.normalize("NFKC", text)
+    text = text.replace("\ufeff", "").replace("\u200b", "")
+    text = re.sub(r"\s+", " ", text).strip()
+
+    for pattern in _QUERY_PROMPT_PATTERNS:
+        if pattern.search(text):
+            return QuerySanitizeResult("", False, "prompt_or_placeholder",
+                                        original=original, target_year=target)
+
+    for pattern in _QUERY_ORAL_FRAGMENT_PATTERNS:
+        text = pattern.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s*[，,；;]{2,}\s*", "，", text)
+    text = text.strip(" \t，,；;。")
+
+    if len(text) < 2 or not re.search(r"[\w\u4e00-\u9fff]", text, re.UNICODE):
+        return QuerySanitizeResult("", False, "empty_after_clean",
+                                    original=original, target_year=target)
+
+    reason = "oral_fragments_stripped" if text != original else ""
+    current = _coerce_research_year(current_year or datetime.now().year)
+    action = str(year_drift_action or "correct").lower()
+    years = [int(y) for y in _QUERY_YEAR_RE.findall(text)]
+    explicit_years = set()
+    for value in (allowed_years or ()):
+        year_value = _coerce_research_year(value)
+        if year_value is not None:
+            explicit_years.add(year_value)
+
+    if (target and current and action in ("correct", "reject")
+            and len(years) == 1
+            and years[0] not in explicit_years
+            and _QUERY_YEAR_METRIC_RE.search(text)
+            and not _QUERY_YEAR_EXEMPT_RE.search(text)):
+        year = years[0]
+        # 只处理目标年之后、当前年及其后一年内的漂移；更早历史年和
+        # 更远的未来预测年保持原样，避免把“最新进展/2030展望”误改。
+        if target < year <= min(current + 1, target + 2):
+            if action == "reject":
+                return QuerySanitizeResult(
+                    "", False, "year_drift", original=original,
+                    target_year=target,
+                )
+            text = _QUERY_YEAR_RE.sub(str(target), text, count=1)
+            reason = "year_anchored"
+
+    return QuerySanitizeResult(
+        query=text,
+        valid=True,
+        reason=reason,
+        changed=text != original,
+        original=original,
+        target_year=target,
+    )
+
+
 class SearchManager:
     def __init__(self, cfg: dict, llm: LLMClient, cost_callback=None,
                  route: str = "deepseek_standard", budget=None, on_reserve=None):
@@ -1120,6 +1345,12 @@ class SearchManager:
         # 可选 ResearchState（或等价预算对象）；None 表示不限制，保持旧调用兼容。
         self.budget = budget
         self.on_reserve = on_reserve
+        # 默认 None：未接任务上下文时绝不自动改年份。主流程可在任务
+        # 确认后调用 set_research_context(refined_task/raw_task)。
+        self._target_year = _coerce_research_year(cfg.get("research_year"))
+        self._year_context_explicit = self._target_year is not None
+        self._allowed_query_years = set()
+        self.year_drift_action = str(cfg.get("year_drift_action", "correct"))
 
         # 路由配置
         self.route = route
@@ -1147,6 +1378,8 @@ class SearchManager:
             cfg.get("search_api_key", "") or cfg.get("llm_api_key", ""),
             cfg.get("search_api_endpoint", ""),
         ))
+        for adapter in self.adapters:
+            adapter.query_sanitizer = self.sanitize_query
 
         self.parallel_search = True
 
@@ -1156,6 +1389,7 @@ class SearchManager:
             cfg, llm, self.gptr_retriever, budget=budget,
             reserve_search=self.reserve_external_query,
             execute_reserved_search=self.search_reserved,
+            sanitize_query=self.sanitize_query,
         )
         self.gptr.query_deduplicator = self.should_skip
 
@@ -1170,12 +1404,87 @@ class SearchManager:
                 # 也不能让调用方误以为请求未发出而重试/重复预留。
                 logger.warning(f"[成本回调失败] {e}")
 
+    @property
+    def target_year(self) -> Optional[int]:
+        return self._target_year
+
+    @target_year.setter
+    def target_year(self, value):
+        self._target_year = _coerce_research_year(value)
+        self._year_context_explicit = value is not None
+
+    @property
+    def research_year(self) -> Optional[int]:
+        return self._target_year
+
+    @research_year.setter
+    def research_year(self, value):
+        self.target_year = value
+
+    def set_research_context(self, task: str = "", *, target_year=None,
+                             research_year=None) -> Optional[int]:
+        """设置任务核心年份；返回最终目标年份（无法识别时为 None）。
+
+        主 agent 可在澄清完成后调用 ``set_research_context(refined_task)``，
+        或显式传 ``target_year=2025``。重复调用以最后一次显式设置为准。
+        """
+        explicit = target_year if target_year is not None else research_year
+        explicit_year = _coerce_research_year(explicit)
+        inferred_year = extract_research_year(task) if explicit is None else None
+        year = explicit_year or inferred_year
+        self._target_year = year
+        self._year_context_explicit = explicit_year is not None
+        # 仅从任务推断年份时，任务明确写出的其他年份都视为有依据；
+        # 显式指定 target_year 时则只豁免查询自身的最新/预测/比较语义。
+        self._allowed_query_years = (
+            {int(y) for y in _QUERY_YEAR_RE.findall(task or "")}
+            if inferred_year is not None else set()
+        )
+        return year
+
+    def sanitize_query(self, query: str) -> QuerySanitizeResult:
+        result = sanitize_search_query(
+            query,
+            target_year=self.target_year,
+            year_drift_action=self.year_drift_action,
+            allowed_years=(None if self._year_context_explicit
+                           else self._allowed_query_years),
+        )
+        # 主搜索、GPTR、预留、缓存和去重共用同一补年规则。不能只给
+        # “规模/份额”等指标词补年，否则“竞争格局”会在不同入口形成两个身份。
+        if (result.valid and (self.target_year or datetime.now().year)
+                and not _QUERY_YEAR_RE.search(result.query)
+                and not _QUERY_YEAR_EXEMPT_RE.search(result.query)):
+            query_year = self.target_year or datetime.now().year
+            result = QuerySanitizeResult(
+                query=f"{query_year}年 {result.query}",
+                valid=True,
+                reason="target_year_added",
+                changed=True,
+                original=result.original,
+                target_year=self.target_year,
+            )
+        return result
+
+    def _invalid_query(self, result: QuerySanitizeResult, *, prefix: str) -> bool:
+        if result.valid:
+            return False
+        logger.info("[查询守卫拒绝] %s reason=%s query=%r",
+                    prefix, result.reason, (result.original or "")[:160])
+        return True
+
     def should_skip(self, query: str) -> bool:
-        return normalize_query(query) in self.searched_queries
+        result = self.sanitize_query(query)
+        if not result.valid:
+            return False
+        return normalize_query(result.query) in self.searched_queries
 
     def mark_searched(self, query: str):
+        result = self.sanitize_query(query)
+        if not result.valid:
+            return
         with self._query_lock:
-            self.searched_queries.add(normalize_query(query))
+            self.searched_queries.add(normalize_query(result.query))
 
     def _allow_external_query(self, query: str) -> bool:
         """所有付费/外部查询的统一安全边界；防护不可用即拒绝。"""
@@ -1201,8 +1510,10 @@ class SearchManager:
         或自行保证只执行一次外部请求。查询同时进入 ``searched_queries``，
         因此崩溃/异常/空结果均不会通过重试再次执行或退费。
         """
-        if not isinstance(query, str) or not query.strip():
+        result = self.sanitize_query(query)
+        if self._invalid_query(result, prefix="预留拒绝"):
             return False
+        query = result.query
         if not already_checked and not self._allow_external_query(query):
             return False
         normalized = normalize_query(query)
@@ -1254,6 +1565,10 @@ class SearchManager:
         用于 GPTR 回退、深度转载等外部搜索路径。适配器异常被记录并返回空列表，
         与主搜索一致：预留成功后的失败不退款、不允许同查询自动重试。
         """
+        result = self.sanitize_query(query)
+        if self._invalid_query(result, prefix="预留执行拒绝"):
+            return []
+        query = result.query
         if not self._claim_reserved_query(query):
             logger.warning("[预留搜索] 查询未预留、已执行或重复执行，拒绝: %s", query[:100])
             return []
@@ -1289,9 +1604,14 @@ class SearchManager:
 
     def search(self, query: str, max_results: int = 5, score_results: bool = True,
                enhance_top: int = 0, aggressive: bool = False) -> List[SearchResult]:
-        if not isinstance(query, str) or not query.strip():
-            logger.info("[空查询跳过] 不调用搜索适配器，不消耗预算")
+        result = self.sanitize_query(query)
+        if not result.valid:
+            if result.reason == "empty":
+                logger.info("[空查询跳过] 不调用搜索适配器，不消耗预算")
+            else:
+                self._invalid_query(result, prefix="搜索拒绝")
             return []
+        query = result.query
 
         # 即使命中缓存也先执行查询安全治理：策略变更后不得继续外放旧结果。
         if not self._allow_external_query(query):
@@ -1320,9 +1640,6 @@ class SearchManager:
             return []
 
         original_query = query
-        current_year = datetime.now().year
-        if not re.search(r'20\d{2}', query):
-            query = f"{current_year}年 {query}"
 
         if not self.reserve_external_query(query, require_token=False,
                                            already_checked=True):
@@ -1388,6 +1705,8 @@ class SearchManager:
         # 保存到缓存（将SearchResult序列化为dict）
         if deduped:
             cache_data = [r.to_dict() for r in deduped]
+            # original_query 已完成清理；年份自动补全不进入缓存身份，
+            # 避免跨年度复用旧缓存，也让“清理前变体”命中同一键。
             self.cache.set(original_query, cache_data, context=cache_context)
 
         # 按请求上限截断，避免适配器返回超过 max_results 条（缓存保留完整集）
@@ -1513,8 +1832,9 @@ class SearchManager:
             queries = []
             for item in data:
                 q = item.get("query", "")
-                if q and not self.should_skip(q):
-                    queries.append(q)
+                cleaned = self.sanitize_query(q)
+                if cleaned.valid and not self.should_skip(cleaned.query):
+                    queries.append(cleaned.query)
             return list(dict.fromkeys(queries))[:5]
         except Exception as e:
             logger.warning(f"[细化查询生成失败] {e}")
@@ -1550,8 +1870,10 @@ class SearchManager:
         unique_queries = []
         for c in candidates:
             q = c.get("query", "")
-            if q and not self.should_skip(q) and q not in unique_queries:
-                unique_queries.append(q)
+            cleaned = self.sanitize_query(q)
+            if (cleaned.valid and not self.should_skip(cleaned.query)
+                    and cleaned.query not in unique_queries):
+                unique_queries.append(cleaned.query)
 
         if not unique_queries:
             return []
@@ -1611,8 +1933,9 @@ class SearchManager:
             queries = []
             for item in data:
                 q = item.get("query", "")
-                if q and not self.should_skip(q):
-                    queries.append(q)
+                cleaned = self.sanitize_query(q)
+                if cleaned.valid and not self.should_skip(cleaned.query):
+                    queries.append(cleaned.query)
             return list(dict.fromkeys(queries))[:8]
         except Exception as e:
             logger.warning(f"[STORM辩论查询失败] {e}")

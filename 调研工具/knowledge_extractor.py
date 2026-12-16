@@ -148,7 +148,7 @@ class KnowledgeExtractor:
         try:
             response = self.llm.chat(
                 [{"role": "user", "content": prompt}],
-                model=self.cfg.get("plan_model", "deepseek-v4-flash"),
+                model=self.cfg.get("plan_model", "deepseek-flash"),
                 system=_KNOWLEDGE_EXTRACTOR_SYSTEM,
             )
             return response.strip().replace("行业名称：", "").strip()
@@ -181,7 +181,7 @@ class KnowledgeExtractor:
         try:
             response = self.llm.chat(
                 [{"role": "user", "content": prompt}],
-                model=self.cfg.get("plan_model", "deepseek-v4-flash"),
+                model=self.cfg.get("plan_model", "deepseek-flash"),
                 system=_KNOWLEDGE_EXTRACTOR_SYSTEM,
             )
             return response.strip().replace("行业定义：", "").strip()[:500]
@@ -214,7 +214,7 @@ JSON输出："""
         try:
             response = self.llm.chat(
                 [{"role": "user", "content": prompt}],
-                model=self.cfg.get("plan_model", "deepseek-v4-flash"),
+                model=self.cfg.get("plan_model", "deepseek-flash"),
                 system=_KNOWLEDGE_EXTRACTOR_SYSTEM,
                 json_mode=True,
                 max_tokens=8000,
@@ -266,7 +266,7 @@ JSON输出："""
         try:
             response = self.llm.chat(
                 [{"role": "user", "content": prompt}],
-                model=self.cfg.get("plan_model", "deepseek-v4-flash"),
+                model=self.cfg.get("plan_model", "deepseek-flash"),
                 system=_KNOWLEDGE_EXTRACTOR_SYSTEM,
                 json_mode=True,
                 max_tokens=8000,

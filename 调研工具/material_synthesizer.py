@@ -902,6 +902,7 @@ class MaterialClusterer:
         n_clusters = len(clusters)
 
         # 迭代合并直到簇数在目标范围内
+        last_forced_sim: Optional[float] = None
         while n_clusters > max_clusters:
             # 找最相似的两个簇
             best_sim = -1.0
@@ -923,6 +924,14 @@ class MaterialClusterer:
             clusters[i].extend(clusters[j])
             clusters.pop(j)
             n_clusters = len(clusters)
+            last_forced_sim = best_sim
+
+        if last_forced_sim is not None:
+            logger.info(
+                "[Clusterer] 合并至 max_clusters=%d：当前 %d 簇，"
+                "最后一次合并平均相似度=%.4f（达到簇数上限前不设相似度门槛）",
+                max_clusters, n_clusters, last_forced_sim,
+            )
 
         # 尝试继续合并直到达到 min_clusters（如果相似度足够高）
         while n_clusters > min_clusters:
@@ -940,6 +949,11 @@ class MaterialClusterer:
                         best_pair = (i, j)
 
             if best_sim < self.similarity_threshold:
+                logger.info(
+                    "[Clusterer] 停止继续合并: 当前 %d 簇，"
+                    "最佳簇间平均相似度=%.4f < threshold=%.4f",
+                    n_clusters, best_sim, self.similarity_threshold,
+                )
                 break  # 相似度不够，不再合并
 
             i, j = best_pair
@@ -980,7 +994,12 @@ class MaterialClusterer:
                 for i in range(n)
             ]
 
-        logger.info("聚类开始: %d 条素材 → %d-%d 个簇", n, min_clusters, max_clusters)
+        logger.info(
+            "聚类开始: %d 条素材 → %d-%d 个簇 (similarity_threshold=%.3f, "
+            "min_cluster_size=%d, model=%s)",
+            n, min_clusters, max_clusters, self.similarity_threshold,
+            self.min_cluster_size, self.ollama_model,
+        )
 
         # 1. 构建 embedding 文本（标题 + 内容前 800 字）
         texts = []
@@ -1006,35 +1025,94 @@ class MaterialClusterer:
                 for i in range(n)
             ]
 
+        zero_vector_count = int(np.sum(np.linalg.norm(embeddings, axis=1) == 0))
+        if zero_vector_count:
+            logger.warning(
+                "[Clusterer] %d/%d 条素材的 embedding 为零向量（可能是部分请求失败）",
+                zero_vector_count, n,
+            )
+
         # 3. 构建相似度矩阵
         sim_matrix = self._build_similarity_matrix(embeddings)
+        if n > 1:
+            pair_sims = sim_matrix[np.triu_indices(n, 1)]
+            logger.info(
+                "[Clusterer] 两两相似度: min=%.4f p10=%.4f p50=%.4f "
+                "p90=%.4f max=%.4f; >=threshold(%.3f) 占比=%.1f%%",
+                float(np.min(pair_sims)),
+                float(np.quantile(pair_sims, 0.10)),
+                float(np.median(pair_sims)),
+                float(np.quantile(pair_sims, 0.90)),
+                float(np.max(pair_sims)),
+                self.similarity_threshold,
+                100.0 * float(np.mean(pair_sims >= self.similarity_threshold)),
+            )
 
         # 4. 层次聚类
         raw_clusters = self._agglomerative_cluster(
             sim_matrix, n, min_clusters, max_clusters
         )
 
-        # 5. 过滤过小的簇（合并到最近的大簇）
+        # 5. 小簇处理：只有与某个大簇足够相似时才合并；否则保留为独立小簇。
+        # 不能把小簇无条件并入“最近”的大簇：唯一大簇会吞掉全部素材，
+        # 而没有大簇时直接丢弃小簇还会造成素材丢失。
         valid_clusters = []
-        noise = []
+        small_clusters = []
         for c in raw_clusters:
             if len(c) >= self.min_cluster_size:
                 valid_clusters.append(c)
             else:
-                noise.extend(c)
+                small_clusters.append(c)
 
-        if noise and valid_clusters:
-            # 将噪声素材分配到最近的簇
-            for idx in noise:
-                best_cluster = 0
-                best_sim = -1.0
-                for ci, c in enumerate(valid_clusters):
-                    sims = [sim_matrix[idx, i] for i in c]
-                    avg_sim = sum(sims) / max(len(sims), 1)
-                    if avg_sim > best_sim:
-                        best_sim = avg_sim
-                        best_cluster = ci
-                valid_clusters[best_cluster].append(idx)
+        large_clusters = [list(c) for c in valid_clusters]
+        retained_clusters = []
+        merged_small = 0
+        retained_small = 0
+        if not large_clusters:
+            retained_clusters = [list(c) for c in small_clusters]
+            retained_small = len(small_clusters)
+            if small_clusters:
+                logger.info(
+                    "[Clusterer] 无达到 min_cluster_size=%d 的大簇，"
+                    "保留全部 %d 个小簇，避免丢弃 %d 条素材",
+                    self.min_cluster_size, len(small_clusters),
+                    sum(len(c) for c in small_clusters),
+                )
+        else:
+            for small in small_clusters:
+                remaining = []
+                for idx in small:
+                    best_cluster = -1
+                    best_sim = -1.0
+                    for ci, c in enumerate(large_clusters):
+                        sims = [sim_matrix[idx, other] for other in c]
+                        avg_sim = float(np.mean(sims)) if sims else -1.0
+                        if avg_sim > best_sim:
+                            best_sim = avg_sim
+                            best_cluster = ci
+
+                    if best_cluster >= 0 and best_sim >= self.similarity_threshold:
+                        large_clusters[best_cluster].append(idx)
+                        merged_small += 1
+                    else:
+                        remaining.append(idx)
+                        retained_small += 1
+                        logger.info(
+                            "[Clusterer] 保留小簇素材 idx=%d: 最佳大簇平均相似度="
+                            "%.4f < threshold=%.4f",
+                            idx, best_sim, self.similarity_threshold,
+                        )
+                if remaining:
+                    retained_clusters.append(remaining)
+
+        valid_clusters = large_clusters + retained_clusters
+
+        logger.info(
+            "[Clusterer] 小簇处理完成: raw_sizes=%s, min_size=%d, "
+            "merged_items=%d, retained_items=%d",
+            sorted((len(c) for c in raw_clusters), reverse=True),
+            self.min_cluster_size, merged_small, retained_small,
+        )
 
         # 6. 构建 MaterialCluster 列表
         clusters = []
@@ -1051,9 +1129,26 @@ class MaterialClusterer:
                 total_count=len(cluster_mats),
             ))
 
-        logger.info("聚类完成: %d 个簇, 大小: %s",
+        cluster_stats = []
+        for raw_c in valid_clusters:
+            if len(raw_c) < 2:
+                cluster_stats.append({"size": len(raw_c), "intra_avg": None})
+                continue
+            pair_sims = [
+                float(sim_matrix[a, b])
+                for pos, a in enumerate(raw_c)
+                for b in raw_c[pos + 1:]
+            ]
+            cluster_stats.append({
+                "size": len(raw_c),
+                "intra_avg": round(float(np.mean(pair_sims)), 4),
+                "intra_min": round(float(np.min(pair_sims)), 4),
+            })
+
+        logger.info("聚类完成: %d 个簇, 大小: %s, 簇内相似度: %s",
                      len(clusters),
-                     [c.total_count for c in clusters])
+                     [c.total_count for c in clusters],
+                     cluster_stats)
 
         return clusters
 

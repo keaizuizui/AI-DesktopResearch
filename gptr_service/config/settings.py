@@ -77,9 +77,9 @@ class LLMConfig:
     api_key: str = ""
     base_url: str = "https://api.deepseek.com"
     provider: str = "openai"
-    smart_model: str = "deepseek-v4-flash"
-    fast_model: str = "deepseek-v4-flash"
-    strategic_model: str = "deepseek-v4-flash"
+    smart_model: str = "deepseek-flash"
+    fast_model: str = "deepseek-flash"
+    strategic_model: str = "deepseek-flash"
     temperature: float = 0.7
     # 额外允许复用服务端 Key 的端点；全局 base_url 始终隐含可信。
     allowed_base_urls: list = field(default_factory=list)

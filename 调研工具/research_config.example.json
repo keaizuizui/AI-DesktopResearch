@@ -1,8 +1,8 @@
 {
   "llm_api_key": "",
   "llm_base_url": "https://api.deepseek.com/v1",
-  "plan_model": "deepseek-v4-flash",
-  "write_model": "deepseek-v4-flash",
+  "plan_model": "deepseek-flash",
+  "write_model": "deepseek-flash",
   "search_api_key": "",
   "search_api_endpoint": "https://api.deepseek.com/v1/tools/search",
   "search_provider": "deepseek",

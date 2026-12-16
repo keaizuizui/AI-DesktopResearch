@@ -106,7 +106,12 @@ class TestTaskStatePaths:
         store = _make_store(tmp_path)
         outside_dir = tmp_path / "outside"
         outside_dir.mkdir()
-        os.symlink(outside_dir, Path(store.task_dir) / "linked")
+        try:
+            os.symlink(outside_dir, Path(store.task_dir) / "linked")
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("当前 Windows 账户无创建符号链接权限；安全断言未执行")
+            raise
 
         with pytest.raises(ValueError):
             store.save_text("linked/pwn.txt", "escaped")
@@ -119,7 +124,12 @@ class TestTaskStatePaths:
         store = _make_store(tmp_path)
         outside_dir = tmp_path / "outside-artifacts"
         outside_dir.mkdir()
-        os.symlink(outside_dir, Path(store.task_dir) / "artifacts")
+        try:
+            os.symlink(outside_dir, Path(store.task_dir) / "artifacts")
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("当前 Windows 账户无创建符号链接权限；安全断言未执行")
+            raise
 
         with pytest.raises(ValueError):
             store.save_artifact("pipeline", {"escaped": True})
@@ -132,7 +142,12 @@ class TestTaskStatePaths:
         outside_dir.mkdir()
         backup_dir = tmp_path / "original-task"
         os.rename(store.task_dir, backup_dir)
-        os.symlink(outside_dir, store.task_dir)
+        try:
+            os.symlink(outside_dir, store.task_dir)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("当前 Windows 账户无创建符号链接权限；安全断言未执行")
+            raise
 
         with pytest.raises(ValueError):
             store.save_text("report.md", "escaped")

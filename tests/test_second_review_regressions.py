@@ -409,7 +409,12 @@ def test_task_state_save_rechecks_state_path(tmp_path):
     task_real = Path(store.task_dir)
     renamed = task_real.with_name("real-task-dir")
     task_real.rename(renamed)
-    task_real.symlink_to(outside, target_is_directory=True)
+    try:
+        task_real.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("当前 Windows 账户无创建符号链接权限；安全断言未执行")
+        raise
 
     with pytest.raises(ValueError):
         store.begin_stage("search")

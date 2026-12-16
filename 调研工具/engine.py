@@ -17,11 +17,13 @@ from report_contract import (
     split_chapters,
     split_text_by_words,
     preserve_citation_markers,
+    preserve_citation_markers_with_stats,
     _normalize_for_match,
     _sentence_spans,
     citation_sentence_similarity,
 )
 from citation_audit import citation_audit as run_citation_audit
+from chapter_guard import analyze_chapter, validate_chapters
 
 # 诚实系统 —— 临时添加shared路径，导入后立即移除，避免search模块冲突
 _shared_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'shared')
@@ -1243,7 +1245,7 @@ class FusionResearchBot:
             gptr_cost = self.cfg.get("gptr_cost_per_session", 0.8)
             self.cost_tracker.record_search("gptr", self.refined_task[:50], len(raw_report.split('\n')), gptr_cost)
 
-        materials = parse_research_to_materials(raw_report, self.llm, self.cfg.get("plan_model", "deepseek-v4-flash"),
+        materials = parse_research_to_materials(raw_report, self.llm, self.cfg.get("plan_model", "deepseek-flash"),
                                                  plan_directions=self.plan_directions)
         if materials:
             # 根据信源等级调整素材截断长度，避免高价值内容丢失
@@ -2190,6 +2192,23 @@ class FusionResearchBot:
         remainder = max_pages - base * len(chapters)
         for ch in chapters[:remainder]:
             ch["pages"] += 1
+
+        # 摘要/核心发现按短章处理，避免机械均分把摘要设成4页并触发反复扩写。
+        # 从摘要让出的页数分配给正文分析章，总页数预算保持不变。
+        summary_index = None
+        for idx, ch in enumerate(chapters):
+            title = str(ch.get("title", ""))
+            if idx == 0 and any(k in title for k in ("摘要", "概要", "核心发现")):
+                summary_index = idx
+                break
+        if summary_index is not None and len(chapters) > 1:
+            old_summary_pages = max(1, int(chapters[summary_index].get("pages", 1) or 1))
+            chapters[summary_index]["pages"] = min(old_summary_pages, 2)
+            released = old_summary_pages - chapters[summary_index]["pages"]
+            body_indices = [i for i in range(len(chapters)) if i != summary_index]
+            for i in body_indices[:released]:
+                chapters[i]["pages"] = max(1, int(chapters[i].get("pages", 1) or 1)) + 1
+
         return chapters
 
     def _material_reference_id(self, ref):
@@ -4229,10 +4248,26 @@ class FusionResearchBot:
                 continue
             if not re.search(r"^###\s+", out, re.MULTILINE):
                 out = f"### {title}\n\n{out}"
-            out = preserve_citation_markers(ch, out)
+            if not analyze_chapter(out, expected_title=title, index=i)["valid"]:
+                failures += 1
+                logger.warning(f"[EditorAgent] 第{i+1}章统稿返回元回复或无效正文，保留原稿")
+                reviewed.append(ch)
+                continue
+            out, citation_stats = preserve_citation_markers_with_stats(ch, out)
+            dropped = int(citation_stats.get("dropped_count", 0) or 0)
+            if dropped:
+                logger.warning(f"[EditorAgent] 第{i+1}章有 {dropped} 个引用无法可靠归位，已移除而不集中追加")
+                notes = getattr(self, "_coverage_notes", None)
+                if isinstance(notes, list):
+                    notes.append(f"第{i+1}章 {dropped} 个引用无法可靠归位，已移除并保留审计信号")
             reviewed.append(out)
         if failures == len(chapters):
-            raise RuntimeError("EditorAgent 逐章统稿全部失败")
+            # 统稿是增强步骤，不是正文创作的唯一来源。只要保留的原稿有效，
+            # 全部统稿失败也不应丢掉整份报告；原稿无效时由最终章节闸门拒绝。
+            if any(analyze_chapter(ch)["valid"] for ch in chapters):
+                logger.warning("[EditorAgent] 逐章统稿全部失败，保留通过有效性检查的原稿")
+            else:
+                raise RuntimeError("EditorAgent 逐章统稿全部失败，且没有可保留的有效原稿")
         logger.info(
             f"[EditorAgent] 逐章统稿完成：成功{len(chapters)-failures-skipped-ai_skipped}章，"
             f"保留原文{failures}章，AI跳过{ai_skipped}章，过长跳过{skipped}章"
@@ -5661,7 +5696,11 @@ class FusionResearchBot:
             logger.warning(f"[章节校验] 第{i+1}章「{title}」缺失或为空，尝试补写")
             draft = ""
             if self.cfg.get("enable_ai_knowledge_fallback", True):
-                draft = self._write_ai_knowledge_chapter(chapters[i])
+                try:
+                    draft = self._write_ai_knowledge_chapter(chapters[i])
+                except Exception as exc:
+                    logger.warning(f"[章节校验] 第{i+1}章补写异常，保留失败现场: {exc}")
+                    draft = ""
             replacement = draft or (
                 f"### {title}\n\n"
                 f"> 本章生成失败，请在【控制面修改】输入关键词（逗号分隔），然后点击【补搜本章】重试。\n"
@@ -5671,9 +5710,20 @@ class FusionResearchBot:
             else:
                 self.chapters_md.append(replacement)
                 source_idx = len(self.chapters_md) - 1
+            aligned[i] = replacement
             if draft:
                 # 文件名必须对应实际槽位；大纲 i 在结构重排后可能完全不同。
                 self._persist_chapter(source_idx, draft)
+
+        if missing:
+            # 有缺失/坏章并触发补写时，按大纲重建，避免补写章被追加到末尾；
+            # 无缺失时保留结构复审的合法重排及未登记附录。
+            used_sources = set(chapter_sources.values())
+            structural = [
+                text for idx, text in enumerate(self.chapters_md)
+                if idx not in used_sources and _is_structural_chapter(text)
+            ]
+            self.chapters_md = list(aligned) + structural
 
     def _structure_review(self):
         """涌现后结构复审——重排章节、添加过渡、检测重复标题。"""
@@ -6487,16 +6537,125 @@ class FusionResearchBot:
         self._material_assessment = assessment or {}
         return self._material_assessment
 
+    def _business_outline_titles(self) -> List[str]:
+        return [
+            str(ch.get("title", "")) for ch in (self.outline or {}).get("chapters", [])
+            if isinstance(ch, dict) and ch.get("title")
+        ]
+
+    def _business_chapters_for_validation(self, chapters=None) -> List[str]:
+        """按大纲身份选择正文；缺失位置保留空串，不按位置截断真实章节。"""
+        source = list(self.chapters_md if chapters is None else chapters)
+        titles = self._business_outline_titles()
+        if not titles:
+            structural = ("参考文献", "来源追溯", "数据可靠性声明", "研究声明",
+                          "免责声明", "核心模式与方法论", "常见调研误区", "附录")
+            return [
+                text for text in source
+                if not any(marker in (text or "")[:300] for marker in structural)
+            ]
+
+        # 复用完整性对齐的标题规则，先精确后近似并一对一占用，避免同一章
+        # 被多个大纲项重复认领。额外残稿、通用附录不进入验收集合。
+        from chapter_guard import _title_similarity
+        candidates = []
+        used = set()
+        for outline_idx, expected in enumerate(titles):
+            best_idx, best_score = None, 0.0
+            for actual_idx, text in enumerate(source):
+                if actual_idx in used:
+                    continue
+                match = re.search(r"^\s{0,3}#{1,3}\s+(.+)$", text or "", re.MULTILINE)
+                actual_title = match.group(1).strip() if match else ""
+                score = _title_similarity(actual_title, expected)
+                if score > best_score:
+                    best_idx, best_score = actual_idx, score
+            if best_idx is not None and best_score >= 0.55:
+                used.add(best_idx)
+                candidates.append((outline_idx, best_idx, source[best_idx], best_score))
+            else:
+                candidates.append((outline_idx, None, "", 0.0))
+        return [item[2] for item in sorted(candidates, key=lambda x: x[0])]
+
+    def _chapter_acceptance_issues(self, chapters=None) -> Dict:
+        titles = self._business_outline_titles()
+        business = self._business_chapters_for_validation(chapters)
+        # 只检查每个大纲身份是否有对应正文及其质量，不强制初始顺序。
+        if titles:
+            analyses = [analyze_chapter(text, expected_title=title, index=i)
+                        for i, (text, title) in enumerate(zip(business, titles))]
+            issues = []
+            invalid_indices = []
+            for i, item in enumerate(analyses):
+                if not (business[i] or "").strip() or not item.get("valid"):
+                    invalid_indices.append(i)
+                for code in item.get("issues", []):
+                    issues.append(f"chapter_{i}:{code}")
+                if not (business[i] or "").strip():
+                    issues.append(f"missing_chapter:{i}")
+            return {
+                "valid": not issues,
+                "issues": issues,
+                "chapters": analyses,
+                "invalid_indices": invalid_indices,
+            }
+        return validate_chapters(business)
+
+    def _saved_business_chapters_valid(self, chapters=None) -> bool:
+        try:
+            result = self._chapter_acceptance_issues(chapters)
+            return bool(result.get("valid"))
+        except Exception as exc:
+            logger.warning(f"[交付验收] 章节检查异常，拒绝仅交付：{exc}")
+            return False
+
+    def _invalidate_writing_for_chapter_acceptance(self, reason: str):
+        if self._state_store:
+            self._state_store.invalidate_stages_from("writing", reason=reason)
+
     def _persist_chapter(self, idx: int, text: str):
+        # 失败现场也要落盘以便取证和恢复；是否可复用由 _load_reusable_chapters
+        # 与写作完成前的质量契约决定，不能在这里把断点写入直接打断。
+        validation = analyze_chapter(text, index=idx)
+        if not validation["valid"]:
+            logger.warning(
+                f"[章节检查] 第{idx+1}章暂存稿存在问题："
+                + "；".join(validation["issues"][:3])
+            )
         if self._state_store and text and text.strip():
             self._state_store.save_text(os.path.join("chapters", f"{idx+1:02d}.md"), text)
 
     def _persist_chapters(self):
-        if not self._state_store:
+        store = self._state_store
+        if not store:
             return
         import hashlib
-        self._state_store.save_chapters(self.chapters_md)
-        self._state_store.save_text("report.md", "\n\n".join(self.chapters_md))
+        import shutil
+        from pathlib import Path
+
+        # 新章节集合缩短或重排后，旧编号文件不能继续留在扫描路径中。
+        # 失效文件归档到 chapters_stale，当前范围内的空槽位清空；不做物理删除。
+        chapters_dir = Path(store.task_dir) / "chapters"
+        stale_dir = Path(store.task_dir) / "chapters_stale"
+        current_count = len(self.chapters_md)
+        if current_count > 0 and chapters_dir.is_dir():
+            for path in sorted(chapters_dir.glob("*.md")):
+                match = re.fullmatch(r"(\d+)\.md", path.name)
+                if not match:
+                    continue
+                slot = int(match.group(1)) - 1
+                if slot >= current_count:
+                    stale_dir.mkdir(parents=True, exist_ok=True)
+                    target = stale_dir / path.name
+                    if target.exists():
+                        target = stale_dir / f"{path.stem}_{int(time.time() * 1000)}{path.suffix}"
+                    shutil.move(str(path), str(target))
+        for index, text in enumerate(self.chapters_md):
+            if not (text or "").strip():
+                store.save_text(os.path.join("chapters", f"{index+1:02d}.md"), "")
+
+        store.save_chapters(self.chapters_md)
+        store.save_text("report.md", "\n\n".join(self.chapters_md))
         outline_hash = self._outline_version()
         entries = []
         for index, text in enumerate(self.chapters_md):
@@ -6550,6 +6709,9 @@ class FusionResearchBot:
                 if manifest.get("outline_hash") != expected_hash:
                     continue
 
+            if not analyze_chapter(text, index=file_index)["valid"]:
+                logger.warning(f"[恢复] 第{file_index+1}章是空稿、元回复或严重截断，将重新生成")
+                continue
             title_match = re.search(
                 r"^\s{0,3}#{1,6}\s+(.+)$", text[:2000], re.MULTILINE)
             actual_title = title_match.group(1).strip() if title_match else ""
@@ -6603,6 +6765,9 @@ class FusionResearchBot:
 
         if self.v15_mode and self.framework:
             self.refined_task = task
+            set_context = getattr(getattr(self, "searcher", None), "set_research_context", None)
+            if callable(set_context):
+                set_context(self.raw_task or task)
             self.topic_keywords = self._extract_topic_keywords(task)
             if self.gui and hasattr(self.gui, "wait_for_framework_confirm"):
                 framework_text = self.framework.to_markdown()
@@ -6681,6 +6846,13 @@ class FusionResearchBot:
 
     async def _step_deep_search(self):
         """步骤8: 深度搜索。无素材不在此处抛错，交给步骤9自动补搜后再判定。"""
+        set_context = getattr(getattr(self, "searcher", None), "set_research_context", None)
+        if callable(set_context):
+            # 放在搜索前可同时覆盖新任务与已跳过澄清阶段的断点恢复。
+            # 澄清后的任务包含用户明确补充的年份；优先于原始题目。
+            target_year = set_context(self.refined_task or self.raw_task)
+            if target_year:
+                logger.info(f"[查询守卫] 研究目标年份：{target_year}")
         await self.depth_search()
 
     def _step_gap_detection(self):
@@ -6840,7 +7012,8 @@ class FusionResearchBot:
         try:
             self._ensure_chapter_integrity()
         except Exception as e:
-            logger.warning(f"[章节校验] 跳过: {e}")
+            # 重建异常不能静默跳过，否则缺章可能被标记为 writing done。
+            raise RuntimeError(f"章节完整性重建失败：{e}") from e
         try:
             patterns_md = self._synthesize_patterns()
         except Exception as e:
@@ -6851,6 +7024,18 @@ class FusionResearchBot:
             self.chapters_md.append(patterns_md)
         if reference_md:
             self.chapters_md.append(reference_md)
+
+        # 写作完成前的最后结构契约：元回复、空章、严重截断和引用堆积不得
+        # 被当成成功正文。失败会保留现场并允许从写作阶段重试，而不是静默交付。
+        chapter_validation = self._chapter_acceptance_issues()
+        self._chapter_validation = chapter_validation
+        if not chapter_validation["valid"]:
+            invalid = chapter_validation.get("invalid_indices", [])
+            details = []
+            for idx in invalid[:4]:
+                item = chapter_validation["chapters"][idx]
+                details.append(f"第{idx+1}章：" + "；".join(item.get("issues", [])[:3]))
+            raise RuntimeError("章节有效性验收未通过；" + " | ".join(details))
 
         # 从最终报告各章中提取声明到账本
         try:
@@ -6909,6 +7094,10 @@ class FusionResearchBot:
         ai_chapters = sum(1 for ch in self.chapters_md if "【AI训练知识】" in ch)
         if ai_chapters:
             coverage_notes.append(f"{ai_chapters} 个章节由 AI 训练知识补写，无外部来源")
+        previous_notes = [str(n) for n in (getattr(self, "_coverage_notes", None) or [])]
+        for note in previous_notes:
+            if note not in coverage_notes:
+                coverage_notes.append(note)
         self._coverage_notes = coverage_notes
         self._insert_coverage_notice(coverage_notes)
 
@@ -7048,6 +7237,12 @@ class FusionResearchBot:
                 )
                 if research_incomplete:
                     logger.warning("[任务状态] 骨架/写作/质检未完成，跳过仅交付快捷路径")
+                saved_chapters_valid = self._saved_business_chapters_valid()
+                if not research_incomplete and not saved_chapters_valid:
+                    logger.warning("[任务状态] 已保存正文未通过交付验收，重开写作及下游阶段")
+                    self._invalidate_writing_for_chapter_acceptance(
+                        "仅交付恢复发现正文缺失、元回复或严重截断")
+                    research_incomplete = True
                 if (not research_incomplete and (
                         (data.get("status") == "completed" and self.chapters_md)
                         or output_failed or output_awaiting_delivery)):
@@ -7091,6 +7286,11 @@ class FusionResearchBot:
                 recovered = self._state_store.load_artifact("pipeline") or {}
                 self.outline = recovered.get("outline") or self.outline
             self._save_materials()
+            v15_validation = self._chapter_acceptance_issues()
+            self._chapter_validation = v15_validation
+            if not v15_validation.get("valid"):
+                raise RuntimeError("超深度报告未通过章节有效性验收："
+                                    + "；".join(v15_validation.get("issues", [])[:4]))
             self._persist_chapters()
             self._recover_report_claims_if_needed()
             await self._run_stage("quality", lambda: self._step_quality_check(), critical=False)

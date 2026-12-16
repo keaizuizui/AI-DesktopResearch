@@ -229,12 +229,24 @@ def citation_sentence_similarity(source: str, target: str) -> float:
     return ratio
 
 
-def preserve_citation_markers(source: str, rewritten: str) -> str:
-    """按对应句子及出现次数保全引用，避免同号标记在别处存在就被判为已恢复。"""
+def preserve_citation_markers_with_stats(
+    source: str, rewritten: str
+) -> Tuple[str, Dict[str, object]]:
+    """恢复可可靠归位的引用，并报告未归位而未追加的源引用。
+
+    ``unmatched_count``/``dropped_count`` 按源引用出现次数统计；
+    ``unmatched_markers`` 保留对应标记，便于调用方记录或审计。
+    既有目标句中的标记不会被删除。
+    """
     source = source or ""
     rewritten = rewritten or ""
+    empty_stats: Dict[str, object] = {
+        "unmatched_count": 0,
+        "dropped_count": 0,
+        "unmatched_markers": [],
+    }
     if not _CITATION_RE.search(source):
-        return rewritten
+        return rewritten, empty_stats
 
     # “事实句。[1]”可能把 [1] 切到下一段开头或独立片段，先并回前一源句。
     source_units: List[str] = []
@@ -339,9 +351,18 @@ def preserve_citation_markers(source: str, rewritten: str) -> str:
         target_text = target_text[:pos] + add + target_text[pos:]
 
     unmatched.extend(pending_citation_only)
-    if unmatched:
-        target_text = target_text.rstrip() + " " + "".join(unmatched)
-    return target_text
+    stats: Dict[str, object] = {
+        "unmatched_count": len(unmatched),
+        "dropped_count": len(unmatched),
+        "unmatched_markers": list(unmatched),
+    }
+    return target_text, stats
+
+
+def preserve_citation_markers(source: str, rewritten: str) -> str:
+    """按对应句子及出现次数保全引用；无法归位的标记不再集中追加。"""
+    restored, _stats = preserve_citation_markers_with_stats(source, rewritten)
+    return restored
 
 
 # 兼容常见命名
