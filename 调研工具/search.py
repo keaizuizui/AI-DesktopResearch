@@ -466,6 +466,41 @@ def _extract_plan_key_info(plan_text: str) -> tuple:
     return directions, core_questions
 
 
+_TIME_ANCHOR_RE = re.compile(r"【\s*时间锚定[^】]*】")
+_TASK_BRIEF_SECTION_RE = re.compile(
+    r"【\s*(?:用户补充信息|澄清问题自动回答|建议调研方向|核心追问|"
+    r"用户对调研计划的修改意见)\s*】?"
+)
+_PLAN_SECTION_RE = re.compile(
+    r"【\s*(?:建议调研方向|核心追问|用户对调研计划的修改意见)\s*】?"
+)
+
+
+def _task_brief(task: str) -> str:
+    """只取原始任务主体；澄清问答和计划修改意见不进入搜索构造。"""
+    text = _TIME_ANCHOR_RE.sub("", task or "")
+    return _TASK_BRIEF_SECTION_RE.split(text, maxsplit=1)[0].strip()
+
+
+def _task_year_evidence(task: str) -> str:
+    """保留原题与用户回答中的年份，排除澄清提问和计划生成内容。"""
+    text = _TIME_ANCHOR_RE.sub("", task or "")
+    text = _PLAN_SECTION_RE.split(text, maxsplit=1)[0]
+    clarify = re.search(r"【\s*澄清问题自动回答\s*】?", text)
+    if clarify:
+        head = text[:clarify.start()]
+        answers = text[clarify.end():]
+        # 只删 Q 到对应 A 之间的提问；A 中的统计口径/历史年份仍是用户证据。
+        answers = re.sub(
+            r"Q\s*[:：].*?(?=\n?\s*A\s*[:：]|$)",
+            " ",
+            answers,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        text = head + " " + answers
+    return text
+
+
 def _build_enriched_query(refined_task: str, plan_text: str) -> str:
     """构建精简查询——任务主体 + 最多 3 个方向标题，上限 150 字。
 
@@ -485,9 +520,8 @@ def _build_enriched_query(refined_task: str, plan_text: str) -> str:
         head = re.sub(r'[（(][^）)]*[）)]', '', head).strip()
         return re.sub(r'^\*+|\*+$', '', head).strip()[:16]
 
-    # 任务主体取第一段，只切掉已知的补充段落标记，避免误伤【调研主题】这类主体
-    refined_task = re.sub(r'【\s*时间锚定[^】]*】', '', refined_task or "")
-    task_brief = re.split(r'【\s*(?:用户补充信息|澄清问题自动回答|建议调研方向|核心追问)', refined_task, maxsplit=1)[0].strip()
+    # 任务主体取原始需求，澄清 Q/A 不进入 GPTR 查询。
+    task_brief = _task_brief(refined_task)
     task_brief = re.sub(r"\s+", " ", task_brief).strip()
     task_brief = (task_brief or refined_task)[:120].rstrip('。；;，,')
     parts = [task_brief] if task_brief else []
@@ -521,7 +555,7 @@ def _build_parallel_queries(refined_task: str, plan_text: str, max_queries: int 
         子查询列表（1~max_queries条）
     """
     directions, core_questions = _extract_plan_key_info(plan_text)
-    task_brief = refined_task[:150].rsplit('\n', 1)[0] if '\n' in refined_task[:150] else refined_task[:150]
+    task_brief = re.sub(r"\s+", " ", _task_brief(refined_task)).strip()[:150]
 
     queries = []
 
@@ -1178,6 +1212,28 @@ _QUERY_ORAL_FRAGMENT_PATTERNS = [
     )
 ]
 
+# 仅清理“澄清问句被拼进关键词”的已知连续片段，不把其中的商业词
+# （如“投资立项”“决策场景”）设为全局禁用词。
+_QUERY_CLARIFY_ECHO_PATTERNS = [
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"(?:【\s*)?澄清问题自动回答(?:\s*】)?",
+        r"Q\s*[:：].*?(?=\s+A\s*[:：]|$)",
+        r"(?:这份|该|本)?报告?\s*服务什么决策场景"
+        r"(?:\s*[（(]\s*投资立项[^）)]*[）)])?"
+        r"(?:\s*[，,、]\s*读者是谁)?"
+        r"(?:\s*希望以客观事实汇总为主)?"
+        r"(?:\s*还是包含判断性结论与策略建议)?",
+        r"服务什么决策场景"
+        r"(?:\s+投资立项)?"
+        r"(?=\s+(?:经销商|渠道|市场|行业|竞争|案例|转化|$))",
+    )
+]
+
+# 模型可能把“澄清问题自动回答”误提炼成“自动回答工具”。该规则只有在
+# 任务上下文确实含结构化澄清问答时启用，避免误伤真实的 AI/客服工具研究。
+_QUERY_CLARIFY_TOOL_PHRASE_RE = re.compile(r"自动回答工具")
+
 _QUERY_YEAR_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
 _QUERY_YEAR_METRIC_RE = re.compile(
     r"市场规模|规模|增速|增长率|同比增长|份额|市场占比|占有率|排名|排行榜|前十"
@@ -1246,6 +1302,7 @@ def sanitize_search_query(
     current_year: Optional[int] = None,
     year_drift_action: str = "correct",
     allowed_years=None,
+    clarify_context: bool = False,
 ) -> QuerySanitizeResult:
     """清理并校验一条即将外发的搜索查询。
 
@@ -1287,6 +1344,10 @@ def sanitize_search_query(
 
     for pattern in _QUERY_ORAL_FRAGMENT_PATTERNS:
         text = pattern.sub("", text)
+    for pattern in _QUERY_CLARIFY_ECHO_PATTERNS:
+        text = pattern.sub("", text)
+    if clarify_context:
+        text = _QUERY_CLARIFY_TOOL_PHRASE_RE.sub("", text)
     text = re.sub(r"\s+", " ", text).strip()
     text = re.sub(r"\s*[，,；;]{2,}\s*", "，", text)
     text = text.strip(" \t，,；;。")
@@ -1350,6 +1411,8 @@ class SearchManager:
         self._target_year = _coerce_research_year(cfg.get("research_year"))
         self._year_context_explicit = self._target_year is not None
         self._allowed_query_years = set()
+        self._has_clarification_context = False
+        self._clarify_tool_topic_protected = False
         self.year_drift_action = str(cfg.get("year_drift_action", "correct"))
 
         # 路由配置
@@ -1430,14 +1493,23 @@ class SearchManager:
         """
         explicit = target_year if target_year is not None else research_year
         explicit_year = _coerce_research_year(explicit)
-        inferred_year = extract_research_year(task) if explicit is None else None
+        year_evidence = _task_year_evidence(task or "")
+        inferred_year = extract_research_year(year_evidence) if explicit is None else None
         year = explicit_year or inferred_year
         self._target_year = year
         self._year_context_explicit = explicit_year is not None
-        # 仅从任务推断年份时，任务明确写出的其他年份都视为有依据；
-        # 显式指定 target_year 时则只豁免查询自身的最新/预测/比较语义。
+        self._has_clarification_context = bool(re.search(
+            r"【\s*(?:澄清问题自动回答|用户补充信息)", task or ""
+        ))
+        # 原题、用户补充或澄清 A 明确研究“自动回答工具”时，不得把它
+        # 当成澄清 Q 标记的派生词；澄清 Q 本身已从证据中排除。
+        self._clarify_tool_topic_protected = (
+            "自动回答工具" in year_evidence
+        )
+        # 仅从任务推断年份时，原题与用户回答明确写出的其他年份视为有依据；
+        # 澄清提问中的预测区间不是用户对研究年份的确认，不能豁免年份锚定。
         self._allowed_query_years = (
-            {int(y) for y in _QUERY_YEAR_RE.findall(task or "")}
+            {int(y) for y in _QUERY_YEAR_RE.findall(year_evidence)}
             if inferred_year is not None else set()
         )
         return year
@@ -1449,6 +1521,8 @@ class SearchManager:
             year_drift_action=self.year_drift_action,
             allowed_years=(None if self._year_context_explicit
                            else self._allowed_query_years),
+            clarify_context=(self._has_clarification_context
+                             and not self._clarify_tool_topic_protected),
         )
         # 主搜索、GPTR、预留、缓存和去重共用同一补年规则。不能只给
         # “规模/份额”等指标词补年，否则“竞争格局”会在不同入口形成两个身份。
@@ -1821,6 +1895,14 @@ class SearchManager:
 - 标准格式：
 [{{"query":"具体的细化搜索查询"}}]"""
         try:
+            original_result = self.sanitize_query(original_query)
+            clean_original = (original_result.query if original_result.valid
+                               else original_query)
+            prompt = prompt.replace(
+                f"【原始查询】{original_query}",
+                f"【原始查询】{clean_original}",
+                1,
+            )
             raw = self.llm.fast(
                 [{"role":"user","content":prompt}],
                 system=AGENT_PROMPTS["query_generator"],

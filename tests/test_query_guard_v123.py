@@ -38,6 +38,22 @@ PROMPT_SAMPLES = [
 ORAL_QUERY = "无糖茶饮料全国口径区域仅时简要比较市场规模2026"
 CLEANED_ORAL_QUERY = "无糖茶饮料市场规模2026"
 
+# 来自 nogptr_20261216 的结构化澄清任务（仅保留本缺陷相关问答）。
+CLARIFIED_TASK = """分析 2025 年中国无糖茶饮料市场规模、增速与主要品牌竞争格局
+
+【澄清问题自动回答】
+Q: 这份报告服务什么决策场景（投资立项、品牌方产品与渠道规划、经销商选品），读者是谁？希望以客观事实汇总为主，还是包含判断性结论与策略建议？
+A: 内部市场研究与竞品对标；全国口径，区域仅在有公开数据时简要比较，不单独拆章。 (来源: user_baseline_fixture, 置信度: high)
+Q: 2025年数据你希望以已实现的估算/监测值呈现，还是以趋势预测值呈现？是否需要回溯2019—2024历史规模并延伸2026—2028预测？
+A: 以事实和数据梳理为主，可写公开信息支持的策略含义，不做具体投资或进入决策建议。 (来源: user_baseline_fixture, 置信度: high)
+"""
+POLLUTED_BATCH_QUERY = (
+    "无糖茶饮料 澄清问题自动回答 服务什么决策场景 投资立项 "
+    "经销商 渠道 市场规模 2026"
+)
+CLEANED_BATCH_QUERY = "无糖茶饮料 经销商 渠道 市场规模 2025"
+GENERATED_CLARIFY_ARTIFACT = "2025年 无糖茶自动回答工具决策场景落地"
+
 
 class Budget:
     def __init__(self, remaining=5):
@@ -147,6 +163,79 @@ def test_other_chapter_instruction_fragments_are_stripped():
     assert "无糖茶饮料市场规模2025" in result.query
 
 
+def test_clarification_question_echo_is_removed_from_final_query():
+    result = guard(POLLUTED_BATCH_QUERY, target_year=2025, current_year=2026)
+
+    assert result.valid is True
+    assert result.query == CLEANED_BATCH_QUERY
+    for noise in ("澄清", "自动回答", "服务什么决策场景", "投资立项"):
+        assert noise not in result.query
+    for topic in ("无糖茶饮料", "经销商", "渠道", "市场规模", "2025"):
+        assert topic in result.query
+
+
+def test_clarification_derived_tool_phrase_is_removed_using_task_context(monkeypatch):
+    manager, _ = make_manager(monkeypatch)
+    manager.set_research_context(CLARIFIED_TASK)
+
+    result = manager.sanitize_query(GENERATED_CLARIFY_ARTIFACT)
+
+    assert result.valid is True
+    assert result.query == "2025年 无糖茶决策场景落地"
+
+
+def test_connected_clarification_rule_does_not_remove_later_investment_query(monkeypatch):
+    manager, _ = make_manager(monkeypatch)
+    manager.set_research_context(CLARIFIED_TASK)
+    query = "2025年 无糖茶 投资立项 财务模型与回报周期"
+
+    result = manager.sanitize_query(query)
+
+    assert result.valid is True
+    assert result.query == query
+
+
+def test_automatic_answer_tool_remains_legal_when_present_in_original_task(monkeypatch):
+    manager, _ = make_manager(monkeypatch)
+    task = (
+        "分析2025年企业客服自动回答工具决策场景与落地效果\n\n"
+        "【用户补充信息】\n优先看智能客服与知识库问答。"
+    )
+    manager.set_research_context(task)
+    query = "2025年 企业客服自动回答工具决策场景落地"
+
+    result = manager.sanitize_query(query)
+
+    assert result.valid is True
+    assert result.query == query
+
+
+def test_automatic_answer_tool_added_by_user_supplement_is_not_clarify_noise(monkeypatch):
+    manager, _ = make_manager(monkeypatch)
+    task = (
+        "分析2025年中国无糖茶饮料市场规模与竞争格局\n\n"
+        "【用户补充信息】\n额外研究企业自动回答工具的决策场景。"
+    )
+    manager.set_research_context(task)
+    query = "2025年 企业自动回答工具决策场景"
+
+    result = manager.sanitize_query(query)
+
+    assert result.valid is True
+    assert result.query == query
+
+
+@pytest.mark.parametrize("query", [
+    "2025年 无糖茶 投资立项 财务模型与回报周期",
+    "2025年 企业级调研工具 决策场景落地",
+])
+def test_legitimate_investment_and_decision_topics_are_preserved(query):
+    result = guard(query, target_year=2025, current_year=2026)
+
+    assert result.valid is True
+    assert result.query == query
+
+
 def test_without_research_context_years_are_not_changed():
     query = "2026年无糖茶饮料市场规模"
 
@@ -236,6 +325,17 @@ def test_inferred_task_year_does_not_rewrite_other_years_explicit_in_task(monkey
     assert result.query == "2026年无糖茶饮料市场规模"
 
 
+def test_clarification_question_years_are_not_task_year_evidence(monkeypatch):
+    manager, _ = make_manager(monkeypatch)
+
+    year = manager.set_research_context(CLARIFIED_TASK)
+    result = manager.sanitize_query(POLLUTED_BATCH_QUERY)
+
+    assert year == 2025
+    assert manager._allowed_query_years == {2025}
+    assert result.query == CLEANED_BATCH_QUERY
+
+
 def test_research_year_property_alias_drives_sanitizer(monkeypatch):
     manager, _ = make_manager(monkeypatch)
 
@@ -297,6 +397,25 @@ def test_reserved_execution_receives_cleaned_query(monkeypatch):
     assert budget.spent == 1
 
 
+def test_real_clarification_pollution_never_reaches_adapter(monkeypatch):
+    budget = Budget(remaining=3)
+    manager, adapter = make_manager(monkeypatch, budget=budget)
+    manager.set_research_context(CLARIFIED_TASK)
+
+    manager.search(POLLUTED_BATCH_QUERY, score_results=False)
+    assert manager.reserve_external_query(GENERATED_CLARIFY_ARTIFACT) is True
+    assert manager.search_reserved(GENERATED_CLARIFY_ARTIFACT, max_results=3) == []
+
+    assert adapter.calls == [
+        CLEANED_BATCH_QUERY,
+        "2025年 无糖茶决策场景落地",
+    ]
+    for sent in adapter.calls:
+        for noise in ("澄清", "自动回答", "服务什么决策场景", "投资立项"):
+            assert noise not in sent
+    assert budget.spent == 2
+
+
 def test_should_skip_and_mark_searched_use_cleaned_identity(monkeypatch):
     manager, _ = make_manager(monkeypatch)
 
@@ -315,6 +434,49 @@ def test_gptr_enriched_query_strips_time_anchor_before_multiline_guard():
     assert "\n" not in query
     result = guard(query)
     assert result.valid is True, result.reason
+
+
+def test_query_construction_excludes_structured_clarification_questions():
+    plan = "### 【建议调研方向】\n方向一：总量与渠道结构\n"
+    enriched = search_module._build_enriched_query(CLARIFIED_TASK, plan)
+    parallel = search_module._build_parallel_queries(CLARIFIED_TASK, plan, 1)[0]
+
+    for query in (enriched, parallel):
+        assert "无糖茶饮料市场规模" in query.replace(" ", "")
+        assert "澄清" not in query
+        assert "服务什么决策场景" not in query
+        assert "投资立项" not in query
+
+
+def test_refined_query_prompt_uses_clean_original_query(monkeypatch):
+    class QueryLLM:
+        available = True
+
+        def __init__(self):
+            self.prompts = []
+
+        def fast(self, messages, **kwargs):
+            self.prompts.append(messages[-1]["content"])
+            return '[{"query":"无糖茶 渠道动销 2025"}]'
+
+    manager, _ = make_manager(monkeypatch)
+    manager.set_research_context(CLARIFIED_TASK)
+    llm = QueryLLM()
+    manager.llm = llm
+    result = SearchResult(
+        title="离线结果",
+        url="https://example.com/result",
+        content="无糖茶渠道动销正文",
+    )
+
+    queries = manager._generate_refined_queries(POLLUTED_BATCH_QUERY, [result], 2)
+
+    assert len(llm.prompts) == 1
+    assert "澄清问题自动回答" not in llm.prompts[0]
+    assert "服务什么决策场景" not in llm.prompts[0]
+    assert "投资立项" not in llm.prompts[0]
+    assert CLEANED_BATCH_QUERY in llm.prompts[0]
+    assert queries == ["无糖茶 渠道动销 2025"]
 
 
 def test_non_metric_query_has_same_year_identity_in_search_and_reserve(monkeypatch):
