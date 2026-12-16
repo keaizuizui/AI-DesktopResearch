@@ -243,6 +243,20 @@ def test_local_chapter_relevance_after_reorder_and_word_budget():
     assert bot._report_max_words() == 3600
 
 
+def test_labeled_chapter_title_matches_outline_for_local_relevance():
+    bot = make_bot(chapters=[
+        "### 【市场规模】渠道结构\n\n经销商体系与终端动销正在变化。",
+    ])
+    bot.topic_keywords = ["无糖茶", "东方树叶"]
+    bot.outline = {"chapters": [{
+        "title": "渠道变革", "points": ["经销商体系", "终端动销"]}]}
+
+    stats = bot._topic_relevance_stats()
+
+    assert stats["offtopic_chapters"] == []
+    assert "经销商体系" in stats["chapter_scores"][0]["local_terms"]
+
+
 def test_gptr_request_and_worker_use_strategic_model():
     import search as search_module
 
@@ -413,6 +427,22 @@ def test_half_reset_with_writing_already_reset_blocks_output_only(tmp_path):
     assert bot.output_only_resume is False
     assert "write_fn" in calls
     assert "quality_fn" in calls
+
+
+def test_writing_done_without_outline_or_final_content_rebuilds_skeleton(tmp_path):
+    bot, store = make_state_bot(tmp_path, "empty-skeleton-no-final-report")
+    for stage in ("skeleton", "outline_confirm", "writing", "quality", "output"):
+        store.begin_stage(stage)
+        store.finish_stage(stage)
+    store.save_artifact("pipeline", {
+        "outline": {"chapters": []}, "zero_draft": "", "chapters_md": []})
+
+    bot._restore_from_state()
+
+    assert store.is_stage_done("skeleton") is False
+    assert store.is_stage_done("writing") is False
+    assert store.is_stage_done("quality") is False
+    assert store.is_stage_done("output") is False
 
 
 def test_output_failure_after_optional_quality_failure_keeps_delivery_resume(tmp_path):

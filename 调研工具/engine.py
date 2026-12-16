@@ -6268,9 +6268,14 @@ class FusionResearchBot:
         if store.is_stage_done("skeleton"):
             outline_ready = bool((getattr(self, "outline", None) or {}).get("chapters"))
             zero_ready = bool(str(getattr(self, "zero_draft", "") or "").strip())
-            # writing 已完成时，最终正文才是交付依据；旧任务可能没有 zero draft。
-            incomplete = (not outline_ready and not store.is_stage_done("writing")) or (
-                not zero_ready and not store.is_stage_done("writing"))
+            # writing 已完成且有最终正文时，旧任务可能没有 zero draft/outline，
+            # 可以仅恢复交付；若正文也为空，则“done”不能证明产物完整。
+            has_final_content = any(
+                str(ch or "").strip() for ch in (getattr(self, "chapters_md", None) or [])
+            ) or bool(store.read_text("report.md").strip())
+            delivery_artifacts_ready = store.is_stage_done("writing") and has_final_content
+            incomplete = not delivery_artifacts_ready and (
+                not outline_ready or not zero_ready)
             if incomplete:
                 logger.warning("[任务状态] 骨架完成标记与大纲/草稿不一致，原子失效下游")
                 store.invalidate_stages_from(
