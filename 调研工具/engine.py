@@ -4318,10 +4318,19 @@ class FusionResearchBot:
 
 【报告内容】
 {combined}"""
+            response_meta: Dict[str, object] = {}
             try:
-                edited = self._agent_call("editor", [{"role": "user", "content": prompt}], max_tokens=4000)
+                edited = self._agent_call(
+                    "editor", [{"role": "user", "content": prompt}], max_tokens=4000,
+                    response_meta=response_meta)
             except Exception as e:
                 raise RuntimeError(f"EditorAgent 全文统稿失败: {e}") from e
+            if response_meta.get("finish_reason") == "length":
+                logger.warning("[EditorAgent] 全文统稿达到 token 上限，保留清洗后的原稿")
+                notes = getattr(self, "_coverage_notes", None)
+                if isinstance(notes, list):
+                    notes.append("全文统稿输出达到 token 上限，已保留原稿")
+                return cleaned
             if "---CHAPTER_BREAK---" in edited:
                 parts = [p.strip() for p in edited.split("---CHAPTER_BREAK---") if p.strip()]
                 if len(parts) == len(cleaned):
@@ -4345,6 +4354,7 @@ class FusionResearchBot:
                 f"（每片{chunk_words}字，重叠{overlap_words}字，共{len(chunks)}片）")
             edited_chunks = []
             for chunk_idx, chunk in enumerate(chunks, 1):
+                response_meta = {}
                 prompt = f"""【角色】资深商业报告总编辑
 【任务】全篇润色和统稿（第{chunk_idx}片，共{len(chunks)}片）
 
@@ -4374,7 +4384,15 @@ class FusionResearchBot:
                 try:
                     edited = self._agent_call(
                         "editor", [{"role": "user", "content": prompt}], max_tokens=4000,
-                        chunk_index=chunk_idx)
+                        chunk_index=chunk_idx, response_meta=response_meta)
+                    if response_meta.get("finish_reason") == "length":
+                        logger.warning(
+                            f"[EditorAgent] 第{chunk_idx}片统稿达到 token 上限，"
+                            "保留清洗后的原稿")
+                        notes = getattr(self, "_coverage_notes", None)
+                        if isinstance(notes, list):
+                            notes.append(f"第{chunk_idx}片统稿达到 token 上限，已保留原稿")
+                        return cleaned
                     edited_chunks.append(edited)
                 except Exception as e:
                     raise RuntimeError(f"EditorAgent 第{chunk_idx}片统稿失败: {e}") from e
@@ -4475,9 +4493,11 @@ class FusionResearchBot:
             target_chars = pages * target_chars_per_page
             target_threshold_chars = int(target_chars * target_length_ratio)
             before_chars = len(ch or "")
+            response_meta: Dict[str, object] = {}
             record: Dict[str, object] = {
                 "chapter_index": i + 1,
                 "source_citation_count": source_count,
+                "finish_reason": None,
                 "unmatched_count": 0,
                 "dropped_count": 0,
                 "unmatched_markers": [],
@@ -4523,7 +4543,7 @@ class FusionResearchBot:
             try:
                 candidate = self._agent_call(
                     "editor", [{"role": "user", "content": prompt}], max_tokens=4000,
-                    chapter_index=i + 1)
+                    chapter_index=i + 1, response_meta=response_meta)
             except Exception as e:
                 failures += 1
                 reviewed.append(ch)
@@ -4532,6 +4552,7 @@ class FusionResearchBot:
                 continue
             snapshots[-1]["candidate"] = candidate
             record["candidate_chars"] = len(candidate or "")
+            record["finish_reason"] = response_meta.get("finish_reason")
             out = (candidate or "").strip()
             if not out:
                 failures += 1
@@ -4567,6 +4588,19 @@ class FusionResearchBot:
                     record, ch, "invalid_candidate", citation_stats, rolled_back=True
                 )
                 logger.warning(f"[EditorAgent] 第{i+1}章统稿返回元回复或无效正文，保留原稿")
+                continue
+            if response_meta.get("finish_reason") == "length":
+                failures += 1
+                reviewed.append(ch)
+                finish_record(
+                    record, ch, "length_truncated", citation_stats, rolled_back=True
+                )
+                logger.warning(
+                    f"[EditorAgent] 第{i+1}章统稿因 output budget 截断，保留原稿"
+                )
+                notes = getattr(self, "_coverage_notes", None)
+                if isinstance(notes, list):
+                    notes.append(f"第{i+1}章统稿输出达到 token 上限，已回退保留原稿")
                 continue
             if citation_triggered or shortening_triggered:
                 failures += 1

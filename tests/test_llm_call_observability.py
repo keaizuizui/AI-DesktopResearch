@@ -92,6 +92,22 @@ def capture_llm_logs(caplog):
     caplog.set_level(logging.DEBUG, logger="xiaozui")
 
 
+def test_response_meta_exposes_finish_reason_without_changing_return_type():
+    content = "完整候选正文"
+    client, _ = make_client(make_response(content=content, finish_reason="length"))
+    meta = {}
+
+    result = client.chat(
+        [{"role": "user", "content": "test"}],
+        model="model-x",
+        role="editor",
+        response_meta=meta,
+    )
+
+    assert result == content
+    assert meta["finish_reason"] == "length"
+
+
 def test_success_logs_finish_reason_token_categories_and_raw_length(caplog):
     content = OUTPUT_SENTINEL + "一二三四五" * 2
     client, completions = make_client(make_response(

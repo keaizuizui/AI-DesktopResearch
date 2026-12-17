@@ -832,7 +832,10 @@ class LLMClient:
         chapter_index: Optional[int] = None,
         chunk_index: Optional[int] = None,
         reasoning_effort: Optional[str] = None,
+        response_meta: Optional[Dict[str, object]] = None,
     ) -> str:
+        if isinstance(response_meta, dict):
+            response_meta.clear()
         if not self.available:
             raise RuntimeError("大模型 API Key 未配置")
         m = model or self.cfg.get("write_model", "deepseek-flash")
@@ -889,6 +892,9 @@ class LLMClient:
                 resp = self._client.chat.completions.create(**kwargs)
                 choice = resp.choices[0]
                 result = choice.message.content or ""
+                finish_reason = getattr(choice, "finish_reason", None)
+                if isinstance(response_meta, dict):
+                    response_meta["finish_reason"] = finish_reason
                 usage = getattr(resp, "usage", None)
                 total_tokens = self._usage_value(usage, "total_tokens")
                 # token 统计回调保持原有单整数签名
@@ -901,7 +907,7 @@ class LLMClient:
                     **base_event,
                     "status": "success",
                     "elapsed_ms": int((time.perf_counter() - attempt_started) * 1000),
-                    "finish_reason": getattr(choice, "finish_reason", None),
+                    "finish_reason": finish_reason,
                     "input_tokens": self._usage_value(usage, "prompt_tokens"),
                     "output_tokens": self._usage_value(usage, "completion_tokens"),
                     "reasoning_tokens": self._usage_details_value(

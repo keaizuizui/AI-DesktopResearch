@@ -43,6 +43,74 @@ def test_editorial_review_rejects_meta_reply_and_keeps_source():
     assert len(calls) == 1
 
 
+def test_editorial_review_rolls_back_length_truncated_candidate():
+    source = (
+        "### 市场规模\n\n"
+        + "公开数据显示市场规模持续扩张，头部企业加速布局渠道。[1]" * 8
+    )
+    # 足够长且保留引用，确保只由 finish_reason=length 触发回退。
+    candidate = source.replace("公开数据显示", "据公开资料显示")
+    observed_meta = []
+
+    def agent_call(role, messages, **kwargs):
+        meta = kwargs["response_meta"]
+        meta["finish_reason"] = "length"
+        observed_meta.append(meta)
+        return candidate
+
+    bot = bare_bot(_agent_call=agent_call)
+    out = bot._editorial_review_chapters([source])
+
+    assert out == [source]
+    record = bot._editorial_citation_audit["chapters"][0]
+    assert record["reason"] == "length_truncated"
+    assert record["finish_reason"] == "length"
+    assert record["rolled_back"] is True
+    assert observed_meta[0]["finish_reason"] == "length"
+
+
+@pytest.mark.parametrize("chunk_words", [100000, 1])
+def test_editor_length_truncation_keeps_source_without_chapter_review(chunk_words):
+    source = "### 市场规模\n\n" + (
+        "2025 年市场规模为 100 亿元[1]。" * 80
+        if chunk_words == 1 else "2025 年市场规模为 100 亿元[1]。"
+    )
+    calls = []
+
+    def agent_call(role, messages, **kwargs):
+        calls.append(kwargs)
+        kwargs["response_meta"]["finish_reason"] = "length"
+        return "### 市场规模\n\n被截断的统稿"
+
+    bot = bare_bot(
+        cfg={"editor_chunk_words": chunk_words},
+        _agent_call=agent_call,
+        _editorial_review_chapters=lambda chapters: pytest.fail("截断后不应再逐章统稿"),
+    )
+
+    assert bot._editorial_review([source]) == [source]
+    assert len(calls) >= 1
+    assert all(call["response_meta"]["finish_reason"] == "length" for call in calls)
+
+
+def test_editorial_review_accepts_stop_candidate_with_response_meta():
+    source = "### 市场规模\n\n2025 年市场规模为 100 亿元[1]。"
+    rewritten = "### 市场规模\n\n据公开资料，2025 年市场规模为 100 亿元[1]。"
+
+    def agent_call(role, messages, **kwargs):
+        kwargs["response_meta"]["finish_reason"] = "stop"
+        return rewritten
+
+    bot = bare_bot(_agent_call=agent_call)
+    out = bot._editorial_review_chapters([source])
+
+    assert out[0] != source
+    record = bot._editorial_citation_audit["chapters"][0]
+    assert record["reason"] == "accepted"
+    assert record["finish_reason"] == "stop"
+    assert record["rolled_back"] is False
+
+
 def test_editorial_review_accepts_substantive_rewrite():
     source = "### 市场规模\n\n2025 年市场规模为 100 亿元[1]。"
     rewritten = "### 市场规模\n\n据公开资料，2025 年市场规模为 100 亿元[1]。"
