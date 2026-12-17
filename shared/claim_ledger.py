@@ -115,6 +115,7 @@ class GateResult:
     # 追加在末尾，避免改变旧代码按位置构造 GateResult 的参数顺序。
     invalid_citation_claims: List[Claim] = field(default_factory=list)
     invalid_citation_indices: List[Any] = field(default_factory=list)
+    unsupported_reason_counts: Dict[str, int] = field(default_factory=dict)
 
 
 # ============================================================
@@ -371,6 +372,19 @@ class QualityGate:
                 if idx not in invalid_citation_indices:
                     invalid_citation_indices.append(idx)
 
+        # 只解释既有 unsupported 集合，不改变状态、门禁或支持率分母。
+        unsupported_reason_counts = {
+            "no_citation": 0, "invalid_citation": 0, "other_inferred": 0,
+        }
+        for claim in no_source:
+            indices = claim.meta.get("citation_indices") or []
+            invalid = claim.meta.get("invalid_citation_indices") or []
+            if indices and len(invalid) == len(indices):
+                unsupported_reason_counts["invalid_citation"] += 1
+            else:
+                unsupported_reason_counts["no_citation"] += 1
+        unsupported_reason_counts["other_inferred"] = len(other_inferred)
+
         warnings = []
         if missing_claims:
             warning = "正文存在但未提取到声明，来源与数值均未验证"
@@ -415,6 +429,7 @@ class QualityGate:
             warnings=warnings,
             invalid_citation_claims=invalid_citation_claims,
             invalid_citation_indices=invalid_citation_indices,
+            unsupported_reason_counts=unsupported_reason_counts,
             summary=summary,
             claim_count=len(all_claims),
             extracted_claim_count=extracted_claim_count,
@@ -809,6 +824,18 @@ def _claim_clause_bounds(text: str, anchor_start: int, anchor_end: int):
     return previous_clause_start, clause_start, clause_end
 
 
+def _deduplicate_adjacent_citation_indices(indices: List) -> tuple:
+    """只折叠相邻的相同引用，保留 [1][2][1] 这类非连续顺序。"""
+    normalized: List = []
+    duplicate_count = 0
+    for index in indices or []:
+        if normalized and normalized[-1] == index:
+            duplicate_count += 1
+        else:
+            normalized.append(index)
+    return normalized, duplicate_count
+
+
 def _citation_indices_for_claim(
     sentence: str,
     claim_value: str = "",
@@ -936,6 +963,9 @@ def extract_claims_from_llm(
             indices = _citation_indices_for_claim(
                 sentence, value, anchor_span=anchor_span
             )
+        indices, duplicate_citation_count = _deduplicate_adjacent_citation_indices(
+            indices
+        )
         resolved = [_citation_source_at_index(idx, materials or []) for idx in indices]
         valid = [item for item in resolved
                  if item[0] and item[1] and not any(marker in item[1] for marker in
@@ -1005,6 +1035,7 @@ def extract_claims_from_llm(
                 "verified_citation_indices": verified,
                 "number_miss_citation_indices": missed,
                 "invalid_citation_indices": [item[0] for item in invalid],
+                "duplicate_citation_count": duplicate_citation_count,
                 "source_grade": tier,
                 "claim_nature": nature,
                 "source_title": title,

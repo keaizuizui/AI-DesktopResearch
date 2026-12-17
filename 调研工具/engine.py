@@ -2458,17 +2458,70 @@ class FusionResearchBot:
 
     @staticmethod
     def _is_placeholder_chapter(text: str) -> bool:
-        """检测章节正文是否为空或模型占位回复"""
+        """判断是否为空稿、占位回复或明显结构残缺的候选稿。
+
+        篇幅低于目标字数不属于这里的失败，仍由既有字数策略处理。
+        """
         t = (text or "").strip()
-        body = re.sub(r"^#+\s*第[^\n]*\n?", "", t).strip()
-        if len(body) < 80:
+        if not t:
+            return True
+        if not analyze_chapter(t)["valid"]:
             return True
         markers = (
             "未收到本章正文", "请提供后润色", "未收到报告", "无法提取核心发现",
             "本章无素材", "本章生成失败", "本章补搜",
             "AI 知识填充未产出有效正文", "AI 知识填充已关闭",
         )
-        return any(m in t for m in markers)
+        if any(m in t for m in markers):
+            return True
+
+        # chapter_guard 主要检查章末断表；真实样本中残缺行后面还可能有过渡段。
+        # GFM 允许省略尾部单元格，因此必须同时满足：多列表、同表已有闭合行、
+        # 当前行缺列且未闭合、末尾数字后粘连连续引用，避免误伤普通不规则表格。
+        lines = t.splitlines()
+        separator_re = re.compile(
+            r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$"
+        )
+        citation_tail_re = re.compile(r"\d(?P<ref>\[\d+\])(?:\s*(?P=ref)){2,}\s*$")
+
+        def _cell_count(line: str) -> int:
+            value = line.strip()
+            if value.startswith("|"):
+                value = value[1:]
+            if value.endswith("|"):
+                value = value[:-1]
+            return len(value.split("|")) if value else 0
+
+        for i, line in enumerate(lines):
+            stripped = line.rstrip()
+            if not stripped or stripped.endswith("|") or "|" not in stripped:
+                continue
+            if not citation_tail_re.search(stripped):
+                continue
+            separator_index = None
+            for j in range(i - 1, -1, -1):
+                previous = lines[j]
+                if not previous.strip() or "|" not in previous:
+                    break
+                if separator_re.match(previous.strip()):
+                    separator_index = j
+                    break
+            if separator_index is None:
+                continue
+            expected = _cell_count(lines[separator_index])
+            actual = _cell_count(stripped)
+            if expected < 3 or actual >= expected:
+                continue
+            has_closed_data_row = any(
+                lines[k].rstrip().endswith("|")
+                and _cell_count(lines[k]) == expected
+                for k in range(separator_index + 1, i)
+                if lines[k].strip()
+            )
+            if has_closed_data_row:
+                logger.warning("[章节检查] 表格行缺列且引用尾部异常，判为疑似截断")
+                return True
+        return False
 
     @staticmethod
     def _chapter_char_count(text: str) -> int:
@@ -3194,8 +3247,20 @@ class FusionResearchBot:
                     logger.warning(f"[写作] 第{idx+1}章定向补搜失败: {e}")
             # 所有扩写/重写完成后统一校验，避免未校验的替换稿直接落盘
             if self.cfg.get("enable_self_check_writing", True):
-                draft = self._factcheck_chapter(draft, ch["title"], idx)
-            draft = self._sanitize_chapter_output(self.critic_and_rewrite(draft, ch["title"]))
+                factchecked = self._sanitize_chapter_output(
+                    self._factcheck_chapter(draft, ch["title"], idx)
+                )
+                if not self._is_placeholder_chapter(factchecked):
+                    draft = factchecked
+                else:
+                    logger.warning(f"[写作] 第{idx+1}章自检重写无效，保留自检前候选")
+            reviewed = self._sanitize_chapter_output(
+                self.critic_and_rewrite(draft, ch["title"])
+            )
+            if not self._is_placeholder_chapter(reviewed):
+                draft = reviewed
+            else:
+                logger.warning(f"[写作] 第{idx+1}章审稿重写为空、占位或结构残缺，保留审稿前候选")
             # 编造核查改为全篇一次（_step_quality_check → _fabrication_check_all），
             # 不再逐章调用 LLM，避免 N 次调用和“只看前 15 条素材”的假阳性。
             self.global_context.update_from_chapter(draft, ch["title"], self.llm)
@@ -3742,8 +3807,64 @@ class FusionResearchBot:
             chapter_text += "".join(lines)
         return chapter_text
 
+    def _review_budget_settings(self) -> Dict[str, int]:
+        """审稿 JSON 的保守预算；配置异常时回落默认，不阻断主流程。"""
+        cfg = getattr(self, "cfg", {})
+        defaults = {
+            "review_max_tokens": 1500,
+            "review_max_issues": 3,
+            "review_max_description_chars": 120,
+            "review_max_location_chars": 160,
+        }
+        settings = {}
+        for key, default in defaults.items():
+            try:
+                value = int(cfg.get(key, default))
+            except (TypeError, ValueError, AttributeError):
+                value = default
+            settings[key] = max(1, value)
+        return settings
+
+    @staticmethod
+    def _review_output_contract(settings: Dict[str, int]) -> str:
+        return (
+            f"- 最多输出 {settings['review_max_issues']} 条 issues；"
+            "只保留最严重、最需要修正的问题，按 high → medium → low 排序\n"
+            f"- 每条 description 不超过 {settings['review_max_description_chars']} 字，"
+            f"location 不超过 {settings['review_max_location_chars']} 字；"
+            "不要粘贴整段原文\n"
+            "- overall_comment 不超过 50 字\n"
+        )
+
+    @staticmethod
+    def _bound_review_issues(issues, settings: Dict[str, int]) -> List[Dict]:
+        """高严重度优先并限制条数/字段长度，避免审稿 JSON 与重写提示无界。"""
+        if not isinstance(issues, list):
+            return []
+        severity_rank = {"high": 0, "medium": 1, "low": 2}
+        rows = []
+        for original in issues:
+            if not isinstance(original, dict):
+                continue
+            row = dict(original)
+            for field, limit_key in (
+                ("description", "review_max_description_chars"),
+                ("location", "review_max_location_chars"),
+            ):
+                value = row.get(field)
+                if isinstance(value, str):
+                    row[field] = value[:settings[limit_key]]
+            severity = str(row.get("severity", "") or "").strip().lower()
+            rows.append((severity_rank.get(severity, 3), row))
+        rows.sort(key=lambda item: item[0])
+        return [
+            row for _, row in rows[:settings["review_max_issues"]]
+        ]
+
     def critic_and_rewrite_legacy(self, chapter_text: str, chapter_title: str) -> str:
         """备份：原单人审稿逻辑（保留作为回退）。"""
+        review_settings = self._review_budget_settings()
+        review_contract = self._review_output_contract(review_settings)
         critic_prompt = f"""【角色】极其挑剔的资深审稿人
 【任务】对章节进行严格质量审查
 
@@ -3760,7 +3881,7 @@ class FusionResearchBot:
 【输出要求】
 - 只输出纯JSON对象，不要任何其他文字
 - 确保JSON语法100%正确
-- 标准格式：
+{review_contract}- 标准格式：
 {{
   "issues": [
     {{
@@ -3775,14 +3896,19 @@ class FusionResearchBot:
   "overall_comment": "总体评价（50字以内）"
 }}"""
         try:
-            raw = self._agent_call("factcheck", [{"role": "user", "content": critic_prompt}], max_tokens=1500, json_mode=True)
+            raw = self._agent_call(
+                "factcheck", [{"role": "user", "content": critic_prompt}],
+                max_tokens=review_settings["review_max_tokens"], json_mode=True,
+            )
             critique = safe_json_loads(raw, {})
             if not isinstance(critique, dict):
                 return chapter_text
         except Exception:
             return chapter_text
 
-        issues = critique.get("issues", [])
+        issues = self._bound_review_issues(
+            critique.get("issues", []), review_settings,
+        )
         rewrite_needed = critique.get("rewrite_needed", False)
         if not rewrite_needed or not issues:
             return chapter_text
@@ -3812,6 +3938,8 @@ class FusionResearchBot:
         """
         if "【AI训练知识】" in (chapter_text or ""):
             return chapter_text
+        review_settings = self._review_budget_settings()
+        review_contract = self._review_output_contract(review_settings)
         critic_prompt_fwd = f"""【角色】极其挑剔的资深审稿人
 【任务】对章节进行严格质量审查
 
@@ -3828,7 +3956,7 @@ class FusionResearchBot:
 【输出要求】
 - 只输出纯JSON对象，不要任何其他文字
 - 确保JSON语法100%正确
-- 标准格式：
+{review_contract}- 标准格式：
 {{
   "issues": [
     {{
@@ -3863,7 +3991,7 @@ class FusionResearchBot:
 【输出要求】
 - 只输出纯JSON对象，不要任何其他文字
 - 确保JSON语法100%正确
-- 标准格式：
+{review_contract}- 标准格式：
 {{
   "issues": [
     {{
@@ -3888,7 +4016,7 @@ class FusionResearchBot:
         def _review(prompt, direction):
             raw = self._agent_call(
                 "factcheck", [{"role": "user", "content": prompt}],
-                max_tokens=1500, json_mode=True)
+                max_tokens=review_settings["review_max_tokens"], json_mode=True)
             return safe_json_loads(raw, {})
 
         if self.cfg.get("enable_parallel_review", True):
@@ -3920,8 +4048,9 @@ class FusionResearchBot:
             logger.info("[审稿] 双向审稿不完整，回退legacy")
             return self.critic_and_rewrite_legacy(chapter_text, chapter_title)
 
-        fwd_issues = fwd_critique.get("issues", [])
-        rev_issues = rev_critique.get("issues", [])
+        # 交集必须使用完整列表；若先各裁 3 条，可能丢掉双方共同发现。
+        fwd_issues = [i for i in fwd_critique.get("issues", []) if isinstance(i, dict)]
+        rev_issues = [i for i in rev_critique.get("issues", []) if isinstance(i, dict)]
         fwd_needed = fwd_critique.get("rewrite_needed", False)
         rev_needed = rev_critique.get("rewrite_needed", False)
 
@@ -3965,6 +4094,7 @@ class FusionResearchBot:
             return chapter_text
 
         serious = [i for i in consensus_issues if i.get("severity") in ("high", "medium")]
+        serious = self._bound_review_issues(serious, review_settings)
         if not serious:
             return chapter_text
 

@@ -73,3 +73,45 @@ def test_detailed_api_without_source_citations_has_zero_unmatched():
     assert stats["unmatched_count"] == 0
     assert stats["dropped_count"] == 0
     assert stats["unmatched_markers"] == []
+
+
+def test_adjacent_duplicate_markers_are_collapsed_without_removing_distinct_ones():
+    source = "甲营收100亿元[1]。乙门店20家[1]。丙营收30亿元[2]。"
+    rewritten = "甲营收100亿元，乙门店20家，丙营收30亿元。"
+
+    restored, stats = rc.preserve_citation_markers_with_stats(source, rewritten)
+
+    assert restored == "甲营收100亿元，乙门店20家，丙营收30亿元。[2][1]"
+    assert stats["deduplicated_count"] == 1
+    assert stats["deduplicated_markers"] == ["[1]"]
+    assert stats["unmatched_count"] == 0
+    assert stats["dropped_count"] == 0
+
+
+def test_existing_adjacent_duplicate_markers_are_normalized_even_without_source_citations():
+    restored, stats = rc.preserve_citation_markers_with_stats(
+        "源句没有引用。", "最终正文保留[11][11][11]和[12]。"
+    )
+
+    assert restored == "最终正文保留[11]和[12]。"
+    assert stats["deduplicated_count"] == 2
+    assert stats["deduplicated_markers"] == ["[11]", "[11]"]
+
+
+def test_source_adjacent_duplicates_are_not_restored_again():
+    restored, stats = rc.preserve_citation_markers_with_stats(
+        "事实[1][1]。", "事实[1]。"
+    )
+
+    assert restored == "事实[1]。"
+    assert restored.count("[1]") == 1
+    assert stats["unmatched_count"] == 0
+
+
+def test_question_mark_audit_markers_are_not_collapsed():
+    restored, stats = rc.preserve_citation_markers_with_stats(
+        "源句没有引用。", "越界位置为[?][?]。"
+    )
+
+    assert restored == "越界位置为[?][?]。"
+    assert stats["deduplicated_count"] == 0

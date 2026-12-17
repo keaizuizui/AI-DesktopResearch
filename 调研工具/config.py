@@ -544,6 +544,14 @@ DEFAULT_CONFIG = {
     "enable_global_context_extraction": False,
     # 双向审稿可并行执行；关闭后恢复顺序调用。
     "enable_parallel_review": True,
+    # 按逻辑角色控制推理强度；仅显式配置的角色发送该参数。
+    # 证据仅支持默认收敛 writer；其他角色保持服务端默认，{} 可整体回滚。
+    "reasoning_effort_by_role": {"writer": "none"},
+    # 审稿 JSON 仍沿用 1500 tokens，通过限制条数和字段长度降低截断概率。
+    "review_max_tokens": 1500,
+    "review_max_issues": 3,
+    "review_max_description_chars": 120,
+    "review_max_location_chars": 160,
     # 两次补搜仍无素材时，用 AI 训练知识填充章节，标题标注【AI训练知识】
     # 关闭后：日志报错，可在【控制面修改】输入关键词（逗号分隔）后点【补搜本章】
     "enable_ai_knowledge_fallback": True,
@@ -767,6 +775,38 @@ class LLMClient:
         return cls._usage_value(details, name)
 
     @staticmethod
+    def _normalize_reasoning_effort(value):
+        if not isinstance(value, str):
+            return None
+        value = value.strip().lower()
+        return value if value in {"none", "low", "high", "max"} else None
+
+    def _resolve_reasoning_effort(self, role, model_role, explicit):
+        # 显式调用参数优先；非法值按未配置处理，避免打挂所有兼容服务。
+        if explicit is not None:
+            return self._normalize_reasoning_effort(explicit)
+        mapping = self.cfg.get(
+            "reasoning_effort_by_role",
+            DEFAULT_CONFIG["reasoning_effort_by_role"],
+        )
+        if not isinstance(mapping, dict):
+            return None
+        for key in dict.fromkeys((role, model_role or role)):
+            if key in mapping:
+                return self._normalize_reasoning_effort(mapping[key])
+        return None
+
+    @staticmethod
+    def _is_unsupported_reasoning_effort_error(message):
+        message = (message or "").lower()
+        if "reasoning_effort" not in message:
+            return False
+        return any(token in message for token in (
+            "unsupported", "not supported", "unknown", "unrecognized",
+            "unexpected", "invalid", "not permitted",
+        ))
+
+    @staticmethod
     def _emit_call_event(fields):
         # 只输出标量元数据；禁止把 messages、响应正文或异常正文放入事件。
         try:
@@ -791,6 +831,7 @@ class LLMClient:
         route: Optional[str] = None,
         chapter_index: Optional[int] = None,
         chunk_index: Optional[int] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> str:
         if not self.available:
             raise RuntimeError("大模型 API Key 未配置")
@@ -817,6 +858,13 @@ class LLMClient:
             "model": m, "messages": msgs, "temperature": temp,
             "max_tokens": max_tokens, "timeout": timeout,
         }
+        effective_model_role = model_role or role
+        resolved_effort = self._resolve_reasoning_effort(
+            role, effective_model_role, reasoning_effort,
+        )
+        effort_enabled = resolved_effort is not None
+        if effort_enabled:
+            kwargs["reasoning_effort"] = resolved_effort
         use_json_mode = json_mode and self.cfg.get("json_mode_available", True)
         for attempt in range(3):
             attempt_started = time.perf_counter()
@@ -828,6 +876,8 @@ class LLMClient:
                 "model": m,
                 "attempt": attempt + 1,
                 "max_attempts": 3,
+                "max_tokens": max_tokens,
+                "reasoning_effort": kwargs.get("reasoning_effort"),
                 "chapter_index": chapter_index,
                 "chunk_index": chunk_index,
             }
@@ -880,7 +930,11 @@ class LLMClient:
                     "raw_output_chars": None,
                     "error_type": error_type,
                 })
-                if "response_format" in err_msg.lower() or "json_object" in err_msg.lower():
+                if effort_enabled and self._is_unsupported_reasoning_effort_error(err_msg):
+                    logger.warning("[API] reasoning_effort 不受支持，移除后重试")
+                    kwargs.pop("reasoning_effort", None)
+                    effort_enabled = False
+                elif "response_format" in err_msg.lower() or "json_object" in err_msg.lower():
                     logger.warning("[API] response_format 不支持，降级重试")
                     use_json_mode = False
                 else:

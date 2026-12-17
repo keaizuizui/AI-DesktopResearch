@@ -388,3 +388,124 @@ def test_chunk_editorial_review_passes_one_based_chunk_index():
 
     assert len(calls) == 3
     assert calls == [1, 2, 3]
+
+
+def test_default_reasoning_effort_mapping_only_enables_writer_none():
+    mapping = config_module.DEFAULT_CONFIG["reasoning_effort_by_role"]
+
+    assert mapping == {"writer": "none"}
+
+
+def test_writer_default_effort_applies_when_config_key_is_missing():
+    client, completions = make_client(make_response(content="正文"))
+
+    client.chat([{"role": "user", "content": "prompt"}], role="writer")
+
+    assert completions.calls[0]["reasoning_effort"] == "none"
+
+
+def test_empty_role_effort_mapping_explicitly_disables_parameter():
+    client, completions = make_client(make_response(content="正文"))
+    client.cfg["reasoning_effort_by_role"] = {}
+
+    client.chat([{"role": "user", "content": "prompt"}], role="writer")
+
+    assert "reasoning_effort" not in completions.calls[0]
+
+
+def test_agent_role_mapping_sends_writer_effort_only_for_configured_role():
+    client, completions = make_client([
+        make_response(content="writer"),
+        make_response(content="factcheck"),
+        make_response(content="editor"),
+        make_response(content="planner"),
+    ])
+    client.cfg["reasoning_effort_by_role"] = {"writer": "none"}
+    bot = make_routing_bot(client)
+
+    for role in ("writer", "factcheck", "editor", "planner"):
+        bot._agent_call(role, [{"role": "user", "content": "prompt"}])
+
+    calls = completions.calls
+    assert calls[0]["reasoning_effort"] == "none"
+    for call in calls[1:]:
+        assert "reasoning_effort" not in call
+
+
+def test_role_mapping_and_explicit_chat_argument_can_enable_other_roles():
+    client, completions = make_client([
+        make_response(content="factcheck"),
+        make_response(content="explicit"),
+    ])
+    client.cfg["reasoning_effort_by_role"] = {"factcheck": "low"}
+    bot = make_routing_bot(client)
+
+    bot._agent_call("factcheck", [{"role": "user", "content": "prompt"}])
+    client.chat(
+        [{"role": "user", "content": "prompt"}],
+        role="factcheck",
+        reasoning_effort="high",
+    )
+
+    assert [call["reasoning_effort"] for call in completions.calls] == [
+        "low", "high",
+    ]
+
+
+@pytest.mark.parametrize("mapping", [
+    ["not", "a", "mapping"],
+    {"writer": "unsupported-effort"},
+    {"writer": 7},
+])
+def test_invalid_reasoning_effort_config_does_not_override_explicit_argument(mapping):
+    client, completions = make_client(make_response(content="正文"))
+    client.cfg["reasoning_effort_by_role"] = mapping
+
+    assert client.chat(
+        [{"role": "user", "content": "prompt"}],
+        role="writer",
+        reasoning_effort="low",
+    ) == "正文"
+
+    assert completions.calls[0]["reasoning_effort"] == "low"
+
+
+def test_server_rejecting_reasoning_effort_retries_without_parameter(
+    caplog, monkeypatch,
+):
+    monkeypatch.setattr(config_module.time, "sleep", lambda _seconds: None)
+    client, completions = make_client([
+        RuntimeError("Unsupported parameter: reasoning_effort"),
+        make_response(content=" recovered "),
+    ])
+    client.cfg["reasoning_effort_by_role"] = {"writer": "none"}
+
+    result = client.chat(
+        [{"role": "user", "content": "prompt"}],
+        role="writer",
+        max_tokens=777,
+    )
+
+    assert result == " recovered "
+    assert len(completions.calls) == 2
+    assert completions.calls[0]["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in completions.calls[1]
+    events = llm_events(caplog)
+    assert [event["status"] for event in events] == ["retry", "success"]
+    assert all(event["max_tokens"] == 777 for event in events)
+
+
+def test_success_event_records_max_tokens_and_effective_reasoning_effort(caplog):
+    client, _ = make_client(make_response(content="正文"))
+    client.cfg["reasoning_effort_by_role"] = {"writer": "none"}
+
+    client.chat(
+        [{"role": "user", "content": "prompt"}],
+        role="writer",
+        max_tokens=321,
+    )
+
+    event = llm_events(caplog)[0]
+    assert event["max_tokens"] == 321
+    assert event["reasoning_effort"] == "none"
+    assert event["raw_output_chars"] == len("正文")

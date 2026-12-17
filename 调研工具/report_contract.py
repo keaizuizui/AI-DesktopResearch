@@ -229,6 +229,25 @@ def citation_sentence_similarity(source: str, target: str) -> float:
     return ratio
 
 
+_ADJACENT_DUPLICATE_CITATION_RE = re.compile(
+    r"(\[\d+\])(?:[ \t]*\1)+"
+)
+
+
+def _deduplicate_adjacent_citations(text: str) -> Tuple[str, int, List[str]]:
+    """折叠同一位置的重复标记；不同编号及跨正文出现的同编号保持不变。"""
+    removed: List[str] = []
+
+    def _collapse(match: re.Match) -> str:
+        marker = match.group(1)
+        count = len(_CITATION_RE.findall(match.group(0)))
+        removed.extend([marker] * max(0, count - 1))
+        return marker
+
+    normalized = _ADJACENT_DUPLICATE_CITATION_RE.sub(_collapse, text or "")
+    return normalized, len(removed), removed
+
+
 def preserve_citation_markers_with_stats(
     source: str, rewritten: str
 ) -> Tuple[str, Dict[str, object]]:
@@ -236,14 +255,23 @@ def preserve_citation_markers_with_stats(
 
     ``unmatched_count``/``dropped_count`` 按源引用出现次数统计；
     ``unmatched_markers`` 保留对应标记，便于调用方记录或审计。
-    既有目标句中的标记不会被删除。
+    同一位置连续重复的标记会折叠，并通过 ``deduplicated_*`` 记录；
+    不同编号及不同事实上的同编号引用不会被删除。
     """
-    source = source or ""
-    rewritten = rewritten or ""
+    source, source_duplicates, source_duplicate_markers = (
+        _deduplicate_adjacent_citations(source or "")
+    )
+    rewritten, deduplicated_count, deduplicated_markers = (
+        _deduplicate_adjacent_citations(rewritten or "")
+    )
+    deduplicated_count += source_duplicates
+    deduplicated_markers = source_duplicate_markers + deduplicated_markers
     empty_stats: Dict[str, object] = {
         "unmatched_count": 0,
         "dropped_count": 0,
         "unmatched_markers": [],
+        "deduplicated_count": deduplicated_count,
+        "deduplicated_markers": deduplicated_markers,
     }
     if not _CITATION_RE.search(source):
         return rewritten, empty_stats
@@ -344,17 +372,27 @@ def preserve_citation_markers_with_stats(
         pos = tgt_end
         while pos > tgt_start and target_text[pos - 1] in "\r\n":
             pos -= 1
+        # 先按源出现次数补回，再由相邻去重折叠同位置重复；
+        # Counter 仍会核减目标句中已经存在的引用标记。
         markers = "".join(marker * count for marker, count in need.items())
         insertions.append((pos, markers))
 
     for pos, add in sorted(insertions, key=lambda x: x[0], reverse=True):
         target_text = target_text[:pos] + add + target_text[pos:]
 
+    target_text, added_dupes, added_markers = _deduplicate_adjacent_citations(
+        target_text
+    )
+    deduplicated_count += added_dupes
+    deduplicated_markers.extend(added_markers)
+
     unmatched.extend(pending_citation_only)
     stats: Dict[str, object] = {
         "unmatched_count": len(unmatched),
         "dropped_count": len(unmatched),
         "unmatched_markers": list(unmatched),
+        "deduplicated_count": deduplicated_count,
+        "deduplicated_markers": deduplicated_markers,
     }
     return target_text, stats
 

@@ -83,6 +83,22 @@ def test_uncited_later_clause_does_not_inherit_previous_fact_citation():
     assert by_value["20家"].meta["citation_indices"] == []
 
 
+def test_ledger_normalizes_adjacent_duplicate_citation_indices():
+    materials = [_material("甲营收100亿元。")]
+    ledger = ClaimLedger()
+
+    claims = extract_claims_from_llm(
+        "甲营收100亿元[1][1][1]。",
+        writer="test.duplicate_indices",
+        ledger=ledger,
+        materials=materials,
+    )
+
+    assert claims[0].meta["citation_indices"] == [1]
+    assert claims[0].meta["verified_citation_indices"] == [1]
+    assert claims[0].meta["duplicate_citation_count"] == 2
+
+
 def test_adjacent_multiple_citations_are_checked_until_support_is_found():
     materials = [
         _material("第一篇没有提到目标数值。", url="https://example.com/1"),
@@ -184,6 +200,32 @@ def test_out_of_range_citation_is_unsupported_and_visible_to_gate():
     result = QualityGate(ledger).run_gate()
     assert result.passed is False
     assert result.unsupported_claims == [claim]
+
+
+def test_gate_summarizes_no_citation_and_invalid_citation_reasons_separately():
+    ledger = ClaimLedger()
+    extract_claims_from_llm(
+        "甲营收100亿元。", writer="test.reason.no_citation", ledger=ledger,
+        materials=[_material("甲营收100亿元。")],
+    )
+    extract_claims_from_llm(
+        "乙门店20家[99]。", writer="test.reason.invalid", ledger=ledger,
+        materials=[_material("乙门店20家。")],
+    )
+    ledger.register_claim(
+        "推断", "行业可能集中", status=ClaimStatus.INFERRED,
+        writer="test.reason.inferred",
+    )
+
+    result = QualityGate(ledger).run_gate()
+
+    assert len(result.unsupported_claims) == 3
+    assert getattr(result, "unsupported_reason_counts", None) == {
+        "no_citation": 1,
+        "invalid_citation": 1,
+        "other_inferred": 1,
+    }
+    assert result.passed is False
 
 
 def test_empty_text_and_unloaded_materials_do_not_crash():
