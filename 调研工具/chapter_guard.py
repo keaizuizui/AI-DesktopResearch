@@ -81,6 +81,25 @@ _CUTOFF_PHRASE_RE = re.compile(
 )
 _UNFINISHED_HEADING_RE = re.compile(r"[，,、：:；;–—-]$|" + _CUTOFF_PHRASE_RE.pattern)
 _TERMINAL_PUNCT = "。！？!?；;…”\"」』）)]"
+_COMPLETE_BODY_END_RE = re.compile(r"[。！？!?][”\"’」』）)]*$")
+_NOMINAL_FRAGMENT_RE = re.compile(
+    r"^(?P<modifier>[\u3400-\u4dbf\u4e00-\u9fff]{2,8})的"
+    r"(?P<head>[\u3400-\u4dbf\u4e00-\u9fff]{2,6})$"
+)
+_NOMINAL_MODIFIER_BLOCK_RE = re.compile(
+    r"本章|下一章|上一章|前文|后文|综上|总之|此外|同时|但是|然而|因此|"
+    r"所以|首先|其次|最后|接下来|例如|比如|其中|分析|讨论|探讨|说明|"
+    r"显示|表明|认为|指出|预计|将|应|需|可|要"
+)
+# “规格优势”“规模优势”等是完整偏正短语；只有单独落在“规格”等
+# 量化/属性中心词上才像未写完的宾语，避免把完整名词短语误判为断尾。
+_NOMINAL_INCOMPLETE_HEAD_SUFFIXES = (
+    "规格", "价格", "规模", "份额", "增速", "数量", "结构", "能力",
+    "占比", "水平", "数据", "现状", "布局", "路径", "模式", "进展",
+)
+_REFERENCE_HEADING_RE = re.compile(
+    r"^\s{0,3}#{1,6}\s+(?:参考文献|参考资料|引用文献|资料来源|来源)\s*$"
+)
 
 _NORMALIZE_PUNCT_RE = re.compile(
     r"[\s\*`>『』「」\"'“”‘’：:，,。．\.、；;（）()\[\]【】"
@@ -303,6 +322,60 @@ def _body_cutoff(lines: List[str], last: int, in_fence: bool, table_truncated: b
     return False
 
 
+def _trailing_noun_fragment(lines: List[str], last: int) -> bool:
+    """识别完整正文后突然出现的短名词性断尾，如“头部企业的规格”。
+
+    只接受独立短段、受限的“定语的+中心词”结构，并且前一段必须是完整
+    正文或更深一级标题。列表、表格、参考文献和含并列/叙述结构的行不判。
+    """
+    raw = lines[last].strip()
+    if not raw or raw != lines[last].rstrip().strip():
+        return False
+    if (
+        _ANY_HEADING_RE.match(raw) or _LIST_RE.match(raw)
+        or _is_table_row(raw) or raw.startswith((">", "[", "!", "```", "~~~"))
+    ):
+        return False
+    if any(_REFERENCE_HEADING_RE.match(line) for line in lines[:last]):
+        return False
+
+    compact = _CITATION_RE.sub("", raw).strip()
+    if not compact or compact[-1] in _TERMINAL_PUNCT + _CONTINUATION_PUNCT:
+        return False
+    if re.search(r"[，,、：:；;（(）)【】\[\]0-9A-Za-z]", compact):
+        return False
+    if "与" in compact or "和" in compact or "及" in compact:
+        return False
+    match = _NOMINAL_FRAGMENT_RE.fullmatch(compact)
+    if not match:
+        return False
+    modifier, head = match.group("modifier"), match.group("head")
+    if _NOMINAL_MODIFIER_BLOCK_RE.search(modifier + head):
+        return False
+    if not any(head.endswith(suffix) for suffix in _NOMINAL_INCOMPLETE_HEAD_SUFFIXES):
+        return False
+
+    previous = None
+    for index in range(last - 1, -1, -1):
+        if lines[index].strip():
+            previous = lines[index].strip()
+            break
+    if previous is None:
+        return False
+    if _ANY_HEADING_RE.match(previous):
+        top_heading = next(
+            (m for line in lines[:last] if (m := _HEADING_RE.match(line))), None
+        )
+        previous_heading = _HEADING_RE.match(previous)
+        if not top_heading or not previous_heading:
+            return False
+        return len(previous_heading.group(1)) > len(top_heading.group(1))
+    if _is_table_row(previous) or _LIST_RE.match(previous):
+        return False
+    previous_text = _CITATION_RE.sub("", previous).rstrip()
+    return bool(_COMPLETE_BODY_END_RE.search(previous_text))
+
+
 def analyze_chapter(
     text: str,
     expected_title: Optional[str] = None,
@@ -377,6 +450,9 @@ def analyze_chapter(
         lines, last, _fence_unclosed(lines), tables["truncated"]
     ):
         issues.append("sudden_cutoff")
+        truncated = True
+    elif last is not None and _trailing_noun_fragment(lines, last):
+        issues.append("trailing_noun_fragment")
         truncated = True
 
     # 去重并保持固定顺序。

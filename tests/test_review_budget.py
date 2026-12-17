@@ -4,7 +4,10 @@
 
 import json
 import sys
+import threading
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 RESEARCH_DIR = ROOT / "调研工具"
@@ -52,6 +55,37 @@ def issue(query, severity, description, location="原句"):
         "query": query,
         "severity": severity,
     }
+
+
+def make_directional_bot(outcomes, cfg=None):
+    """按调用顺序返回响应，并允许测试显式模拟 legacy。"""
+    calls = []
+
+    def agent_call(role, messages, **kwargs):
+        call = {"role": role, "messages": messages, **kwargs}
+        calls.append(call)
+        assert len(calls) <= len(outcomes), f"意外的第 {len(calls)} 次审稿调用"
+        response = outcomes[len(calls) - 1]
+        if isinstance(response, Exception):
+            raise response
+        return response if isinstance(response, str) else json.dumps(
+            response, ensure_ascii=False,
+        )
+
+    bot = object.__new__(FusionResearchBot)
+    bot.cfg = {"enable_parallel_review": False, **(cfg or {})}
+    bot._agent_call = agent_call
+    return bot, calls
+
+
+def assert_single_recovery(calls, failed_index):
+    failed = calls[failed_index]
+    recovery = calls[failed_index + 1]
+    assert recovery["reasoning_effort"] == "none"
+    assert recovery["max_tokens"] == 1500
+    assert recovery["json_mode"] is True
+    assert recovery["messages"] == failed["messages"]
+    assert "reasoning_effort" not in failed
 
 
 def test_review_defaults_keep_existing_token_budget_and_bound_json_rows():
@@ -202,3 +236,162 @@ def test_review_budget_config_can_be_tuned_without_changing_models_or_algorithm(
         assert "最多输出 2 条 issues" in prompt
         assert "description 不超过 40 字" in prompt
         assert "location 不超过 60 字" in prompt
+
+
+@pytest.mark.parametrize("invalid_review", [
+    "",
+    "not-json",
+    [],
+    {},
+    {"issues": "not-a-list", "rewrite_needed": False},
+    {"issues": [None], "rewrite_needed": False},
+    {"issues": [], "rewrite_needed": True},
+], ids=[
+    "empty",
+    "invalid-json",
+    "non-object",
+    "missing-issues",
+    "non-list-issues",
+    "no-usable-issue-rows",
+    "empty-issues-but-rewrite-needed",
+])
+def test_invalid_forward_review_gets_one_low_effort_recovery_without_legacy(
+    invalid_review,
+):
+    valid_no_rewrite = review_payload([], rewrite_needed=False)
+    bot, calls = make_directional_bot([
+        invalid_review,
+        valid_no_rewrite,
+        valid_no_rewrite,
+    ])
+    legacy_calls = []
+    bot.critic_and_rewrite_legacy = (
+        lambda *args: legacy_calls.append(args) or CHAPTER
+    )
+
+    assert bot.critic_and_rewrite(CHAPTER, "市场规模") == CHAPTER
+
+    assert len(calls) == 3
+    assert_single_recovery(calls, 0)
+    assert calls[2]["messages"] != calls[0]["messages"]
+    assert "reasoning_effort" not in calls[2]
+    assert legacy_calls == []
+
+
+def test_review_api_exception_is_not_retried_at_review_layer():
+    bot, calls = make_directional_bot([
+        RuntimeError("AuthenticationError"),
+        review_payload([], rewrite_needed=False),
+        review_payload([], rewrite_needed=False),
+    ])
+
+    assert bot.critic_and_rewrite(CHAPTER, "市场规模") == CHAPTER
+
+    # 首次异常后，反向仍执行；正向不追加 none，legacy 作为第三方 fallback。
+    assert len(calls) == 3
+    assert [call["messages"] == calls[0]["messages"] for call in calls] == [True, False, True]
+    assert all("reasoning_effort" not in call for call in calls)
+
+
+def test_invalid_reverse_review_recovers_once_without_retrying_valid_forward():
+    valid_no_rewrite = review_payload([], rewrite_needed=False)
+    bot, calls = make_directional_bot([
+        valid_no_rewrite,
+        "",
+        valid_no_rewrite,
+    ])
+    legacy_calls = []
+    bot.critic_and_rewrite_legacy = (
+        lambda *args: legacy_calls.append(args) or CHAPTER
+    )
+
+    assert bot.critic_and_rewrite(CHAPTER, "市场规模") == CHAPTER
+
+    assert len(calls) == 3
+    assert "reasoning_effort" not in calls[0]
+    assert_single_recovery(calls, 1)
+    assert legacy_calls == []
+
+
+def test_both_failed_reviews_get_at_most_two_calls_and_legacy_gets_no_retry():
+    bot, calls = make_directional_bot([""] * 5)
+
+    assert bot.critic_and_rewrite(CHAPTER, "市场规模") == CHAPTER
+
+    assert len(calls) == 5
+    assert [call.get("reasoning_effort") for call in calls] == [
+        None, "none", None, "none", None,
+    ]
+    assert calls[1]["messages"] == calls[0]["messages"]
+    assert calls[3]["messages"] == calls[2]["messages"]
+    assert calls[0]["messages"] != calls[2]["messages"]
+    # 第 5 次是现有 legacy 单审；它保持原预算且不再做空结果恢复。
+    assert calls[4]["messages"] == calls[0]["messages"]
+    assert all(call["max_tokens"] == 1500 for call in calls)
+    assert all(call["role"] == "factcheck" for call in calls)
+
+
+def test_legal_empty_issues_without_rewrite_are_not_retried():
+    bot, calls = make_directional_bot([
+        review_payload([], rewrite_needed=False),
+        review_payload([], rewrite_needed=False),
+    ])
+
+    assert bot.critic_and_rewrite(CHAPTER, "市场规模") == CHAPTER
+
+    assert len(calls) == 2
+    assert all("reasoning_effort" not in call for call in calls)
+
+
+def test_valid_issue_rows_keep_existing_merge_and_are_not_retried():
+    fwd_issue = issue("shared", "high", "共同问题")
+    rev_issue = issue("shared", "high", "共同问题")
+    bot, calls = make_directional_bot([
+        review_payload([fwd_issue]),
+        review_payload([rev_issue]),
+    ])
+    rewrites = []
+    bot._do_rewrite = lambda text, title, serious: rewrites.append(serious) or "重写正文"
+
+    assert bot.critic_and_rewrite(CHAPTER, "市场规模") == "重写正文"
+
+    assert len(calls) == 2
+    assert all("reasoning_effort" not in call for call in calls)
+    assert [row["query"] for row in rewrites[0]] == ["shared"]
+
+
+def test_parallel_recovery_is_scoped_to_failed_direction_and_prompt():
+    valid_no_rewrite = review_payload([], rewrite_needed=False)
+    lock = threading.Lock()
+    attempts = {"正向": 0, "反向": 0}
+    initial_prompts = {}
+    recovered_prompts = {}
+
+    def agent_call(role, messages, **kwargs):
+        prompt = messages[0]["content"]
+        direction = "正向" if "段落顺序已随机打乱" not in prompt else "反向"
+        with lock:
+            attempt = attempts[direction]
+            attempts[direction] += 1
+            if attempt == 0:
+                initial_prompts[direction] = messages
+            else:
+                recovered_prompts[direction] = messages
+        if direction == "正向" and attempt == 0:
+            return ""
+        assert messages == initial_prompts[direction]
+        assert kwargs["max_tokens"] == 1500
+        if attempt == 1:
+            assert kwargs["reasoning_effort"] == "none"
+        else:
+            assert "reasoning_effort" not in kwargs
+        return json.dumps(valid_no_rewrite, ensure_ascii=False)
+
+    bot = object.__new__(FusionResearchBot)
+    bot.cfg = {"enable_parallel_review": True}
+    bot._agent_call = agent_call
+    bot.critic_and_rewrite_legacy = lambda *args: pytest.fail("恢复成功后不应进入legacy")
+
+    assert bot.critic_and_rewrite(CHAPTER, "市场规模") == CHAPTER
+    assert attempts == {"正向": 2, "反向": 1}
+    assert recovered_prompts == {"正向": initial_prompts["正向"]}

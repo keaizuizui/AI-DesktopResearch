@@ -4013,11 +4013,43 @@ class FusionResearchBot:
         fwd_critique = None
         rev_critique = None
 
+        def _usable_review(critique):
+            if not isinstance(critique, dict):
+                return False
+            issues = critique.get("issues")
+            if not isinstance(issues, list):
+                return False
+            if not issues:
+                # 合法的“无问题且无需重写”不是空输出故障。
+                return not critique.get("rewrite_needed", False)
+            return any(isinstance(row, dict) for row in issues)
+
         def _review(prompt, direction):
-            raw = self._agent_call(
-                "factcheck", [{"role": "user", "content": prompt}],
-                max_tokens=review_settings["review_max_tokens"], json_mode=True)
-            return safe_json_loads(raw, {})
+            messages = [{"role": "user", "content": prompt}]
+            for attempt in range(2):
+                call_kwargs = {
+                    "max_tokens": review_settings["review_max_tokens"],
+                    "json_mode": True,
+                }
+                if attempt == 1:
+                    call_kwargs["reasoning_effort"] = "none"
+                try:
+                    raw = self._agent_call(
+                        "factcheck", messages, **call_kwargs,
+                    )
+                    critique = safe_json_loads(raw, {})
+                    if _usable_review(critique):
+                        return critique
+                    if attempt == 0:
+                        logger.warning(
+                            f"[审稿] {direction}审稿为空或缺少可用issues，"
+                            "以 reasoning_effort=none 恢复一次",
+                        )
+                except Exception:
+                    # API/认证异常已由 LLM 客户端按类别重试；审稿层不再放大。
+                    raise
+            # 恢复后仍无效：交给外层走现有 legacy，不继续递归重试。
+            return None
 
         if self.cfg.get("enable_parallel_review", True):
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="chapter-review") as executor:
@@ -4365,21 +4397,117 @@ class FusionResearchBot:
             return self._editorial_review_chapters(cleaned)
 
     def _editorial_review_chapters(self, chapters: List[str]) -> List[str]:
-        """逐章统稿兜底：保证章节数量与标题不丢失。"""
+        """逐章统稿兜底：保证章节数量、标题和既有引用不被大量丢失。"""
         logger.info(f"[EditorAgent] 逐章统稿 {len(chapters)} 章，确保章节不丢失")
+        cfg = getattr(self, "cfg", None) or {}
+        try:
+            min_dropped = max(1, int(cfg.get("editor_citation_rollback_min_dropped", 8)))
+        except (TypeError, ValueError):
+            min_dropped = 8
+        try:
+            min_drop_ratio = float(cfg.get("editor_citation_rollback_min_ratio", 0.25))
+        except (TypeError, ValueError):
+            min_drop_ratio = 0.25
+        min_drop_ratio = min(1.0, max(0.0, min_drop_ratio))
+        try:
+            min_length_ratio = float(cfg.get("editor_short_candidate_length_ratio", 0.25))
+        except (TypeError, ValueError):
+            min_length_ratio = 0.25
+        try:
+            target_length_ratio = float(cfg.get("editor_short_candidate_target_ratio", 0.35))
+        except (TypeError, ValueError):
+            target_length_ratio = 0.35
+        min_length_ratio = min(1.0, max(0.0, min_length_ratio))
+        target_length_ratio = min(1.0, max(0.0, target_length_ratio))
+        try:
+            target_chars_per_page = max(
+                1, int(cfg.get("editor_chapter_target_chars_per_page", 600))
+            )
+        except (TypeError, ValueError):
+            target_chars_per_page = 600
+
+        # 原稿/候选正文只保留在内存；落盘 artifact 仅含字符数和引用统计。
+        snapshots: List[Dict[str, object]] = []
+        audit: Dict[str, object] = {
+            "min_dropped": min_dropped,
+            "min_drop_ratio": min_drop_ratio,
+            "min_length_ratio": min_length_ratio,
+            "target_length_ratio": target_length_ratio,
+            "target_chars_per_page": target_chars_per_page,
+            "chapters": [],
+        }
+        self._editorial_chapter_snapshots = snapshots
+        self._editorial_citation_audit = audit
+
+        def finish_record(
+            record: Dict[str, object],
+            selected: str,
+            reason: str,
+            citation_stats: Optional[Dict] = None,
+            rolled_back: bool = False,
+        ) -> None:
+            stats = citation_stats or {}
+            dropped = int(stats.get("dropped_count", 0) or 0)
+            source_count = int(record["source_citation_count"])
+            record.update({
+                "unmatched_count": int(stats.get("unmatched_count", dropped) or 0),
+                "dropped_count": dropped,
+                "unmatched_markers": list(stats.get("unmatched_markers", []) or []),
+                "drop_ratio": round(dropped / source_count, 4) if source_count else 0.0,
+                "rolled_back": rolled_back,
+                "reason": reason,
+                "after_chars": len(selected or ""),
+            })
+            audit["chapters"].append(record)
+
         reviewed = []
         failures = 0
         skipped = 0
         ai_skipped = 0
+        outline = getattr(self, "outline", None)
+        outline_chapters = outline.get("chapters", []) if isinstance(outline, dict) else []
         for i, ch in enumerate(chapters):
+            source_count = len(re.findall(r"\[\d+\]", ch or ""))
+            try:
+                pages = max(1, int(outline_chapters[i].get("pages", 2) or 2))
+            except (AttributeError, IndexError, TypeError, ValueError):
+                pages = 2
+            target_chars = pages * target_chars_per_page
+            target_threshold_chars = int(target_chars * target_length_ratio)
+            before_chars = len(ch or "")
+            record: Dict[str, object] = {
+                "chapter_index": i + 1,
+                "source_citation_count": source_count,
+                "unmatched_count": 0,
+                "dropped_count": 0,
+                "unmatched_markers": [],
+                "drop_ratio": 0.0,
+                "length_ratio": None,
+                "target_chars": target_chars,
+                "target_threshold_chars": target_threshold_chars,
+                "citation_loss_triggered": False,
+                "abnormal_shortening_triggered": False,
+                "rolled_back": False,
+                "reason": "pending",
+                "before_chars": before_chars,
+                "candidate_chars": None,
+                "after_chars": before_chars,
+            }
+            snapshots.append({
+                "chapter_index": i + 1,
+                "original": ch,
+                "candidate": None,
+            })
             if "【AI训练知识】" in (ch or ""):
                 reviewed.append(ch)
                 ai_skipped += 1
+                finish_record(record, ch, "ai_skipped")
                 logger.info(f"[EditorAgent] 第{i+1}章为 AI 训练知识章节，跳过统稿以保留标注")
                 continue
             if len(ch) > 12000:
                 reviewed.append(ch)
                 skipped += 1
+                finish_record(record, ch, "too_long_skipped")
                 logger.warning(f"[EditorAgent] 第{i+1}章过长({len(ch)}字)，跳过统稿并保留原文")
                 continue
             title_match = re.search(r"^###\s+(.+)$", ch, re.MULTILINE)
@@ -4393,34 +4521,101 @@ class FusionResearchBot:
 【本章内容】
 {ch}"""
             try:
-                out = self._agent_call(
+                candidate = self._agent_call(
                     "editor", [{"role": "user", "content": prompt}], max_tokens=4000,
-                    chapter_index=i + 1).strip()
+                    chapter_index=i + 1)
             except Exception as e:
                 failures += 1
                 reviewed.append(ch)
+                finish_record(record, ch, "agent_error", rolled_back=True)
                 logger.warning(f"[EditorAgent] 第{i+1}章逐章统稿失败，保留原文: {e}")
                 continue
+            snapshots[-1]["candidate"] = candidate
+            record["candidate_chars"] = len(candidate or "")
+            out = (candidate or "").strip()
             if not out:
                 failures += 1
                 reviewed.append(ch)
+                finish_record(record, ch, "empty_candidate", rolled_back=True)
                 logger.warning(f"[EditorAgent] 第{i+1}章逐章统稿返回空内容，保留原文")
                 continue
             if not re.search(r"^###\s+", out, re.MULTILINE):
                 out = f"### {title}\n\n{out}"
-            if not analyze_chapter(out, expected_title=title, index=i)["valid"]:
-                failures += 1
-                logger.warning(f"[EditorAgent] 第{i+1}章统稿返回元回复或无效正文，保留原稿")
-                reviewed.append(ch)
-                continue
-            out, citation_stats = preserve_citation_markers_with_stats(ch, out)
+            candidate_chars = len(out)
+            record["candidate_chars"] = candidate_chars
+            length_ratio = candidate_chars / before_chars if before_chars else 0.0
+            record["length_ratio"] = round(length_ratio, 4)
+            # 只取统计用于审计；有效性仍检查未经引用恢复的原始候选，
+            # 避免相邻引用去重掩盖 citation_spam，或补标记改变章末结构。
+            aligned_out, citation_stats = preserve_citation_markers_with_stats(ch, out)
             dropped = int(citation_stats.get("dropped_count", 0) or 0)
+            drop_ratio = dropped / source_count if source_count else 0.0
+            citation_triggered = dropped >= min_dropped and drop_ratio >= min_drop_ratio
+            shortening_triggered = (
+                before_chars > 0
+                and length_ratio < min_length_ratio
+                and candidate_chars < target_threshold_chars
+            )
+            record["citation_loss_triggered"] = citation_triggered
+            record["abnormal_shortening_triggered"] = shortening_triggered
+            analysis = analyze_chapter(out, expected_title=title, index=i)
+            if not analysis["valid"]:
+                failures += 1
+                reviewed.append(ch)
+                record["validation_issues"] = list(analysis.get("issues", []))
+                finish_record(
+                    record, ch, "invalid_candidate", citation_stats, rolled_back=True
+                )
+                logger.warning(f"[EditorAgent] 第{i+1}章统稿返回元回复或无效正文，保留原稿")
+                continue
+            if citation_triggered or shortening_triggered:
+                failures += 1
+                reviewed.append(ch)
+                reason = "citation_loss" if citation_triggered else "abnormal_shortening"
+                finish_record(record, ch, reason, citation_stats, rolled_back=True)
+                signals = []
+                if citation_triggered:
+                    signals.append(
+                        f"引用丢失 {dropped}/{source_count}（{drop_ratio:.0%}）"
+                    )
+                if shortening_triggered:
+                    signals.append(
+                        f"候选缩短至原稿 {length_ratio:.0%}"
+                        f"且 {candidate_chars}<目标下限 {target_threshold_chars}"
+                    )
+                logger.warning(
+                    f"[EditorAgent] 第{i+1}章统稿候选异常（{'；'.join(signals)}），保留原稿"
+                )
+                notes = getattr(self, "_coverage_notes", None)
+                if isinstance(notes, list):
+                    if citation_triggered:
+                        notes.append(
+                            f"第{i+1}章统稿候选有 {dropped}/{source_count} 个源引用无法归位，"
+                            "已回退保留原稿"
+                        )
+                    if shortening_triggered:
+                        notes.append(
+                            f"第{i+1}章统稿候选仅{candidate_chars}字符"
+                            f"（原稿{before_chars}字符，目标下限{target_threshold_chars}字符），"
+                            "疑似异常缩短，已回退保留原稿"
+                        )
+                continue
+            out = aligned_out
             if dropped:
                 logger.warning(f"[EditorAgent] 第{i+1}章有 {dropped} 个引用无法可靠归位，已移除而不集中追加")
                 notes = getattr(self, "_coverage_notes", None)
                 if isinstance(notes, list):
                     notes.append(f"第{i+1}章 {dropped} 个引用无法可靠归位，已移除并保留审计信号")
             reviewed.append(out)
+            finish_record(record, out, "accepted", citation_stats)
+
+        store = getattr(self, "_state_store", None)
+        if store is not None:
+            try:
+                store.save_artifact("editorial_citation_audit", audit)
+            except Exception:
+                logger.warning("[EditorAgent] 引用审计 artifact 保存失败", exc_info=True)
+
         if failures == len(chapters):
             # 统稿是增强步骤，不是正文创作的唯一来源。只要保留的原稿有效，
             # 全部统稿失败也不应丢掉整份报告；原稿无效时由最终章节闸门拒绝。
@@ -4428,9 +4623,13 @@ class FusionResearchBot:
                 logger.warning("[EditorAgent] 逐章统稿全部失败，保留通过有效性检查的原稿")
             else:
                 raise RuntimeError("EditorAgent 逐章统稿全部失败，且没有可保留的有效原稿")
+        rolled_back = sum(
+            1 for item in audit["chapters"] if item.get("reason") == "citation_loss"
+        )
         logger.info(
             f"[EditorAgent] 逐章统稿完成：成功{len(chapters)-failures-skipped-ai_skipped}章，"
-            f"保留原文{failures}章，AI跳过{ai_skipped}章，过长跳过{skipped}章"
+            f"保留原文{failures}章，引用丢失回退{rolled_back}章，"
+            f"AI跳过{ai_skipped}章，过长跳过{skipped}章"
         )
         return reviewed
 

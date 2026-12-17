@@ -353,3 +353,60 @@ def test_intransitive_comparison_ending_with_jiejin_is_not_cut_off():
 
     assert result["valid"] is True, result["issues"]
     assert result["truncated"] is False
+
+
+def test_short_nominal_fragment_after_complete_body_is_truncated():
+    # 真实第8章尾部：前面已有完整正文，最后突然只剩无标点的名词性片段。
+    text = (
+        "### 竞争格局\n\n"
+        "头部企业凭借品牌、渠道和供应链优势持续提升份额，行业集中度进一步提高。"
+        "\n\n头部企业的规格"
+    )
+    result = cg.analyze_chapter(text)
+
+    assert result["valid"] is False
+    assert result["truncated"] is True
+    assert "trailing_noun_fragment" in result["issues"]
+
+
+@pytest.mark.parametrize("tail", [
+    "- 头部企业的规格",
+    "| 头部企业 | 头部企业的规格 |",
+    "### 头部企业的规格",
+    "[1] 头部企业的规格",
+    "头部企业的规格、价格与渠道政策",
+    "头部企业的规格与定价策略",
+    "头部企业的规格优势",
+    "绿茶、红茶、乌龙茶、黑茶、凉茶[5]",
+    "下一章将分析头部企业的规格",
+])
+def test_short_nominal_fragment_detection_avoids_common_valid_tails(tail):
+    if tail.startswith("|"):
+        previous = (
+            "| 企业 | 主要规格 |\n|---|---|\n"
+            "| 其他企业 | 标准容量 |"
+        )
+        heading = "### 产品对比\n\n各家企业持续调整产品矩阵。\n\n"
+    elif tail.startswith("[1]"):
+        previous = "竞争格局分析基于公开资料。"
+        heading = "### 参考文献\n\n"
+    elif tail.startswith("###"):
+        previous = "头部企业持续完善产品矩阵并强化渠道管控。"
+        heading = "### 竞争格局\n\n"
+    else:
+        previous = "头部企业持续完善产品矩阵并强化渠道管控。"
+        heading = "### 竞争格局\n\n"
+    text = heading + previous + "\n\n" + tail
+
+    result = cg.analyze_chapter(text)
+
+    assert result["valid"] is True, (tail, result["issues"])
+    assert result["truncated"] is False
+    assert "trailing_noun_fragment" not in result["issues"]
+
+
+def test_short_nominal_fragment_without_preceding_body_is_not_enough_evidence():
+    result = cg.analyze_chapter("### 核心结论\n\n头部企业的规格")
+
+    assert result["valid"] is True, result["issues"]
+    assert result["truncated"] is False

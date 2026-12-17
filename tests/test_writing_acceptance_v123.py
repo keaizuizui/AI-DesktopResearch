@@ -16,6 +16,9 @@ sys.path.insert(0, str(RESEARCH_DIR))
 from engine import FusionResearchBot
 
 
+VALID_SENTENCE = "公开数据显示市场规模持续扩张，头部企业加速布局渠道。"
+
+
 def bare_bot(**attrs):
     bot = object.__new__(FusionResearchBot)
     bot.cfg = {}
@@ -50,6 +53,193 @@ def test_editorial_review_accepts_substantive_rewrite():
     assert len(out) == 1
     assert "100 亿元" in out[0]
     assert "[1]" in out[0]
+
+
+def _unrelated_citation_sentences(count, start=2):
+    return "".join(
+        f"量子材料实验编号{index}的相干观测值为{7300 + index}，"
+        f"对应独立结论{index}。[{index}]"
+        for index in range(start, start + count)
+    )
+
+
+def _citation_loss_chapter(unrelated_count):
+    return (
+        "### 市场规模\n\n2025 年市场规模为 100 亿元[1]。"
+        + _unrelated_citation_sentences(unrelated_count)
+    )
+
+
+_CITATION_LOSS_CANDIDATE = (
+    "### 市场规模\n\n2025 年市场规模为 100 亿元。"
+    "本章转向组织管理与渠道协同，讨论如何提升经销商协作效率。"
+)
+
+
+def test_editorial_review_rolls_back_candidate_with_massive_citation_loss():
+    source = _citation_loss_chapter(12)
+    bot = bare_bot(_agent_call=lambda *a, **k: _CITATION_LOSS_CANDIDATE)
+
+    out = bot._editorial_review_chapters([source])
+
+    assert out == [source]
+
+
+def test_editorial_review_keeps_candidate_with_few_unmatched_citations():
+    source = _citation_loss_chapter(2)
+    bot = bare_bot(_agent_call=lambda *a, **k: _CITATION_LOSS_CANDIDATE)
+
+    out = bot._editorial_review_chapters([source])
+
+    assert len(out) == 1
+    assert out[0] != source
+    assert "[1]" in out[0]
+    assert "[2]" not in out[0]
+    assert "[3]" not in out[0]
+
+
+def test_editorial_review_does_not_roll_back_when_loss_ratio_is_below_threshold():
+    matched = "".join(
+        f"区域市场编号{index}的营收为{100 + index}亿元。[{index}]"
+        for index in range(1, 33)
+    )
+    source = "### 区域观察\n\n" + matched + _unrelated_citation_sentences(8, start=33)
+    candidate = (
+        "### 区域观察\n\n"
+        + "".join(
+            f"区域市场编号{index}的营收为{100 + index}亿元。"
+            for index in range(1, 33)
+        )
+        + "本章补充讨论渠道协同与组织执行。"
+    )
+    bot = bare_bot(_agent_call=lambda *a, **k: candidate)
+
+    out = bot._editorial_review_chapters([source])
+
+    assert out != [source]
+    record = bot._editorial_citation_audit["chapters"][0]
+    assert record["dropped_count"] == 8
+    assert record["drop_ratio"] < 0.25
+    assert record["rolled_back"] is False
+
+
+def test_editorial_citation_rollback_thresholds_are_configurable():
+    source = _citation_loss_chapter(2)
+    bot = bare_bot(
+        cfg={
+            "editor_citation_rollback_min_dropped": 2,
+            "editor_citation_rollback_min_ratio": 0.5,
+        },
+        _agent_call=lambda *a, **k: _CITATION_LOSS_CANDIDATE,
+    )
+
+    out = bot._editorial_review_chapters([source])
+
+    assert out == [source]
+
+
+def test_editorial_citation_audit_and_chapter_snapshots_are_retained():
+    source = _citation_loss_chapter(12)
+    artifacts = {}
+    store = SimpleNamespace(save_artifact=lambda name, data: artifacts.__setitem__(name, data))
+    bot = bare_bot(
+        _agent_call=lambda *a, **k: _CITATION_LOSS_CANDIDATE,
+        _state_store=store,
+        _coverage_notes=[],
+    )
+
+    bot._editorial_review_chapters([source])
+
+    snapshots = bot._editorial_chapter_snapshots
+    assert snapshots[0]["original"] == source
+    assert snapshots[0]["candidate"] == _CITATION_LOSS_CANDIDATE
+
+    audit = bot._editorial_citation_audit
+    record = audit["chapters"][0]
+    assert record["chapter_index"] == 1
+    assert record["source_citation_count"] == 13
+    assert record["dropped_count"] == 12
+    assert record["unmatched_count"] == 12
+    assert record["rolled_back"] is True
+    assert record["reason"] == "citation_loss"
+    assert record["before_chars"] == len(source)
+    assert record["candidate_chars"] == len(_CITATION_LOSS_CANDIDATE)
+    assert record["after_chars"] == len(source)
+    assert artifacts["editorial_citation_audit"] == audit
+
+
+def test_editorial_review_rolls_back_abnormally_short_candidate_without_citation_loss():
+    source = "### 市场规模\n\n" + VALID_SENTENCE * 60
+    candidate = "### 市场规模\n\n渠道格局继续演变，头部企业仍保持较强韧性。"
+    bot = bare_bot(_agent_call=lambda *a, **k: candidate)
+
+    out = bot._editorial_review_chapters([source])
+
+    assert out == [source]
+    record = bot._editorial_citation_audit["chapters"][0]
+    assert record["reason"] == "abnormal_shortening"
+    assert record["rolled_back"] is True
+    assert record["before_chars"] == len(source)
+    assert record["candidate_chars"] == len(candidate)
+    assert record["after_chars"] == len(source)
+    assert record["length_ratio"] < 0.25
+    assert record["target_chars"] == 1200
+    assert record["target_threshold_chars"] == 420
+
+
+def test_editorial_review_accepts_reasonable_compaction_even_below_outline_target():
+    source = "### 市场规模\n\n" + VALID_SENTENCE * 100
+    candidate = "### 市场规模\n\n" + VALID_SENTENCE * 45
+    bot = bare_bot(
+        outline={"chapters": [{"pages": 10}]},
+        _agent_call=lambda *a, **k: candidate,
+    )
+
+    out = bot._editorial_review_chapters([source])
+
+    assert out == [candidate]
+    record = bot._editorial_citation_audit["chapters"][0]
+    assert record["rolled_back"] is False
+    assert record["reason"] == "accepted"
+    assert record["length_ratio"] >= 0.25
+    assert len(candidate) < record["target_chars"]
+    assert len(candidate) < record["target_threshold_chars"]
+
+
+def test_editorial_short_ratio_alone_does_not_roll_back_when_candidate_is_usable():
+    source = "### 市场规模\n\n" + VALID_SENTENCE * 100
+    candidate = "### 市场规模\n\n" + VALID_SENTENCE * 20
+    bot = bare_bot(_agent_call=lambda *a, **k: candidate)
+
+    out = bot._editorial_review_chapters([source])
+
+    assert out == [candidate]
+    record = bot._editorial_citation_audit["chapters"][0]
+    assert record["length_ratio"] < 0.25
+    assert len(candidate) > record["target_threshold_chars"]
+    assert record["abnormal_shortening_triggered"] is False
+
+
+def test_invalid_short_candidate_audit_still_records_actual_citation_loss():
+    source = _citation_loss_chapter(12)
+    candidate = (
+        "### 市场规模\n\n2025 年市场规模为 100 亿元。"
+        "\n\n2024年占比由28.2%升至"
+    )
+    bot = bare_bot(_agent_call=lambda *a, **k: candidate)
+
+    out = bot._editorial_review_chapters([source])
+
+    assert out == [source]
+    record = bot._editorial_citation_audit["chapters"][0]
+    assert record["reason"] == "invalid_candidate"
+    assert "sudden_cutoff" in record["validation_issues"]
+    assert record["dropped_count"] == 12
+    assert record["citation_loss_triggered"] is True
+    assert record["abnormal_shortening_triggered"] is True
+    assert record["before_chars"] == len(source)
+    assert record["candidate_chars"] == len(candidate)
+    assert record["after_chars"] == len(source)
 
 
 def test_ensure_chapter_integrity_rebuilds_outline_order_and_excludes_appendix():
