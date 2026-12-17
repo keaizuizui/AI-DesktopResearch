@@ -599,6 +599,104 @@ def test_real_fabrication_claim_lines_do_not_reenter_claim_ledger():
     assert not any("999亿元" in value for value in values)
 
 
+@pytest.mark.parametrize("title", [
+    "参考文献与数据来源",
+    "数据可靠性声明",
+    "研究声明",
+    "免责声明",
+])
+def test_reference_and_statement_chapters_do_not_enter_claim_gate(title):
+    from shared.claim_ledger import ClaimLedger
+
+    body = "2025年市场规模达到100亿元[1]。"
+    reference = "[1] 某来源：2025年市场规模999亿元 https://example.com/ref"
+    bot = make_bot(chapters=[
+        f"### 市场规模\n\n{body}",
+        f"## {title}\n\n{reference}",
+    ], materials=[material()])
+    bot.claim_ledger = ClaimLedger(project_id=f"skip-{title}")
+
+    bot._extract_report_claims()
+
+    claims = bot.claim_ledger.get_all_claims()
+    assert [claim.writer for claim in claims] == ["report.chapter_0"]
+    assert bot._report_eligible_chapters == 1
+    assert bot._report_claim_count == 1
+
+
+def test_merged_statement_and_findings_title_is_not_excluded_as_structural():
+    from shared.claim_ledger import ClaimLedger
+
+    chapter = "### 研究声明与核心发现\n\n2025年市场规模达到100亿元[1]。"
+    bot = make_bot(chapters=[chapter], materials=[material()])
+    bot.claim_ledger = ClaimLedger(project_id="keep-merged-findings")
+
+    bot._extract_report_claims()
+
+    assert bot._report_claim_count == 1
+    assert bot._report_eligible_chapters == 1
+
+
+def test_old_reference_claims_snapshot_is_rebuilt_on_recovery():
+    from shared.claim_ledger import ClaimLedger, ClaimStatus
+
+    ledger = ClaimLedger(project_id="old-reference-snapshot")
+    ledger.register_claim(
+        field_name="old_reference:0",
+        value="999亿元",
+        writer="report.chapter_1",
+        status=ClaimStatus.UNSUPPORTED,
+        source="旧参考文献快照",
+    )
+    saved = {"claims": ledger.to_dict()["claims"]}
+    saved_artifacts = []
+
+    class Store:
+        def is_stage_done(self, stage):
+            return stage == "writing"
+
+        def load_artifact(self, name):
+            return saved if name == "claims" else None
+
+        def save_artifact(self, name, data):
+            saved_artifacts.append((name, data))
+
+    body = "### 市场规模\n\n2025年市场规模达到100亿元[1]。"
+    reference = "## 参考文献与数据来源\n\n[1] 某来源 https://example.com/ref"
+    bot = make_bot(chapters=[body, reference], materials=[material()])
+    bot.claim_ledger = ledger
+    bot._state_store = Store()
+
+    count = bot._recover_report_claims_if_needed()
+
+    claims = ledger.get_all_claims()
+    assert count == 1
+    assert bot._report_claim_count == 1
+    assert bot._report_eligible_chapters == 1
+    assert [claim.writer for claim in claims] == ["report.chapter_0"]
+    assert saved_artifacts and saved_artifacts[-1][0] == "claims"
+    saved_data = saved_artifacts[-1][1]
+    assert all(
+        str(claim.get("writer")) != "report.chapter_1"
+        for claim in saved_data["claims"]
+    )
+
+
+def test_named_appendix_with_body_claims_is_not_skipped_by_reference_filter():
+    from shared.claim_ledger import ClaimLedger
+
+    appendix = "### 附录：调研补充数据\n\n2025年补充规模为200亿元[1]。"
+    bot = make_bot(chapters=[appendix], materials=[
+        material(content="2025年补充规模为200亿元"),
+    ])
+    bot.claim_ledger = ClaimLedger(project_id="keep-body-appendix")
+
+    bot._extract_report_claims()
+
+    assert bot._report_claim_count == 1
+    assert bot._report_eligible_chapters == 1
+
+
 def test_topic_score_remains_anchor_coverage_despite_similar_outline_titles():
     bot = make_bot(chapters=[
         "### 渠道变革\n\n今天天气晴朗，适合郊外散步，与调研主题无关。",

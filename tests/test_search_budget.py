@@ -369,6 +369,69 @@ def test_final_gap_empty_query_cannot_repeat_after_budget_exhausted():
     assert state.search_budget == 0
 
 
+def test_zero_budget_skips_search_dependent_chapter_gap_llm_calls():
+    state = ResearchState(search_budget=0)
+    manager, _ = make_manager(state, FakeAdapter(results=False))
+    bot = make_bot(state, manager)
+    calls = []
+    bot._agent_call = lambda *args, **kwargs: calls.append(args) or "[]"
+
+    assert bot.chapter_level_denoise("有效章节正文", "市场规模") == "有效章节正文"
+    assert bot._factcheck_chapter("有效章节正文", "市场规模", 0) == "有效章节正文"
+    assert calls == []
+
+
+def test_positive_budget_keeps_chapter_gap_llm_calls():
+    state = ResearchState(search_budget=1)
+    manager, _ = make_manager(state, FakeAdapter(results=False))
+    bot = make_bot(state, manager)
+    calls = []
+
+    def agent_call(role, messages, **kwargs):
+        calls.append(messages)
+        if role == "factcheck":
+            return json.dumps({"need_search": False, "issues": [], "queries": []})
+        return "[]"
+
+    bot._agent_call = agent_call
+
+    bot.chapter_level_denoise("有效章节正文", "市场规模")
+    bot._factcheck_chapter("有效章节正文", "市场规模", 0)
+
+    assert len(calls) == 2
+
+
+def test_zero_budget_skips_final_gap_llm_check():
+    state = ResearchState(search_budget=0)
+    manager, _ = make_manager(state, FakeAdapter(results=False))
+    bot = make_bot(state, manager)
+    bot.final_draft = "报告正文" * 300
+    calls = []
+    bot._agent_call = lambda *args, **kwargs: calls.append(args) or "不应调用"
+
+    assert bot.final_gap_check() == []
+    assert calls == []
+
+
+def test_factcheck_prompt_contains_current_chapter_text():
+    state = ResearchState(search_budget=1)
+    manager, _ = make_manager(state, FakeAdapter(results=False))
+    bot = make_bot(state, manager)
+    prompts = []
+
+    def agent_call(role, messages, **kwargs):
+        prompts.append(messages[-1]["content"])
+        return json.dumps({"need_search": False, "issues": [], "queries": []})
+
+    bot._agent_call = agent_call
+    chapter = "本章独有证据句：2025年市场规模达到368.47亿元[1]。"
+
+    bot._factcheck_chapter(chapter, "市场规模", 0)
+
+    assert len(prompts) == 1
+    assert chapter in prompts[0]
+
+
 def test_manual_supplement_empty_and_hit_accounting():
     empty_state = ResearchState(search_budget=1)
     empty_manager, empty_adapter = make_manager(empty_state, FakeAdapter(results=False))

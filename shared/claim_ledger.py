@@ -810,6 +810,23 @@ def _claim_anchor_span(sentence: str, claim_value: str):
     return None
 
 
+def _citation_path_crosses_fact_boundary(text: str) -> bool:
+    """锚点到末尾引用之间是否存在不得跨越的事实/嵌套结构。"""
+    if re.search(
+        r"[。！？!?；;、\r\n|（）()【】\[\]〔〕〖〗〘〙〚〛「」『』{}｛｝]",
+        text,
+    ):
+        return True
+    for match in re.finditer(r"[.．]", text):
+        before = text[match.start() - 1:match.start()]
+        after = text[match.end():match.end() + 1]
+        # 只有数字之间的句点才按小数点/数字范围豁免；“.乙”即使没有
+        # 空格也是新的事实边界，不能把后一句引用借给前一事实。
+        if not (before.isdigit() and after.isdigit()):
+            return True
+    return False
+
+
 def _claim_clause_bounds(text: str, anchor_start: int, anchor_end: int):
     """返回声明锚点所在事实片段的起点、终点及前一片段起点。"""
     clause_start = 0
@@ -862,6 +879,18 @@ def _citation_indices_for_claim(
         raw = matches[0].group(1)
         return [raw if raw.startswith("mat_") else int(raw)]
     anchor_start, anchor_end = anchor
+    first_match, last_match = matches[0], matches[-1]
+    only_one_group = all(
+        not text[matches[i].end():matches[i + 1].start()].strip()
+        for i in range(len(matches) - 1)
+    )
+    trailing = text[last_match.end():]
+    single_terminal_group = (
+        only_one_group
+        and not trailing.strip(" \t\r\n。！？!?）)]}】〕〗〙〛」』｝|")
+    )
+    # 注意：此处不得提前按新边界返回。下面的局部片段、句末标点兼容和
+    # 句首归因均为 HEAD 既有行为；严格边界只约束新增的全句末组回退。
 
     previous_clause_start, clause_start, clause_end = _claim_clause_bounds(
         text, anchor_start, anchor_end
@@ -892,6 +921,22 @@ def _citation_indices_for_claim(
             if previous:
                 local = previous[-1:]
     if not local:
+        # 仅在整句只有一组相邻引用、位于真正句末且锚点在其之前时，
+        # 允许它覆盖同一句中较早的并列指标（如“规模…，增速…[60]。”）。
+        # 多组引用、引用后仍有正文、锚点在引用之后均不猜测。
+        between_anchor_and_group = text[anchor_end:first_match.start()]
+        same_terminal_sentence = not _citation_path_crosses_fact_boundary(
+            between_anchor_and_group
+        )
+        if (
+            single_terminal_group
+            and same_terminal_sentence
+            and anchor_end <= first_match.start()
+        ):
+            return [
+                m.group(1) if m.group(1).startswith("mat_") else int(m.group(1))
+                for m in matches
+            ]
         return []
 
     groups = []

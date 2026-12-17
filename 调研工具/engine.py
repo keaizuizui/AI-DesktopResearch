@@ -490,6 +490,15 @@ class FusionResearchBot:
             line if is_system else transform(line)
             for line, is_system in cls._iter_report_lines(text))
 
+    @staticmethod
+    def _is_claim_excluded_structural_chapter(chapter: str) -> bool:
+        """参考文献和声明页不是正文论断，不进入事实支持率分母。"""
+        match = re.search(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$", chapter or "", re.MULTILINE)
+        title = match.group(1).strip() if match else ""
+        normalized = re.sub(r"[\s:：、，,。.\-—–()（）]+", "", title)
+        markers = ("参考文献与数据来源", "数据可靠性声明", "研究声明", "免责声明")
+        return any(normalized == marker for marker in markers)
+
     def _extract_report_claims(self):
         """用确定性提取器从报告各章提取声明并注册到账本。"""
         if not _HAS_CLAIM_LEDGER or not self.claim_ledger:
@@ -508,6 +517,8 @@ class FusionResearchBot:
             # AI 训练知识章节没有外部来源，不计入无来源声明，避免门禁误伤
             if "【AI训练知识】" in chapter:
                 skipped_ai += 1
+                continue
+            if self._is_claim_excluded_structural_chapter(chapter):
                 continue
             eligible_chapters += 1
             claims = extract_claims_from_llm(
@@ -559,14 +570,26 @@ class FusionResearchBot:
             report_claims = [c for c in saved.get("claims", [])
                              if str(c.get("writer", "")).startswith("report.chapter_")]
             # 没有正文声明快照时必须重建；只有搜索声明不能视为已验证正文。
-            if force or not report_claims:
+            # 旧版本还会把参考文献/声明页写入账本；当前章节存在这些结构章
+            # 的旧记录时也必须清理，不能只改 eligible 计数。
+            excluded_writers = {
+                f"report.chapter_{i}"
+                for i, chapter in enumerate(self.chapters_md)
+                if self._is_claim_excluded_structural_chapter(chapter or "")
+            }
+            has_excluded_snapshot_claims = any(
+                str(c.get("writer", "")) in excluded_writers for c in report_claims
+            )
+            if force or not report_claims or has_excluded_snapshot_claims:
                 self._extract_report_claims()
                 self._save_claim_ledger_snapshot()
             else:
                 self._report_claim_count = len(report_claims)
             self._report_eligible_chapters = sum(
                 1 for chapter in self.chapters_md
-                if (chapter or "").strip() and "【AI训练知识】" not in chapter
+                if ((chapter or "").strip()
+                    and "【AI训练知识】" not in chapter
+                    and not self._is_claim_excluded_structural_chapter(chapter))
             )
         return int(getattr(self, "_report_claim_count", 0) or 0)
 
@@ -3308,6 +3331,9 @@ class FusionResearchBot:
         if "【AI训练知识】" in (chapter_md or ""):
             logger.info(f"[TTD-DR去噪] {chapter_title} 为 AI 训练知识章节，跳过补搜与改写")
             return chapter_md
+        if getattr(getattr(self, "state", None), "search_budget", 1) <= 0:
+            logger.info(f"[TTD-DR去噪] {chapter_title} 搜索预算为0，跳过无法补搜的缺口审查")
+            return chapter_md
         logger.info(f"[TTD-DR去噪] {chapter_title}")
 
         prompt = f"""【任务】审查本章，识别缺乏数据支撑的论点并给出补搜建议
@@ -3430,7 +3456,12 @@ class FusionResearchBot:
             return chapter_text
         if "【AI训练知识】" in (chapter_text or ""):
             return chapter_text
+        if getattr(getattr(self, "state", None), "search_budget", 1) <= 0:
+            logger.info(f"[自主回溯] {chapter_title} 搜索预算为0，跳过无法补搜的自检")
+            return chapter_text
         check_prompt = f"""【任务】审查章节【{chapter_title}】的质量问题
+
+【章节内容】{smart_truncate(chapter_text, 4000)}
 
 【审查维度】
 1. 是否存在未解决的[CITATION_NEEDED]标记？
@@ -4692,6 +4723,9 @@ class FusionResearchBot:
 
     def final_gap_check(self) -> List[str]:
         if not self.final_draft or len(self.final_draft.strip()) < 500:
+            return []
+        if self.state.search_budget <= 0:
+            logger.info("[最终缺口检查] 搜索预算为0，跳过无法补搜的缺口生成")
             return []
         prompt = f"""【任务】审视报告，识别最应该补充但未覆盖的子话题
 【报告内容】{self.final_draft[:5000]}

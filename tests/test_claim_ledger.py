@@ -13,6 +13,7 @@ from shared.claim_ledger import (  # noqa: E402
     ClaimStatus,
     QualityGate,
     _claim_source_from_citation,
+    _citation_indices_for_claim,
     extract_claims_from_llm,
 )
 from shared.search.models import SearchResult  # noqa: E402
@@ -81,6 +82,154 @@ def test_uncited_later_clause_does_not_inherit_previous_fact_citation():
     assert by_value["100亿元"].status == ClaimStatus.SUPPORTED
     assert by_value["20家"].status == ClaimStatus.UNSUPPORTED
     assert by_value["20家"].meta["citation_indices"] == []
+
+
+def test_single_sentence_end_citation_group_covers_earlier_parallel_metrics():
+    sentence = (
+        "据Euromonitor数据，2025年国内无糖茶市场规模达368.47亿元，"
+        "同比增长31.49%，2019-2025年复合增速达28.77%[60]。"
+    )
+
+    assert _citation_indices_for_claim(sentence, "368.47亿元") == [60]
+    assert _citation_indices_for_claim(sentence, "31.49%") == [60]
+    assert _citation_indices_for_claim(sentence, "28.77%") == [60]
+
+
+def test_sentence_end_fallback_accepts_adjacent_group_and_trailing_delimiters():
+    sentence = "市场规模为100亿元，同比增长20%[58][50]）。 |"
+
+    assert _citation_indices_for_claim(sentence, "100亿元") == [58, 50]
+    assert _citation_indices_for_claim(sentence, "20%") == [58, 50]
+
+
+def test_sentence_end_fallback_is_not_used_for_multiple_citation_groups():
+    sentence = "甲为100亿元[1]，乙为20亿元[2]。"
+
+    assert _citation_indices_for_claim(sentence, "20亿元") == [2]
+    # 前一事实仍只使用自己的 [1]，不能因整句末尾存在 [2] 而改绑。
+    assert _citation_indices_for_claim(sentence, "100亿元") == [1]
+
+
+def test_sentence_end_fallback_requires_citation_at_actual_sentence_end():
+    sentence = "甲为100亿元[1]，随后还有实际说明文字。"
+
+    assert _citation_indices_for_claim(sentence, "100亿元") == [1]
+    # 当前值位于引用之后，不允许反向借用前面的引用组。
+    later_value = "20家"
+    later_sentence = "前文[1]之后，乙门店达到20家。"
+    assert _citation_indices_for_claim(later_sentence, later_value) == []
+
+
+def test_sentence_end_fallback_does_not_merge_separate_clause_citations():
+    sentence = "甲为100亿元[1]；乙为20家。[2]"
+
+    assert _citation_indices_for_claim(sentence, "100亿元") == [1]
+    assert _citation_indices_for_claim(sentence, "20家") == [2]
+
+
+def test_sentence_end_fallback_does_not_cross_terminal_sentence_boundary():
+    first = "甲为100亿元。乙为20家[2]。"
+
+    assert _citation_indices_for_claim(first, "100亿元") == []
+    assert _citation_indices_for_claim(first, "20家") == [2]
+
+    second = "甲为100亿元！\n乙为20家[2]。"
+    assert _citation_indices_for_claim(second, "100亿元") == []
+    assert _citation_indices_for_claim(second, "20家") == [2]
+
+    assert _citation_indices_for_claim("甲为100亿元。\n[1]", "100亿元") == []
+    assert _citation_indices_for_claim("甲为100亿元。\r\n[1]", "100亿元") == []
+
+
+def test_sentence_end_group_does_not_cross_semicolon_between_facts():
+    sentence = "甲为100亿元；乙为20家[2]。"
+
+    assert _citation_indices_for_claim(sentence, "100亿元") == []
+    assert _citation_indices_for_claim(sentence, "20家") == [2]
+
+
+def test_new_fallback_does_not_cross_ascii_or_fullwidth_period_after_local_miss():
+    # 值后的逗号让 HEAD 局部片段先结束；这里只约束新增回退，不修改
+    # HEAD 在没有该逗号时跨过“. ”的既有行为。
+    for sentence in (
+        "甲为100亿元，. 乙为20家[2]。",
+        "甲为100亿元，． 乙为20家[2]。",
+        "甲为100亿元，详情见前文.乙为20家[2]。",
+        "甲为100亿元，详情见前文．乙为20家[2]。",
+    ):
+        assert _citation_indices_for_claim(sentence, "100亿元") == []
+
+
+def test_existing_table_citation_binding_is_not_cleared_by_end_guard():
+    sentence = "| 大众低价带 | 鸣鸣很忙乌龙茶 | 1.9元 | [11] |"
+
+    # HEAD 的旧局部逻辑本来就能绑定 [11]，新回退不得清空它。
+    assert _citation_indices_for_claim(sentence, "1.9元") == [11]
+
+
+def test_existing_parenthetical_citation_binding_is_not_cleared_by_end_guard():
+    sentence = "生产高纯度儿茶素（≥98%）并开展后续研究[38]。"
+
+    # HEAD 旧局部逻辑已绑定 [38]；新增回退的括号边界不得清空它。
+    assert _citation_indices_for_claim(sentence, "98%") == [38]
+
+
+def test_new_fallback_does_not_cross_table_columns_after_local_miss():
+    sentence = "| 甲为100亿元， | 乙为20家[2] |"
+
+    # 只验证旧局部逻辑未绑定时，新回退不得跨列新增绑定。
+    assert _citation_indices_for_claim(sentence, "100亿元") == []
+
+
+def test_sentence_end_group_still_covers_same_markdown_table_cell():
+    sentence = "| 规模 | 368.47亿元，同比31.49%[60] |"
+
+    assert _citation_indices_for_claim(sentence, "368.47亿元") == [60]
+    assert _citation_indices_for_claim(sentence, "31.49%") == [60]
+
+
+def test_new_fallback_does_not_cross_parentheses_after_local_miss():
+    cases = (
+        "甲为100亿元，（乙为20家[2]）。",
+        "甲为100亿元，(乙为20家[2])。",
+        "甲为100亿元，〔乙为20家[2]〕。",
+        "甲为100亿元，【乙为20家[2]】。",
+        "甲为100亿元，「乙为20家[2]」。",
+    )
+    for sentence in cases:
+        # 逗号使旧局部片段先结束；此处只测试新增回退的嵌套边界。
+        assert _citation_indices_for_claim(sentence, "100亿元") == []
+
+
+def test_decimal_points_are_not_sentence_boundaries_for_end_group():
+    sentence = "规模为368.47亿元，同比增长31.49%[60]。"
+
+    assert _citation_indices_for_claim(sentence, "368.47亿元") == [60]
+    assert _citation_indices_for_claim(sentence, "31.49%") == [60]
+
+
+def test_legacy_citation_immediately_after_terminal_period_is_preserved():
+    assert _citation_indices_for_claim("甲为100亿元。[1]", "100亿元") == [1]
+    assert _citation_indices_for_claim("甲为100亿元；[1]", "100亿元") == []
+
+
+def test_sentence_end_citation_rebinds_earlier_metric_only_after_local_miss():
+    materials = [_material("市场规模为368.47亿元，同比增长31.49%。",
+                          url="https://example.com/60")]
+    ledger = ClaimLedger()
+
+    claims = extract_claims_from_llm(
+        "2025年市场规模达368.47亿元，同比增长31.49%[1]。",
+        writer="test.sentence_end_parallel",
+        ledger=ledger,
+        materials=materials,
+    )
+
+    by_value = _claims_by_value(claims)
+    assert by_value["368.47亿元"].meta["citation_indices"] == [1]
+    assert by_value["31.49%"].meta["citation_indices"] == [1]
+    assert by_value["368.47亿元"].status == ClaimStatus.SUPPORTED
+    assert by_value["31.49%"].status == ClaimStatus.SUPPORTED
 
 
 def test_ledger_normalizes_adjacent_duplicate_citation_indices():
