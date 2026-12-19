@@ -588,6 +588,8 @@ DEFAULT_CONFIG = {
 }
 
 CONFIG_FILENAME = "research_config.json"
+# [DayReview P1-1] 一次性运行时确认键：不读配置文件、不写配置文件。
+RUNTIME_ONLY_CONFIG_KEYS = ("confirm_ultra_spend",)
 
 def get_config_path() -> str:
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), CONFIG_FILENAME)
@@ -611,6 +613,8 @@ def load_config(preset: str = None) -> dict:
                     loaded["llm_api_key"] = loaded.pop("deepseek_api_key", "")
                 if "deepseek_base_url" in loaded and not loaded.get("llm_base_url"):
                     loaded["llm_base_url"] = loaded.pop("deepseek_base_url", "")
+                for runtime_key in RUNTIME_ONLY_CONFIG_KEYS:
+                    loaded.pop(runtime_key, None)
                 cfg.update(loaded)
         except Exception as e:
             logger.warning(f"配置读取失败: {e}，使用默认配置")
@@ -644,7 +648,8 @@ def save_config(cfg: dict) -> bool:
     path = get_config_path()
     try:
         to_save = {key: value for key, value in cfg.items()
-                   if not str(key).startswith("_")}
+                   if not str(key).startswith("_")
+                   and key not in RUNTIME_ONLY_CONFIG_KEYS}
         saved_path = get_config_path()
         decryption_failures = _CONFIG_DECRYPTION_FAILURES.get(
             os.path.abspath(saved_path), {}
