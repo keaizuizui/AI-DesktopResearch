@@ -79,6 +79,11 @@ class SearchResult:
     claim_nature: str = ""            # 企业自述 / 第三方数据 / ""（未判定）
     source_group: str = ""            # 同品牌软文合并后的信源组标识
     material_id: str = ""             # 任务内稳定身份，不随列表去重/过滤变化
+    # [Phase6] GPTR 尾巴外键（默认空，旧数据/旧构造不受影响）
+    task_id: str = ""
+    plan_id: str = ""
+    substudy_id: str = ""
+    layer: str = ""
 
     def __post_init__(self):
         if not self.material_id:

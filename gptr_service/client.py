@@ -170,6 +170,9 @@ class GPTResearcherClient:
                         "gptr_task_id": final_task_id or "",
                         "gptr_session_id": session_id or "",
                     }
+                    artifacts = task.get("artifacts")
+                    if isinstance(artifacts, dict) and artifacts:
+                        meta["artifacts"] = artifacts
                     return task["result"], meta
                 elif status in ("failed", "timeout", "queue_timeout", "cancelled"):
                     remote_terminal = True

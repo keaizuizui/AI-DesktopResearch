@@ -275,6 +275,8 @@ GPTR 失败时的行为：
 - 默认（`gptr_fallback_to_deepseek=false`）：空上下文或调用失败判为任务失败并明确报错，不会静默切换搜索源。
 - 设为 `true` 时，才自动用 DeepSeek Search 补搜一次。
 
+[Phase 6] GPTR 投喂翻译层与尾巴治理默认关闭：`gptr_brief_translation_enabled=false`（开启后把内部研究单元转成自然语言研究任务书，`gptr_brief_max_chars=900`）、`gptr_tail_governance_enabled=false`（开启后请求并解析结构化 sources/usage/meta，超深度三层 GPTR 产出进入素材池）。关闭时保持旧行为。
+
 GPT Researcher 服务：
 
 ```powershell

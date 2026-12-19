@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Phase 6 桌面配置与搜索接线离线测试。"""
+import asyncio
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+RESEARCH_DIR = ROOT / "调研工具"
+for _p in (str(ROOT), str(RESEARCH_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import config as desktop_config  # noqa: E402
+import search as desktop_search  # noqa: E402
+from shared.planning.brief_translator import GPTR_BRIEF_PREFIX  # noqa: E402
+
+
+def _adapter_cfg(**overrides):
+    cfg = {
+        "plan_model": "deepseek-flash",
+        "write_model": "deepseek-flash",
+        "llm_api_key": "synthetic-llm-key",
+        "llm_base_url": "https://stub.invalid/v1",
+        "language": "chinese",
+        "max_search_results": 5,
+        "search_provider": "deepseek",
+        "search_api_key": "synthetic-search-key",
+        "report_type": "research_report",
+        "report_tone": "Objective",
+        "gptr_task_timeout": 5,
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def test_default_config_phase6_switches_are_off():
+    assert desktop_config.DEFAULT_CONFIG["gptr_brief_translation_enabled"] is False
+    assert desktop_config.DEFAULT_CONFIG["gptr_tail_governance_enabled"] is False
+    assert desktop_config.DEFAULT_CONFIG["gptr_brief_max_chars"] == 900
+
+
+def test_build_enriched_query_preserves_research_brief_prefix():
+    brief = GPTR_BRIEF_PREFIX + "\n" + "研究目标：了解无糖茶市场。\n" + "必须回答的问题：\n" + "问题" * 600
+    out = desktop_search._build_enriched_query(brief, "")
+    assert out.startswith(GPTR_BRIEF_PREFIX)
+    assert len(out) == 1000
+    assert "研究目标" in out
+
+
+def test_prepare_gptr_query_allows_brief_and_scrubs_secret():
+    adapter = desktop_search.GPTRResearcherAdapter(
+        _adapter_cfg(), SimpleNamespace())
+    brief = (
+        GPTR_BRIEF_PREFIX + "\n研究目标：了解市场。\n"
+        "密钥样例：sk-abcdefghijklmnopqrstuvwxyz123456\n" + "数据" * 800
+    )
+    prepared = adapter._prepare_gptr_query(brief)
+    assert prepared.startswith(GPTR_BRIEF_PREFIX)
+    assert "sk-abcdefghijklmnopqrstuvwxyz123456" not in prepared
+    assert len(prepared) <= 1000
+
+
+def test_gptr_request_config_only_adds_return_artifacts_when_enabled():
+    off = desktop_search.GPTRResearcherAdapter(
+        _adapter_cfg(), SimpleNamespace())
+    assert "return_artifacts" not in off._gptr_request_config()
+
+    on = desktop_search.GPTRResearcherAdapter(
+        _adapter_cfg(gptr_tail_governance_enabled=True), SimpleNamespace())
+    assert on._gptr_request_config()["return_artifacts"] is True
+
+
+def test_research_round_failure_resets_stale_last_meta():
+    adapter = desktop_search.GPTRResearcherAdapter(
+        _adapter_cfg(), SimpleNamespace())
+    adapter.last_meta = {
+        "gptr_task_id": "stale",
+        "artifacts": {"visited_urls": ["https://stale.example/x"]},
+    }
+
+    class BoomClient:
+        async def submit_with_meta(self, query, **kwargs):
+            raise RuntimeError("boom")
+
+    adapter._get_gptr_client = lambda: BoomClient()
+    with pytest.raises(RuntimeError):
+        asyncio.run(adapter._research_round("普通查询"))
+    assert adapter.last_meta == {}
+
+
+def test_research_round_uses_1000_cap_for_brief_query(monkeypatch):
+    adapter = desktop_search.GPTRResearcherAdapter(
+        _adapter_cfg(), SimpleNamespace())
+
+    class FakeClient:
+        def __init__(self):
+            self.queries = []
+
+        async def submit_with_meta(self, query, **kwargs):
+            self.queries.append(query)
+            return "R" * 250, {"gptr_task_id": "gt_1", "gptr_session_id": ""}
+
+    fake = FakeClient()
+    adapter._get_gptr_client = lambda: fake
+    brief = GPTR_BRIEF_PREFIX + "\n" + "研究目标：了解市场。\n" + "问题" * 500
+    report = asyncio.run(adapter._research_round(brief))
+    assert report.startswith("RRR")
+    assert len(fake.queries) == 1
+    assert fake.queries[0].startswith(GPTR_BRIEF_PREFIX)
+    assert len(fake.queries[0]) == 1000

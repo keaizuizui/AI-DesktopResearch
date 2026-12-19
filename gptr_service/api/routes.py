@@ -123,6 +123,7 @@ class TaskStatusResponse(BaseModel):
     elapsed: Optional[float]
     result: Optional[str]
     error: Optional[str]
+    artifacts: Optional[dict] = None
 
 
 class ServiceStatusResponse(BaseModel):
@@ -262,6 +263,7 @@ async def get_task_status(task_id: str):
         completed_at=task.completed_at,
         elapsed=elapsed,
         result=task.result if task.status == TaskStatus.COMPLETED else None,
+        artifacts=task.artifacts if task.status == TaskStatus.COMPLETED else None,
         error=task.error if task.status in [
             TaskStatus.FAILED, TaskStatus.TIMEOUT, TaskStatus.QUEUE_TIMEOUT,
             TaskStatus.CANCELLED,

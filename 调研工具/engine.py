@@ -52,7 +52,7 @@ from v15_3_config import SOURCE_CREDIBILITY, CHAPTER_BUDGET
 from config import (
     LLMClient, SearchResult, normalize_query, logger,
     current_year_anchor, safe_json_loads, extract_json, AGENT_PROMPTS,
-    get_page_config, SEARCH_DEPTH_MAP,
+    get_page_config, SEARCH_DEPTH_MAP, GPTR_DOMAIN_BLACKLIST,
 )
 from search import SearchManager, parse_research_to_materials, _extract_plan_key_info
 from memory import HybridMemoryStore
@@ -67,6 +67,11 @@ from task_state import TaskStateStore, StageFailed, stage_label
 
 # 搜索路线调度
 from shared.billing import RouteDispatcher
+from shared.observability.gptr_tail import normalize_gptr_envelope, sources_to_materials
+from shared.planning.brief_translator import (
+    build_research_unit_from_layer,
+    translate_research_unit,
+)
 from shared.search.models import CLAIM_SELF_PUBLISHED
 
 # ============================================================
@@ -255,46 +260,197 @@ def _phase3_write_ultra_json(path, payload):  # [Phase3 Step10]
     os.replace(tmp_target, target)
 
 
+def _resolve_gptr_meta(searcher):
+    """[Phase6] 优先读 searcher.gptr.last_meta（生产），fake 只挂 searcher.last_meta。"""
+    adapter = getattr(searcher, "gptr", None)
+    if adapter is not None and hasattr(adapter, "last_meta"):
+        meta = getattr(adapter, "last_meta", None)
+        return meta if isinstance(meta, dict) else {}
+    meta = getattr(searcher, "last_meta", None)
+    return meta if isinstance(meta, dict) else {}
+
+
+def _gptr_foreign_keys_for_bot(bot):
+    """[Phase6] 常规路径取 task_id/plan_id：task 用 _task_id，plan 优先 decomposition_plan。"""
+    task_id = str(
+        getattr(bot, "_task_id", "") or getattr(bot, "task_id", "") or "")
+    plan_obj = getattr(bot, "decomposition_plan", None)
+    cfg = getattr(bot, "cfg", None)
+    plan_id = str(
+        getattr(plan_obj, "plan_id", "")
+        or getattr(bot, "plan_id", "")
+        or (cfg.get("plan_id", "") if isinstance(cfg, dict) else "")
+        or "")
+    return task_id, plan_id
+
+
+def _has_substantive_gptr_materials(materials):
+    """[Phase6] 至少一条有实质 snippet/title，避免 visited_urls-only stub 压制旧解析。"""
+    for material in materials or []:
+        if not isinstance(material, dict):
+            continue
+        title = str(material.get("title") or "").strip()
+        content = str(material.get("content") or "").strip()
+        url = str(material.get("url") or "").strip()
+        if title and content and content != title and content != url:
+            return True
+    return False
+
+
+def _gptr_tail_materials_from_meta(searcher, raw_report, task_id="", plan_id=""):
+    """[Phase6] 从 SearchManager meta/artifacts 或旧 context 文本生成结构化素材。"""
+    meta = _resolve_gptr_meta(searcher)
+    artifacts = meta.get("artifacts")
+    raw = (
+        {"result": raw_report or "", "artifacts": artifacts}
+        if isinstance(artifacts, dict) and artifacts
+        else (raw_report or "")
+    )
+    tail = normalize_gptr_envelope(raw)
+    return sources_to_materials(
+        tail.get("sources") or [],
+        task_id=str(task_id or ""),
+        plan_id=str(plan_id or ""),
+    )
+
+
+def _gptr_layer_cache_path(artifact_dir, substudy_id):
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(substudy_id or "")).strip("._") or "layer"
+    return os.path.join(str(artifact_dir), "gptr_layer_cache", f"lr_{safe}.json")
+
+
+def _write_gptr_layer_cache(artifact_dir, substudy_id, layer, report, tail_materials):
+    """[DayReview P2-9] 持久化单层 GPTR 报告与尾巴素材，供 skip_completed resume 重建。"""
+    if not artifact_dir or not substudy_id:
+        return
+    try:
+        _phase3_write_ultra_json(_gptr_layer_cache_path(artifact_dir, substudy_id), {
+            "schema": "gptr_layer_cache.v1",
+            "substudy_id": str(substudy_id),
+            "layer": str(layer or ""),
+            "report": str(report or ""),
+            "tail_materials": list(tail_materials or []),
+        })
+    except Exception:
+        logger.debug("[Phase6] GPTR 层缓存写入失败(不影响主流程)", exc_info=True)
+
+
+def _read_gptr_layer_cache(artifact_dir, substudy_id):
+    if not artifact_dir or not substudy_id:
+        return {}
+    try:
+        with open(_gptr_layer_cache_path(artifact_dir, substudy_id),
+                  "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 class _EngineGptrPort:  # [Phase3 Step10]
     """GPTR 子研究端口：委托 ``SearchManager.deep_research``（Step7 ctx / Step9 身份 meta）。"""
 
-    def __init__(self, searcher):
+    def __init__(self, searcher, llm=None, cfg=None, task_text="",
+                 artifact_dir="", usage_sink=None):
         self._searcher = searcher
+        self._llm = llm
+        self._cfg = dict(cfg or {})
+        self._task_text = str(task_text or "")
+        self._artifact_dir = str(artifact_dir or "")
+        self._usage_sink = usage_sink
         self.collected_reports = []
+        self.collected_briefs = []
+        self.collected_tail_materials = []
 
     async def submit(self, layer_run, ctx):
         from shared.orchestration.runner import LayerGptrResult
 
         query = str(getattr(layer_run, "gptr_query", "") or "")
+        substudy_id = getattr(layer_run, "substudy_id", "") or ""
+        layer = getattr(layer_run, "layer", "") or ""
         identity = {
             "task_id": (ctx or {}).get("task_id", ""),
             "plan_id": (ctx or {}).get("plan_id", ""),
             "ultra_plan_id": (ctx or {}).get("ultra_plan_id", ""),
-            "substudy_id": getattr(layer_run, "substudy_id", "") or "",
-            "layer": getattr(layer_run, "layer", "") or "",
+            "substudy_id": substudy_id,
+            "layer": layer,
             "batch_id": (ctx or {}).get("batch_id", ""),
             "call_site": "gptr_main",
             "phase": "gptr_layer",
         }
+        if self._cfg.get("gptr_brief_translation_enabled") and self._llm is not None:
+            unit = build_research_unit_from_layer(
+                layer_run,
+                task_text=self._task_text,
+                max_chars=int(self._cfg.get("gptr_brief_max_chars", 900) or 900),
+            )
+            brief_result = await asyncio.to_thread(
+                translate_research_unit,
+                unit,
+                lambda messages: self._llm.plan(messages, max_tokens=1600),
+                max_attempts=2,
+            )
+            query = brief_result.text or query
+            self.collected_briefs.append({
+                "substudy_id": substudy_id,
+                "layer": layer,
+                "ok": bool(brief_result.ok),
+                "fallback": bool(brief_result.fallback),
+                "attempts": int(brief_result.attempts),
+                "reasons": list(brief_result.reasons),
+                "chars": len(query),
+            })
+        gptr_started = time.perf_counter()
         report = await self._searcher.deep_research(
             query, query, _trace_ctx=identity
         )
-        # Step9 身份 meta：离线 fake 直接挂 searcher.last_meta；生产 SearchManager
-        # 的 Step9 submit_with_meta meta 保存在其 gptr 适配器（searcher.gptr.last_meta）。
-        meta = getattr(self._searcher, "last_meta", None)
-        if not isinstance(meta, dict) or not meta:
-            adapter = getattr(self._searcher, "gptr", None)
-            meta = getattr(adapter, "last_meta", None) if adapter is not None else None
-        meta = meta or {}
+        gptr_elapsed_ms = (time.perf_counter() - gptr_started) * 1000.0
+        # Step9 身份 meta：优先生产 adapter（searcher.gptr.last_meta），fake 挂 searcher.last_meta。
+        meta = _resolve_gptr_meta(self._searcher)
         if report:
             self.collected_reports.append(report)
-        return LayerGptrResult(
+        tail_materials = []
+        if report and self._cfg.get("gptr_tail_governance_enabled"):
+            artifacts = meta.get("artifacts") if isinstance(meta, dict) else None
+            raw = (
+                {"result": report or "", "artifacts": artifacts}
+                if isinstance(artifacts, dict) and artifacts
+                else (report or "")
+            )
+            tail = normalize_gptr_envelope(raw)
+            tail_materials = sources_to_materials(
+                tail.get("sources") or [],
+                task_id=str(identity.get("task_id", "") or ""),
+                plan_id=str(identity.get("plan_id", "") or ""),
+                substudy_id=substudy_id,
+                layer=layer,
+            )
+            self.collected_tail_materials.extend(tail_materials)
+        _write_gptr_layer_cache(
+            self._artifact_dir, substudy_id, layer, report or "", tail_materials)
+        result = LayerGptrResult(
             report=report or "",
             gptr_task_id=str(meta.get("gptr_task_id", "") or ""),
             gptr_session_id=str(meta.get("gptr_session_id", "") or ""),
             result_count=1 if report else 0,
             bytes_count=len(report or ""),
         )
+        if callable(self._usage_sink):
+            try:
+                self._usage_sink({
+                    "substudy_id": identity["substudy_id"],
+                    "layer": identity["layer"],
+                    "mode": "ultra_layer",
+                    "phase": "gptr_layer",
+                    "gptr_task_id": result.gptr_task_id,
+                    "gptr_session_id": result.gptr_session_id,
+                    "elapsed_ms": gptr_elapsed_ms,
+                    "result_count": result.result_count,
+                    "bytes_count": result.bytes_count,
+                })
+            except Exception:
+                pass
+        return result
 
 
 class _EngineLocalBatchPort:  # [Phase3 Step10]
@@ -1616,7 +1772,13 @@ class FusionResearchBot:
             if gptr_port is None:
                 # 花费未显式确认时装配零网络 deny 端口（默认安全：不产生放大花费）。
                 gptr_port = (
-                    _EngineGptrPort(self.searcher)
+                    _EngineGptrPort(
+                        self.searcher,
+                        llm=getattr(self, "llm", None),
+                        cfg=self.cfg,
+                        task_text=getattr(self, "refined_task", "") or "",
+                        artifact_dir=artifact_dir,
+                    )
                     if spend_confirmed
                     else _DenyUltraGptrPort()
                 )
@@ -1769,6 +1931,29 @@ class FusionResearchBot:
             for report in (getattr(gptr_port, "collected_reports", None) or [])
             if str(report or "").strip()
         ]
+        # [DayReview P2-9] skip_completed 层未调用端口：从本地产出缓存重建报告与尾巴素材。
+        skipped_ids = set()
+        ultra_result = getattr(self, "_ultra_last_result", None)
+        decisions = getattr(ultra_result, "decisions", None) or {}
+        if isinstance(decisions, dict):
+            skipped_ids = {
+                ssid for ssid, decision in decisions.items() if decision == "skip"}
+        recovered_tail_materials = []
+        if skipped_ids:
+            for layer in getattr(plan, "layers", []) or []:
+                ssid = getattr(layer, "substudy_id", "")
+                if ssid not in skipped_ids:
+                    continue
+                cached = _read_gptr_layer_cache(artifact_dir, ssid)
+                if not cached:
+                    continue
+                cached_report = cached.get("report")
+                if isinstance(cached_report, str) and cached_report.strip():
+                    reports.append(cached_report)
+                cached_tail = cached.get("tail_materials")
+                if isinstance(cached_tail, list):
+                    recovered_tail_materials.extend(
+                        item for item in cached_tail if isinstance(item, dict))
         if reports:
             raw_path = os.path.join(
                 str(self.cfg.get("output_dir", ".") or "."),
@@ -1784,6 +1969,44 @@ class FusionResearchBot:
         materials = list(getattr(local_port, "collected_materials", None) or [])
         if materials:
             self._append_materials(materials)
+
+        # [Phase6] 尾巴治理开关开启时：三层 GPTR 结构化尾巴入池 + 翻译审计留痕。
+        if self.cfg.get("gptr_tail_governance_enabled"):
+            tail_materials = list(
+                getattr(gptr_port, "collected_tail_materials", None) or [])
+            if recovered_tail_materials:
+                tail_materials.extend(recovered_tail_materials)
+            if tail_materials:
+                converted = []
+                for material in tail_materials:
+                    if isinstance(material, dict):
+                        url = str(material.get("url") or "")
+                        if any(domain in url.lower() for domain in GPTR_DOMAIN_BLACKLIST):
+                            continue
+                        converted.append(SearchResult(
+                            title=material.get("title", ""),
+                            url=url,
+                            content=material.get("content", ""),
+                            source="gptr",
+                            source_type=material.get("source_type", "report"),
+                            claim_nature=material.get("claim_nature", ""),
+                            material_id=material.get("material_id", ""),
+                            task_id=material.get("task_id", ""),
+                            plan_id=material.get("plan_id", ""),
+                            substudy_id=material.get("substudy_id", ""),
+                            layer=material.get("layer", ""),
+                        ))
+                    else:
+                        converted.append(material)
+                self._append_materials(converted)
+        briefs = list(getattr(gptr_port, "collected_briefs", None) or [])
+        if briefs and (
+                self.cfg.get("gptr_brief_translation_enabled")
+                or self.cfg.get("gptr_tail_governance_enabled")):
+            _phase3_write_ultra_json(
+                os.path.join(artifact_dir, "gptr_brief_audit.json"),
+                {"schema": "gptr_brief_audit.v1", "briefs": briefs},
+            )
 
         # 3) 接管成功：复位搜索失败标志（各层失败已由编排内核隔离）。
         try:
@@ -1841,8 +2064,23 @@ class FusionResearchBot:
             gptr_cost = self.cfg.get("gptr_cost_per_session", 0.8)
             self.cost_tracker.record_search("gptr", self.refined_task[:50], len(raw_report.split('\n')), gptr_cost)
 
-        materials = parse_research_to_materials(raw_report, self.llm, self.cfg.get("plan_model", "deepseek-flash"),
-                                                 plan_directions=self.plan_directions)
+        materials = []
+        if self.cfg.get("gptr_tail_governance_enabled"):
+            try:
+                task_id, plan_id = _gptr_foreign_keys_for_bot(self)
+                structured = _gptr_tail_materials_from_meta(
+                    self.searcher,
+                    raw_report,
+                    task_id=task_id,
+                    plan_id=plan_id,
+                )
+                if _has_substantive_gptr_materials(structured):
+                    materials = structured
+            except Exception:
+                materials = []
+        if not materials:
+            materials = parse_research_to_materials(raw_report, self.llm, self.cfg.get("plan_model", "deepseek-flash"),
+                                                     plan_directions=self.plan_directions)
         if materials:
             # 根据信源等级调整素材截断长度，避免高价值内容丢失
             def _gptr_content_length(m: dict) -> int:
@@ -1859,6 +2097,10 @@ class FusionResearchBot:
                 content=m.get("content", "")[:_gptr_content_length(m)], source="gptr",
                 source_type=m.get("source_type", "report"),
                 claim_nature=m.get("claim_nature", ""),
+                task_id=m.get("task_id", ""),
+                plan_id=m.get("plan_id", ""),
+                substudy_id=m.get("substudy_id", ""),
+                layer=m.get("layer", ""),
             ) for m in materials]
             # 用 add_fast 避免LLM压缩阻塞
             # 域名分级处理
@@ -2844,7 +3086,7 @@ class FusionResearchBot:
 
     def _material_reference_id(self, ref):
         """把大纲中的 1-based 展示序号或稳定 ID 解析为 material_id。"""
-        if isinstance(ref, str) and ref.startswith("mat_"):
+        if isinstance(ref, str) and ref.startswith(("mat_", "gptr_")):
             if any(getattr(m, "material_id", "") == ref for m in self.all_materials):
                 return ref
             return None
@@ -2858,7 +3100,7 @@ class FusionResearchBot:
         for chapter in self.outline.get("chapters", []):
             ids = []
             for ref in chapter.get("material_idxs", []) or []:
-                if isinstance(ref, str) and ref.startswith("mat_"):
+                if isinstance(ref, str) and ref.startswith(("mat_", "gptr_")):
                     # 暂时无法在素材表解析的 ID 也保留，避免恢复时破坏性清空。
                     material_id = ref
                 else:
@@ -3583,7 +3825,7 @@ class FusionResearchBot:
             if midx:
                 resolved_refs = []
                 for ref in midx:
-                    if isinstance(ref, str) and ref.startswith("mat_"):
+                    if isinstance(ref, str) and ref.startswith(("mat_", "gptr_")):
                         resolved_refs.append(ref)
                     elif isinstance(ref, int) and ref > 0:
                         # 兼容旧大纲的 1-based 展示序号；先转稳定 ID。

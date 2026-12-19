@@ -475,7 +475,11 @@ def compile_ultra_plan(
                 gptr_query=build_layer_brief("entity", [view], template_role=role),
                 matrix=matrix, depends_on=[], status="planned",
                 execution_order=group["index"],
-                stats={"entity_count": group["size"], "strategy": group["strategy"]},
+                stats={
+                    "entity_count": group["size"],
+                    "strategy": group["strategy"],
+                    "members": list(group["members"]),
+                },
             ))
     else:
         # ---- pano：三层各完整复制同一 B 批 × R 轮矩阵 ---------------------
