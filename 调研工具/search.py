@@ -683,6 +683,8 @@ def build_gptr_config_overrides(layer_or_matrix=None) -> dict:
 
     G3-ITER 尚未批准：本函数仅做配置翻译与离线锁定；桌面默认调用恒传 None，
     因此 Phase1/2 的 GPTR 请求 config 快照保持零 diff，也不下发 worker.py。
+    [Phase4 Q-ITER 命名澄清] 本函数的 ``gptr_iterations`` 与服务端 GPTR 迭代对应；
+    不要与本地 ``execute_search_batches(max_iterations=...)`` / ``local_query_rounds`` 混用。
     """
     value = layer_or_matrix
     if isinstance(value, dict):
@@ -1937,6 +1939,7 @@ class SearchManager:
                 iteration=ctx.get("iteration"),
                 batch_id=ctx.get("batch_id", ""),
                 substudy_id=ctx.get("substudy_id", ""),  # [Phase3 Step5] ss_ 外键加法透传
+                need_id=ctx.get("need_id", ""),  # [Phase4] 缺口账本 need_id 加法透传（缺省空串）
                 call_site=ctx.get("call_site", "SearchManager.search"),
                 phase=ctx.get("phase", ""),
                 gptr_session_id=gptr_session_id or ctx.get("gptr_session_id", ""),
@@ -2127,7 +2130,12 @@ class SearchManager:
 
     def execute_search_batches(self, batches: List[Dict], max_iterations: int = 1) -> List[SearchResult]:
         """分批×迭代搜索矩阵。每批执行max_iterations轮，每轮基于前一轮结果细化查询。
-        TERMINATE信息饱和度检测——新增素材信息增量低于阈值时提前停止。"""
+        TERMINATE信息饱和度检测——新增素材信息增量低于阈值时提前停止。
+
+        [Phase4 Q-ITER 命名澄清] 形参 ``max_iterations`` 是**本地批内查询扩展轮数**
+        （对应计划模型 ``local_query_rounds``）；与服务端 GPTR 内部研究迭代
+        ``gptr_iterations``（gptr_service worker 侧 MAX_ITERATIONS）不是同一语义，
+        不共用默认值。G4-QITER 保守默认：仅命名澄清，不改形参默认/缺省/worker。"""
         max_iterations = int(max_iterations)  # 防护：确保整数类型
         all_results: List[SearchResult] = []
         for batch_idx, batch in enumerate(batches):
@@ -2253,7 +2261,8 @@ class SearchManager:
             logger.warning(f"[细化查询生成失败] {e}")
             return []
 
-    def search_density(self, gaps: List[Dict], top_k: int = 10) -> List[SearchResult]:
+    def search_density(self, gaps: List[Dict], top_k: int = 10,
+                       _trace_ctx: Optional[dict] = None) -> List[SearchResult]:  # [Phase4] 加法追溯上下文
         if not gaps or not self.llm.available:
             return []
         prompt = f"""【角色】搜索策略专家
@@ -2319,7 +2328,10 @@ class SearchManager:
         scored_queries.sort(key=lambda x: x[1], reverse=True)
         top_queries = [q for q, s in scored_queries[:top_k]]
         logger.info(f"[搜索密度] 生成{len(unique_queries)}个候选，执行Top{len(top_queries)}")
-        return self.multi_search(top_queries, max_results=3, workers=5, aggressive=True)
+        if _trace_ctx is None:  # [Phase4] 默认分支与旧调用逐字等价
+            return self.multi_search(top_queries, max_results=3, workers=5, aggressive=True)
+        return self.multi_search(top_queries, max_results=3, workers=5, aggressive=True,
+                                 _trace_ctx=_trace_ctx)
 
     def storm_debate_queries(self, topic: str) -> List[str]:
         if not self.cfg.get("enable_storm_debate", False) or not self.llm.available:
