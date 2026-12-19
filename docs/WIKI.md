@@ -225,7 +225,7 @@ output_dir/任务状态/<task_id>/
 
 ## 四、搜索怎么跑
 
-`depth_search()` 的顺序是：
+`depth_search()` 先尝试 `_maybe_run_ultra_depth()`：启用三层超深度且门通过时由它接管（micro → meso → macro，每层先 GPTR 子研究再本地批次矩阵）；未接管时才走下面的常规路径，顺序是：
 
 1. **GPT Researcher**：用精简 enriched query（任务主体 + 最多 3 个方向标题，上限 150 字）提交研究任务；长 query 会让 GPTR 不拆子查询，召回反而变差。拿回原始报告后按 5000 字分片解析成素材（单次长文本会导致 JSON 截断），过滤文档分享平台，写入当前任务的素材池、检索索引和搜索缓存。软文类素材不再整篇丢弃，而是保留可核验事实并标注 `claim_nature=企业自述`。
 2. **批次搜索**：按 `search_batches` 逐批执行。每批包含若干查询，批内按 `max_iterations` 迭代，每条查询取 `max_search_results` 个结果。实际发往适配器的每条查询在执行前原子预留并扣减 1 次预算；空查询、重复查询、缓存命中和安全拒绝不扣费，预留后无结果或适配器异常不退费。
@@ -831,7 +831,7 @@ AI 不可以：
 
 ### 12.1 关键设计决策与默认值
 
-- **双底座并存**：`depth_search()` 先调用一次 GPTR 主研究，再执行本地批次搜索与各层补搜；GPTR 会话不占桌面 `search_budget`，成本按服务日志/账单另计，本地搜索共用桌面预算。
+- **双路径并存（超深度优先接管）**：`depth_search()` 首先尝试 `_maybe_run_ultra_depth()`；启用三层超深度且门通过时由它接管，按 micro → meso → macro 逐层执行（每层先 1 次 GPTR 子研究，再 1 次本地批次矩阵），不再执行常规主体。常规路径才是在 `depth_search()` 内先 1 次 GPTR 主研究，再本地批次搜索、可选 STORM 与深抓；计划级/章节级/去噪/最终缺口补搜在后续阶段执行，不属于 `depth_search()`。GPTR 会话不占桌面 `search_budget`，成本按服务日志/账单另计，本地批次/补搜/STORM/深抓共用桌面预算。
 - **GPTR query 长度契约**：服务端 `ResearchRequest.query` 与桌面端 `GPTR_QUERY_HARD_LIMIT` 同步为 **1500 字**（本项目自建服务端校验，不是 GPTR 模型限制）；任务书正文上限 1492（含 `【研究任务书】` 前缀总长 ≤1500），给 LLM 的提示软目标 1000；普通外部查询仍按 400 字截断。服务端/桌面有契约测试防漂移。
 - **Phase 6 默认关闭**：`gptr_brief_translation_enabled=false` 时仍用旧的精简查询/模板简报；开启后翻译层输出 6 小节自然语言任务书（研究目标、必须回答的问题、必须找到的数据点、重点对象与范围、排除项、建议信源），校验禁词与字数，失败降级回退。`gptr_tail_governance_enabled=false` 时仍按旧方式解析 context；开启后 GPTR 服务返回结构化 `sources/usage/meta/visited_urls`，尾巴素材经相关性过滤（实体层保留企业名放行）后入池。默认开启需多任务多轮 A/B 后再决定。
 - **Phase 4 策略**：`gap_ledger` 记录四个补搜入口的缺口终态（`resolved/deferred/rejected`）与素材归因；`final_gap_strategy` 默认 `append_only`，`advise_only` 只给建议不搜索，`staged_rewrite` 未启用；`supplement_reserve_budget` 默认 0，开启后写前搜索不得耗尽写作期保留额度；`usage_ledger_enabled` 默认 false，缺失/零费用记 `not_recorded` 不填 0。
