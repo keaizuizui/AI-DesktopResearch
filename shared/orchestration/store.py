@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from shared.observability.search_trace import SearchCallTracer
+from shared.observability.search_trace import SearchCallTracer, scrub_secret_text
 
 #: resume 决策策略字面量（与计划/测试固定词表一致）。
 STRATEGY_FRESH = "fresh"
@@ -225,6 +225,8 @@ class JsonlLayerStore:
             raise ValueError("event record 必须是 dict")
         with self._lock:
             row = dict(record)
+            if "query" in row:
+                row["query"] = scrub_secret_text(str(row.get("query") or ""))
             if not row.get("call_id"):
                 row["call_id"] = f"evt_{uuid.uuid4().hex}"
             if "substudy_id" not in row:
@@ -332,7 +334,10 @@ class JsonlLayerStore:
             return
         call_id = row.get("call_id")
         if isinstance(call_id, str) and call_id and call_id not in bucket:
-            bucket[call_id] = row
+            clean = dict(row)
+            if "query" in clean:
+                clean["query"] = scrub_secret_text(str(clean.get("query") or ""))
+            bucket[call_id] = clean
 
     def merge_search_calls(
         self,

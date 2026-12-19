@@ -100,9 +100,8 @@ def build_cfg(args) -> dict:
     cli_resume = getattr(args, "ultra_resume", None)
     if cli_resume is not None:
         cfg["ultra_resume"] = cli_resume
-    # 一次性运行时确认：store_true，仅本次内存 cfg 生效，绝不回写配置文件。
-    if getattr(args, "confirm_ultra_spend", False):
-        cfg["confirm_ultra_spend"] = True
+    # 一次性运行时确认：只认本次 CLI flag，配置文件/预设里的同名字段一律忽略。
+    cfg["confirm_ultra_spend"] = bool(getattr(args, "confirm_ultra_spend", False))
     return cfg
 
 

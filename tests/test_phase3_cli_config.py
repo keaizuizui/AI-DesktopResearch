@@ -247,6 +247,15 @@ def test_step11_confirm_spend_flag_is_runtime_only_and_not_persisted(
     assert "confirm_ultra_spend" not in example_data
 
 
+def test_step11_confirm_spend_cfg_file_cannot_bypass_cli_gate(monkeypatch, tmp_path):
+    _patch_cfg(monkeypatch, tmp_path, confirm_ultra_spend=True)
+    cfg_without_flag = cli_module.build_cfg(_args())
+    assert cfg_without_flag["confirm_ultra_spend"] is False
+
+    cfg_with_flag = cli_module.build_cfg(_args(confirm_ultra_spend=True))
+    assert cfg_with_flag["confirm_ultra_spend"] is True
+
+
 # ---- 7. example 配置恰好新增四个 ultra 键 -----------------------------------
 
 def test_step11_example_json_has_exactly_four_ultra_keys():
