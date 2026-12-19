@@ -358,7 +358,7 @@ flowchart TD
 - **GPTR query 硬上限 1500 字**（服务端 `ResearchRequest.query` 与桌面端 `GPTR_QUERY_HARD_LIMIT` 同步）；任务书正文上限 1492（含 `【研究任务书】` 前缀总长 ≤1500），给 LLM 的提示软目标 1000；普通外部查询仍按 400 字截断。这个 1500 是本项目自建服务端的请求校验，不是 GPTR 模型限制。
 - **Phase 6 两个开关默认关闭**（`gptr_brief_translation_enabled=false`、`gptr_tail_governance_enabled=false`）：翻译层把层/实体组转成 6 小节自然语言任务书；尾巴治理把 GPTR context 解析为结构化 sources/usage/meta；关闭时行为与旧版一致。
 - **Phase 4 策略键**：`final_gap_strategy=append_only`（默认）、`supplement_reserve_budget=0`（默认关闭）、`usage_ledger_enabled=false`（默认关闭）；缺口账本写入 `artifacts/gap_ledger.json`，密度深挖查询按缺口下标归因。
-- **双底座事实**：GPTR 主研究会话不占桌面 `search_budget`，成本按服务日志/账单另计；本地批次搜索、补搜、STORM、深抓共用桌面预算。
+- **双底座事实与过渡设计**：GPTR 主研究会话不占桌面 `search_budget`，成本按服务日志/账单另计；本地批次搜索、补搜、STORM、深抓共用桌面预算。常规路径 GPTR 后仍跑批次搜索，是因为 GPTR 只接收 150 字富化查询且内部子查询不可控/无逐查询追溯，批次搜索承担计划方向的显式覆盖与覆盖度基线；目标形态是把批次/迭代传给 GPTR 后收敛为「GPTR → 大纲/骨架 → 按缺口补搜」，需 A/B 验证后再改默认。
 - 历史 Phase 0–4 设计与施工文档不随仓库发布，核心结论已收口到本 README 与 [Wiki](docs/WIKI.md)。
 
 更细的机制见 [Wiki](docs/WIKI.md)。

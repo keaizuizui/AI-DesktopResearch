@@ -234,6 +234,8 @@ output_dir/任务状态/<task_id>/
 5. **深度抓取**：高评分素材先做 Playwright 增强；开启 `enable_deep_scrape` 时，再对 Top N 高价值 URL 抓全文。
 6. **声明登记**：把搜索素材登记到声明账本，供后续来源附录使用。
 
+> **为什么 GPTR 之后还要跑批次搜索？** 常规路径给 GPTR 的只是 150 字富化查询（任务主体 + 最多 3 个方向标题），GPTR 内部子查询既不占桌面 `search_budget`，也不产出逐查询 `search_calls` 追溯；本地批次搜索按计划的方向/核心追问显式执行，受预算、缓存、robots/安全和搜索追溯约束，并作为覆盖度检查与缺口账本的对照基线。这是 Phase 0 已登记的双底座过渡设计（历史遗留），不是不可替代的必需步骤；目标架构是把批次/迭代参数传给 GPTR，收敛为「GPTR 主研究 → 大纲/骨架 → 按缺口补搜」。在完成该改造与 A/B 验证前，常规路径仍保留批次搜索。
+
 > 不做跨任务记忆复用：`memory.py` 只为当前任务的 `all_materials` 建 BM25/向量检索索引，任务结束即丢弃，不读取历史知识库。
 
 搜索层的可靠性策略：
@@ -832,6 +834,7 @@ AI 不可以：
 ### 12.1 关键设计决策与默认值
 
 - **双路径并存（超深度优先接管）**：`depth_search()` 首先尝试 `_maybe_run_ultra_depth()`；启用三层超深度且门通过时由它接管，按 micro → meso → macro 逐层执行（每层先 1 次 GPTR 子研究，再 1 次本地批次矩阵），不再执行常规主体。常规路径才是在 `depth_search()` 内先 1 次 GPTR 主研究，再本地批次搜索、可选 STORM 与深抓；计划级/章节级/去噪/最终缺口补搜在后续阶段执行，不属于 `depth_search()`。GPTR 会话不占桌面 `search_budget`，成本按服务日志/账单另计，本地批次/补搜/STORM/深抓共用桌面预算。
+- **常规为什么仍保留批次搜索**：这是双底座过渡设计的遗留，不是目标终态。GPTR 常规只拿 150 字富化查询，内部子查询不可控且不产生逐查询追溯；批次搜索负责按计划方向/核心追问显式覆盖、预算可控并支撑覆盖度检查。目标形态是批次/迭代参数传给 GPTR 后，收敛为「GPTR 主研究 → 大纲/骨架 → 按缺口补搜」；改造前需 A/B 验证覆盖率、引用质量与成本，不直接删除。
 - **GPTR query 长度契约**：服务端 `ResearchRequest.query` 与桌面端 `GPTR_QUERY_HARD_LIMIT` 同步为 **1500 字**（本项目自建服务端校验，不是 GPTR 模型限制）；任务书正文上限 1492（含 `【研究任务书】` 前缀总长 ≤1500），给 LLM 的提示软目标 1000；普通外部查询仍按 400 字截断。服务端/桌面有契约测试防漂移。
 - **Phase 6 默认关闭**：`gptr_brief_translation_enabled=false` 时仍用旧的精简查询/模板简报；开启后翻译层输出 6 小节自然语言任务书（研究目标、必须回答的问题、必须找到的数据点、重点对象与范围、排除项、建议信源），校验禁词与字数，失败降级回退。`gptr_tail_governance_enabled=false` 时仍按旧方式解析 context；开启后 GPTR 服务返回结构化 `sources/usage/meta/visited_urls`，尾巴素材经相关性过滤（实体层保留企业名放行）后入池。默认开启需多任务多轮 A/B 后再决定。
 - **Phase 4 策略**：`gap_ledger` 记录四个补搜入口的缺口终态（`resolved/deferred/rejected`）与素材归因；`final_gap_strategy` 默认 `append_only`，`advise_only` 只给建议不搜索，`staged_rewrite` 未启用；`supplement_reserve_budget` 默认 0，开启后写前搜索不得耗尽写作期保留额度；`usage_ledger_enabled` 默认 false，缺失/零费用记 `not_recorded` 不填 0。
