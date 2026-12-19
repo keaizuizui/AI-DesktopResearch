@@ -4114,7 +4114,8 @@ class FusionResearchBot:
                     )
                     added_list = list(added) if added is not None else list(supplement)
                     if added_list:
-                        self._mark_gap_need(alt_need, "resolved",
+                        # [DayReview] 替代查询命中同样先 deferred(not_consumed)，由 finalize 按实际引用收口。
+                        self._mark_gap_need(alt_need, "deferred", reason="not_consumed",
                                             material_ids=self._material_ids_of(added_list))
                     else:
                         self._mark_gap_need(alt_need, "rejected", reason="duplicate")
@@ -7637,6 +7638,8 @@ class FusionResearchBot:
             [self.chapters_md[idx] for idx in denoise_indices], denoise_titles)
         for idx, text in zip(denoise_indices, denoised):
             self.chapters_md[idx] = text
+        # [DayReview] 去噪可能追加素材并写入正文：在 final_gap 追加前更新引用边界。
+        self._chapter_ref_material_limit = len(getattr(self, "all_materials", None) or [])
         self._structure_review()
         self._ensure_chapter_integrity()
         pm = self._synthesize_patterns(); rm = self._generate_reference_list()
@@ -7890,6 +7893,7 @@ class FusionResearchBot:
             "report_title": getattr(self, "report_title", ""),
             "material_assessment": self._material_assessment,
             "chapters_md": self.chapters_md,
+            "chapter_ref_material_limit": getattr(self, "_chapter_ref_material_limit", None),
             "action_plan": getattr(self, "_action_plan", ""),
             "search_budget": self.state.search_budget,
             "search_budget_limit": getattr(self.state, "search_budget", 0)
@@ -8030,6 +8034,21 @@ class FusionResearchBot:
             return ledger.seed_from_dict(saved)
         except Exception:
             logger.debug("[缺口账本] 恢复 seed 失败(不影响主流程)", exc_info=True)
+            return 0
+
+    def _seed_usage_ledger(self):  # [Phase4][DayReview]
+        """任务恢复：把磁盘 usage_ledger 信封的 LLM/GPTR 历史合并进当前台账。"""
+        try:
+            store = getattr(self, "_state_store", None)
+            ledger = getattr(self, "_usage_ledger", None)
+            if store is None or ledger is None:
+                return 0
+            saved = store.load_artifact("usage_ledger")
+            if saved is None:
+                return 0
+            return ledger.seed_from_dict(saved)
+        except Exception:
+            logger.debug("[用量台账] 恢复 seed 失败(不影响主流程)", exc_info=True)
             return 0
 
     @staticmethod
@@ -8364,6 +8383,9 @@ class FusionResearchBot:
             if field in snap:
                 setattr(self, field, snap[field])
         self.report_title = snap.get("report_title", getattr(self, "report_title", "调研报告"))
+        restored_limit = snap.get("chapter_ref_material_limit")
+        if isinstance(restored_limit, int) and not isinstance(restored_limit, bool) and restored_limit >= 0:
+            self._chapter_ref_material_limit = restored_limit
         self._material_assessment = snap.get("material_assessment") or {}
         self._restore_budget_state(snap)
         budget_snapshot = store.load_artifact("budget") or {}
@@ -8948,6 +8970,8 @@ class FusionResearchBot:
         for idx, text in enumerate(denoised):
             self.chapters_md[idx] = text
             self._persist_chapter(idx, text)
+        # [DayReview] 去噪可能追加素材并写入正文：在 final_gap 追加前更新引用边界。
+        self._chapter_ref_material_limit = len(getattr(self, "all_materials", None) or [])
 
         # 最终缺口检查必须审视定稿章节，而不是最初的骨架草稿
         self.final_draft = "\n".join(self.chapters_md)
@@ -9199,6 +9223,7 @@ class FusionResearchBot:
                 logger.debug("[搜索调用追溯] resume seed/bind_task 失败(不影响主流程)", exc_info=True)
         # [Phase4] 任务恢复：从 artifacts/gap_ledger.json 幂等重建缺口账本。
         self._seed_gap_ledger()
+        self._seed_usage_ledger()
 
         # 声明账本/门禁必须在 completed/output-failed 的提前返回前就绪，
         # 否则重新编译时来源附录为空，GUI 也拿不到已恢复的声明状态。

@@ -125,6 +125,72 @@ def test_gap_ledger_to_dict_scrubs_secret_text():
     assert "查询" in item["suggested_query"]
 
 
+def test_mark_gap_need_resolved_from_deferred_uses_forced_transition():
+    ledger = GapLedger(task_id="t1")
+    need = ledger.add_need("final_gap", gap="缺数据", suggested_query="补搜")
+    ledger.mark_deferred(need.need_id, reason="budget_exhausted")
+    bot = _bot(_gap_ledger=ledger, _state_store=None)
+    bot._mark_gap_need(need, "resolved", material_ids=["mat_x"])
+    assert need.status == "resolved"
+    assert need.consumed is True
+    assert "budget_exhausted" in need.note
+
+
+def test_usage_ledger_seed_restores_history_and_merges_new_calls():
+    old = UsageLedger(task_id="t1")
+    old.add_llm_call({
+        "role": "writer", "model": "deepseek-flash", "status": "success",
+        "elapsed_ms": 100, "input_tokens": 10, "output_tokens": 20,
+        "total_tokens": 30,
+    })
+    old.add_gptr_session(substudy_id="ss_micro", layer="micro",
+                         gptr_task_id="gt_old", elapsed_ms=500.0)
+    saved = old.to_dict()
+
+    ledger = UsageLedger(task_id="t1")
+    assert ledger.seed_from_dict(saved) == 2
+    ledger.add_llm_call({
+        "role": "editor", "model": "deepseek-flash", "status": "success",
+        "elapsed_ms": 50, "input_tokens": 5, "output_tokens": 5,
+        "total_tokens": 10,
+    })
+    payload = ledger.to_dict()
+    assert payload["llm"]["call_count"] == 2
+    assert len(payload["llm"]["calls"]) == 2
+    assert payload["llm"]["totals"]["total_tokens_total"] == 40
+    assert payload["gptr"]["session_count"] == 1
+    assert payload["gptr"]["sessions"][0]["gptr_task_id"] == "gt_old"
+
+
+def test_engine_seed_usage_ledger_merges_saved_history_before_save():
+    old = UsageLedger(task_id="t1")
+    old.add_llm_call({
+        "role": "writer", "model": "deepseek-flash", "status": "success",
+        "elapsed_ms": 100, "input_tokens": 10, "output_tokens": 20,
+        "total_tokens": 30,
+    })
+    store = FakeStore({"usage_ledger": old.to_dict()})
+    ledger = UsageLedger(task_id="t1")
+    bot = _bot(
+        cfg={"usage_ledger_enabled": True},
+        _state_store=store,
+        _usage_ledger=ledger,
+        _search_tracer=None,
+        state=SimpleNamespace(search_budget=5, search_spent=0),
+        output_only_resume=False,
+    )
+    assert bot._seed_usage_ledger() == 1
+    ledger.add_llm_call({
+        "role": "editor", "model": "deepseek-flash", "status": "success",
+        "elapsed_ms": 50, "input_tokens": 5, "output_tokens": 5,
+        "total_tokens": 10,
+    })
+    bot._save_usage_ledger()
+    artifact = store.artifacts["usage_ledger"]
+    assert artifact["llm"]["call_count"] == 2
+    assert artifact["llm"]["totals"]["total_tokens_total"] == 40
+
+
 def test_save_usage_ledger_does_not_overwrite_existing_on_output_only_resume():
     existing = {"schema": "usage_ledger.v1", "task_id": "t1", "marker": "keep"}
     store = FakeStore({"usage_ledger": existing})

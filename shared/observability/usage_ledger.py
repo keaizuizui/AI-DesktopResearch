@@ -140,7 +140,7 @@ class UsageLedger:
 
     def __init__(self, task_id: str = ""):
         self.task_id = str(task_id or "")
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._llm_calls: List[LlmCallRecord] = []
         self._gptr_sessions: List[Dict[str, Any]] = []
         self._search_summary: Dict[str, Any] = self._empty_search_summary()
@@ -185,6 +185,7 @@ class UsageLedger:
             "status_counts": status_counts,
             "by_role": {k: _aggregate_llm(v) for k, v in by_role.items()},
             "by_model": {k: _aggregate_llm(v) for k, v in by_model.items()},
+            "calls": [r.to_dict() for r in records],
         })
         return summary
 
@@ -288,17 +289,54 @@ class UsageLedger:
             "cost_basis": "estimated" if costs else NOT_RECORDED,
         }
 
+    def seed_from_dict(self, data: Any) -> int:
+        """[DayReview] resume 恢复：把已落盘台账的 LLM/GPTR 记录幂等合并进当前内存台账。"""
+        if not isinstance(data, dict):
+            return 0
+        added = 0
+        llm = data.get("llm")
+        calls = llm.get("calls") if isinstance(llm, dict) else None
+        if isinstance(calls, list):
+            with self._lock:
+                for item in calls:
+                    record = LlmCallRecord.from_event(item)
+                    if record is not None:
+                        self._llm_calls.append(record)
+                        added += 1
+        gptr = data.get("gptr")
+        sessions = gptr.get("sessions") if isinstance(gptr, dict) else None
+        if isinstance(sessions, list):
+            for item in sessions:
+                if not isinstance(item, dict):
+                    continue
+                self.add_gptr_session(
+                    substudy_id=item.get("substudy_id", ""),
+                    layer=item.get("layer", ""),
+                    gptr_task_id=item.get("gptr_task_id", ""),
+                    gptr_session_id=item.get("gptr_session_id", ""),
+                    elapsed_ms=item.get("elapsed_ms"),
+                    result_count=item.get("result_count"),
+                    bytes_count=item.get("bytes_count"),
+                    usage=item.get("usage"),
+                    estimated_cost=item.get("estimated_cost"),
+                    mode=item.get("mode", ""),
+                    phase=item.get("phase", ""),
+                )
+                added += 1
+        return added
+
     def to_dict(self) -> Dict[str, Any]:
-        return {
-            "schema": USAGE_SCHEMA_VERSION,
-            "task_id": self.task_id,
-            "generated_at": _now_iso(),
-            "llm": self.llm_summary(),
-            "gptr": self.gptr_summary(),
-            "search": dict(self._search_summary),
-            "cost_summary": self._cost_summary(),
-            "notes": [
-                "缺失字段写 not_recorded，禁止 0 冒充",
-                "费用字段仅 estimated / not_recorded，不改既有 cost_estimated 语义",
-            ],
-        }
+        with self._lock:
+            return {
+                "schema": USAGE_SCHEMA_VERSION,
+                "task_id": self.task_id,
+                "generated_at": _now_iso(),
+                "llm": self.llm_summary(),
+                "gptr": self.gptr_summary(),
+                "search": dict(self._search_summary),
+                "cost_summary": self._cost_summary(),
+                "notes": [
+                    "缺失字段写 not_recorded，禁止 0 冒充",
+                    "费用字段仅 estimated / not_recorded，不改既有 cost_estimated 语义",
+                ],
+            }
