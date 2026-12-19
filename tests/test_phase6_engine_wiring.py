@@ -316,6 +316,31 @@ def test_gptr_foreign_keys_use_task_id_and_decomposition_plan():
         "t_regular", "p_regular")
 
 
+def test_gptr_port_translation_tail_and_usage_sink_together():
+    cfg = {
+        "gptr_brief_translation_enabled": True,
+        "gptr_tail_governance_enabled": True,
+        "gptr_brief_max_chars": 900,
+    }
+    searcher = FakeSearcher(_tail_meta())
+    llm = FakeLLM([COMPLIANT_BRIEF])
+    sessions = []
+    port = desktop_engine._EngineGptrPort(
+        searcher, llm=llm, cfg=cfg, task_text="无糖茶行业研究",
+        usage_sink=sessions.append)
+    result = asyncio.run(port.submit(_layer_run(), {
+        "task_id": "t1", "plan_id": "p1", "ultra_plan_id": "ud_1"}))
+    assert result.gptr_task_id == "gt_1"
+    assert port.collected_briefs and port.collected_tail_materials
+    assert len(sessions) == 1
+    session = sessions[0]
+    assert session["mode"] == "ultra_layer"
+    assert session["gptr_task_id"] == "gt_1"
+    assert session["gptr_session_id"] == "gs_1"
+    assert session["result_count"] == 1
+    assert session["elapsed_ms"] >= 0
+
+
 def test_gptr_material_id_accepted_by_outline_refs_and_memory():
     bot = object.__new__(desktop_engine.FusionResearchBot)
     bot.all_materials = [SearchResult(

@@ -485,6 +485,14 @@ DEFAULT_CONFIG = {
     "auto_fill_max_gaps": 3,
     "auto_fill_rounds": 1,
     "auto_fill_sources_per_round": 20,
+    # [Phase4] final_gap 默认策略：append_only（现状，零变化）| advise_only（只输出缺口建议，
+    # 不自动搜索/不扣搜索预算）；staged_rewrite 仅枚举拒绝（not_enabled，不自动回写正文）。
+    "final_gap_strategy": "append_only",
+    # [Phase4] 补搜保留额度：0=关闭（与 HEAD 行为一致）；>0 时深度搜索批次最多消耗
+    # (余额 - reserve)，为写作期补搜（EXPAND/denoise/final_gap）保留额度。
+    "supplement_reserve_budget": 0,
+    # [Phase4] 费用/token 台账 artifact（G4-LEDGER 保守默认关闭；开启后才写 usage_ledger.json）
+    "usage_ledger_enabled": False,
     
     # 功能8: 搜索成本追踪
     "search_cost_tracking": True,
@@ -757,6 +765,8 @@ class LLMClient:
         self._prompt_builder = CachedPromptBuilder(max_cache_size=8)
         # token 统计回调（可选）
         self._token_callback = None  # callable(total_tokens: int)
+        # [Phase4] usage 台账回调（可选；事件字典与 [LLMCall] 日志同构，默认 None 零变化）
+        self._usage_callback = None  # callable(event: dict)
 
     def _ensure_client(self):
         key = self.cfg.get("llm_api_key", "")
@@ -835,6 +845,16 @@ class LLMClient:
         except Exception:
             # 观测不能影响原有模型调用与错误传播。
             logger.debug("[LLMCall] 事件序列化失败", exc_info=True)
+
+    def _notify_usage(self, fields):  # [Phase4] 可选 usage 回调；默认 None 零变化
+        callback = getattr(self, "_usage_callback", None)
+        if callback is None:
+            return
+        try:
+            callback(dict(fields))
+        except Exception:
+            # 台账旁路绝不能影响原有模型调用与错误传播。
+            pass
 
     def chat(
         self,
@@ -922,7 +942,7 @@ class LLMClient:
                         self._token_callback(total_tokens)
                     except Exception:
                         pass
-                self._emit_call_event({
+                success_event = {
                     **base_event,
                     "status": "success",
                     "elapsed_ms": int((time.perf_counter() - attempt_started) * 1000),
@@ -934,7 +954,9 @@ class LLMClient:
                     "total_tokens": total_tokens,
                     "raw_output_chars": len(result),
                     "error_type": None,
-                })
+                }
+                self._emit_call_event(success_event)
+                self._notify_usage(success_event)  # [Phase4]
                 # Prompt 缓存统计（每 50 次调用输出一次）
                 stats = self._prompt_builder.get_stats()
                 if stats["total_builds"] > 0 and stats["total_builds"] % 50 == 0:
@@ -943,7 +965,7 @@ class LLMClient:
             except Exception as e:
                 err_msg = str(e)
                 error_type = type(e).__name__
-                self._emit_call_event({
+                failure_event = {
                     **base_event,
                     "status": "retry" if attempt < 2 else "final_failure",
                     "elapsed_ms": int((time.perf_counter() - attempt_started) * 1000),
@@ -954,7 +976,9 @@ class LLMClient:
                     "total_tokens": None,
                     "raw_output_chars": None,
                     "error_type": error_type,
-                })
+                }
+                self._emit_call_event(failure_event)
+                self._notify_usage(failure_event)  # [Phase4]
                 if effort_enabled and self._is_unsupported_reasoning_effort_error(err_msg):
                     logger.warning("[API] reasoning_effort 不受支持，移除后重试")
                     kwargs.pop("reasoning_effort", None)
