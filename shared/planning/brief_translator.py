@@ -104,6 +104,11 @@ def _brief_body_limit(max_chars: int) -> int:
     return max(1, min(limit, GPTR_QUERY_HARD_LIMIT - len(GPTR_BRIEF_PREFIX) - 1))
 
 
+def _brief_target_chars(max_chars: int) -> int:
+    """给 LLM 的软目标：模型普遍会超写 20-40 字，留 80 字余量避免硬上限拒收。"""
+    return max(200, _brief_body_limit(max_chars) - 80)
+
+
 def validate_brief(text: str, max_chars: int = DEFAULT_BRIEF_MAX_CHARS) -> List[str]:
     """校验任务书，返回问题码列表；空列表表示通过。"""
     issues: List[str] = []
@@ -176,6 +181,7 @@ def sanitize_fallback_brief(
 def build_translation_prompt(unit: ResearchUnit) -> List[Dict[str, str]]:
     """构造翻译层 LLM 消息；要求输出自然语言研究任务书而非 JSON。"""
     limit = _brief_body_limit(unit.max_chars or DEFAULT_BRIEF_MAX_CHARS)
+    target = _brief_target_chars(unit.max_chars or DEFAULT_BRIEF_MAX_CHARS)
     system = (
         "你是资深研究策划。请把内部研究拆解转写成给外部研究助手（GPT Researcher）"
         "的自然语言研究任务书。外部助手只理解自然语言研究任务，不理解内部层级、"
@@ -189,7 +195,7 @@ def build_translation_prompt(unit: ResearchUnit) -> List[Dict[str, str]]:
         "层级=、模板角色、batch_id、plan_id、substudy_id、ultra_plan_id、join、resume、"
         "关联纪律、批次×查询矩阵、批次矩阵、查询矩阵、企业组N(k家)。"
         "正常研究词汇（如宏观经济、microLED、产业链）可以使用。\n"
-        f"5. 总长度不超过 {limit} 字。\n"
+        f"5. 总长度不超过 {target} 字（硬上限 {limit} 字，超过会被拒收）。\n"
         "6. 若研究单元包含多家企业，必须对每家企业分别列出 3-5 个具体问题与必查数据点，"
         "不要把企业名单只当成关键词堆砌。"
     )
@@ -232,7 +238,8 @@ def translate_research_unit(
         if attempt > 1 and last_issues:
             feedback = (
                 f"上次输出未通过校验：{'；'.join(dict.fromkeys(last_issues))}。"
-                f"请重写并严格控制在 {_brief_body_limit(unit.max_chars or DEFAULT_BRIEF_MAX_CHARS)} 字以内，"
+                f"请重写并严格控制在 {_brief_target_chars(unit.max_chars or DEFAULT_BRIEF_MAX_CHARS)} 字以内"
+                f"（硬上限 {_brief_body_limit(unit.max_chars or DEFAULT_BRIEF_MAX_CHARS)} 字），"
                 "保留全部必需小节与关键数据点，删除解释性长句和重复内容。"
             )
             messages.append({"role": "user", "content": feedback})
