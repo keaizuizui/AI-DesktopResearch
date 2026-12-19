@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import os
+import time
 import warnings
 import logging
 from typing import Optional
@@ -240,6 +241,7 @@ class GPTRWorker:
             研究报告文本
         """
         self.logger.info(f"[Task {task.task_id}] 开始执行")
+        started_at = time.monotonic()
         self._mock_langchain_mcp()
 
         # 从导入、构造到整个研究过程都使用同一任务环境；锁保证进程内不串号。
@@ -286,6 +288,52 @@ class GPTRWorker:
                 min_chars = int(getattr(config.service, "min_report_chars", 200) or 200)
                 if len(text.strip()) < min_chars:
                     raise RuntimeError(f"GPTR 返回空上下文（{len(text.strip())} 字符），按失败处理")
+                if task.config.get("return_artifacts") is True:
+                    try:
+                        visited_urls = []
+                        raw_visited = getattr(researcher, "visited_urls", None)
+                        if isinstance(raw_visited, (list, tuple, set)):
+                            visited_urls = list(dict.fromkeys(
+                                str(url).strip() for url in raw_visited if str(url).strip()))
+                        cost = None
+                        get_costs = getattr(researcher, "get_costs", None)
+                        if callable(get_costs):
+                            try:
+                                cost = get_costs()
+                            except Exception:
+                                cost = None
+                        if (
+                            isinstance(cost, (int, float))
+                            and not isinstance(cost, bool)
+                            and cost > 0
+                        ):
+                            usage = {
+                                "status": "reported",
+                                "estimated_cost": float(cost),
+                                "currency": "USD",
+                            }
+                        else:
+                            usage = {"status": "not_recorded"}
+                        meta = {
+                            "agent": str(getattr(researcher, "agent", "") or ""),
+                            "role": str(getattr(researcher, "role", "") or ""),
+                            "elapsed_seconds": round(time.monotonic() - started_at, 3),
+                            "report_generated": False,
+                        }
+                        sub_queries = getattr(researcher, "sub_queries", None)
+                        if isinstance(sub_queries, (list, tuple)):
+                            meta["sub_queries"] = [
+                                str(q) for q in sub_queries if str(q).strip()]
+                        task.artifacts = {
+                            "schema": "gptr_tail.v1",
+                            "visited_urls": visited_urls,
+                            "usage": usage,
+                            "meta": meta,
+                        }
+                    except Exception:
+                        # 只读收集失败不得影响研究主流程。
+                        task.artifacts = None
+                        self.logger.debug("artifacts 收集失败，已降级为 None", exc_info=True)
                 task.progress = 100
                 task.stage = "completed"
                 self.logger.info(f"[Task {task.task_id}] 完成（{len(text)} 字符）")

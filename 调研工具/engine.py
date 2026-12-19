@@ -48,11 +48,30 @@ except ImportError:
 if _shared_path in sys.path:
     sys.path.remove(_shared_path)
 
+# [Phase4] 统一缺口账本（纯模型；shared 依赖，独立于桌面）
+try:
+    from shared.gap_ledger import GapLedger, GapNeed
+    _HAS_GAP_LEDGER = True
+except ImportError:
+    GapLedger = None
+    GapNeed = None
+    _HAS_GAP_LEDGER = False
+    logging.getLogger("xiaozui").warning("gap_ledger模块未找到，缺口账本功能不可用")
+
+# [Phase4] 费用/Token 台账（纯模型；shared 依赖，独立于桌面）
+try:
+    from shared.observability.usage_ledger import UsageLedger
+    _HAS_USAGE_LEDGER = True
+except ImportError:
+    UsageLedger = None
+    _HAS_USAGE_LEDGER = False
+    logging.getLogger("xiaozui").warning("usage_ledger模块未找到，用量台账功能不可用")
+
 from v15_3_config import SOURCE_CREDIBILITY, CHAPTER_BUDGET
 from config import (
     LLMClient, SearchResult, normalize_query, logger,
     current_year_anchor, safe_json_loads, extract_json, AGENT_PROMPTS,
-    get_page_config, SEARCH_DEPTH_MAP,
+    get_page_config, SEARCH_DEPTH_MAP, GPTR_DOMAIN_BLACKLIST,
 )
 from search import SearchManager, parse_research_to_materials, _extract_plan_key_info
 from memory import HybridMemoryStore
@@ -67,6 +86,11 @@ from task_state import TaskStateStore, StageFailed, stage_label
 
 # 搜索路线调度
 from shared.billing import RouteDispatcher
+from shared.observability.gptr_tail import normalize_gptr_envelope, sources_to_materials
+from shared.planning.brief_translator import (
+    build_research_unit_from_layer,
+    translate_research_unit,
+)
 from shared.search.models import CLAIM_SELF_PUBLISHED
 
 # ============================================================
@@ -227,6 +251,22 @@ class ResearchState:
         })
 
 
+def compute_depth_search_budget(limit, reserve=0):  # [Phase4]
+    """批次/深度搜索阶段可用额度 = max(0, limit - reserve)。
+
+    纯函数；默认 reserve=0 时与旧行为逐值一致。
+    """
+    try:
+        limit_i = max(0, int(limit))
+    except (TypeError, ValueError):
+        limit_i = 0
+    try:
+        reserve_i = max(0, int(reserve))
+    except (TypeError, ValueError):
+        reserve_i = 0
+    return max(0, limit_i - reserve_i)
+
+
 # [Phase3 Step10] ============================================================
 # 三层超深度编排（shared/orchestration 内核）与桌面 engine 之间的薄端口适配层。
 # 内核不 import 桌面；这些适配器只把编排端口委托给既有 SearchManager
@@ -255,53 +295,209 @@ def _phase3_write_ultra_json(path, payload):  # [Phase3 Step10]
     os.replace(tmp_target, target)
 
 
+def _resolve_gptr_meta(searcher):
+    """[Phase6] 优先读 searcher.gptr.last_meta（生产），fake 只挂 searcher.last_meta。"""
+    adapter = getattr(searcher, "gptr", None)
+    if adapter is not None and hasattr(adapter, "last_meta"):
+        meta = getattr(adapter, "last_meta", None)
+        return meta if isinstance(meta, dict) else {}
+    meta = getattr(searcher, "last_meta", None)
+    return meta if isinstance(meta, dict) else {}
+
+
+def _gptr_foreign_keys_for_bot(bot):
+    """[Phase6] 常规路径取 task_id/plan_id：task 用 _task_id，plan 优先 decomposition_plan。"""
+    task_id = str(
+        getattr(bot, "_task_id", "") or getattr(bot, "task_id", "") or "")
+    plan_obj = getattr(bot, "decomposition_plan", None)
+    cfg = getattr(bot, "cfg", None)
+    plan_id = str(
+        getattr(plan_obj, "plan_id", "")
+        or getattr(bot, "plan_id", "")
+        or (cfg.get("plan_id", "") if isinstance(cfg, dict) else "")
+        or "")
+    return task_id, plan_id
+
+
+def _has_substantive_gptr_materials(materials):
+    """[Phase6] 至少一条有实质 snippet/title，避免 visited_urls-only stub 压制旧解析。"""
+    for material in materials or []:
+        if not isinstance(material, dict):
+            continue
+        title = str(material.get("title") or "").strip()
+        content = str(material.get("content") or "").strip()
+        url = str(material.get("url") or "").strip()
+        if title and content and content != title and content != url:
+            return True
+    return False
+
+
+def _gptr_tail_materials_from_meta(searcher, raw_report, task_id="", plan_id=""):
+    """[Phase6] 从 SearchManager meta/artifacts 或旧 context 文本生成结构化素材。"""
+    meta = _resolve_gptr_meta(searcher)
+    artifacts = meta.get("artifacts")
+    raw = (
+        {"result": raw_report or "", "artifacts": artifacts}
+        if isinstance(artifacts, dict) and artifacts
+        else (raw_report or "")
+    )
+    tail = normalize_gptr_envelope(raw)
+    return sources_to_materials(
+        tail.get("sources") or [],
+        task_id=str(task_id or ""),
+        plan_id=str(plan_id or ""),
+    )
+
+
+def _gptr_layer_cache_path(artifact_dir, substudy_id):
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(substudy_id or "")).strip("._") or "layer"
+    return os.path.join(str(artifact_dir), "gptr_layer_cache", f"lr_{safe}.json")
+
+
+def _write_gptr_layer_cache(artifact_dir, substudy_id, layer, report, tail_materials):
+    """[DayReview P2-9] 持久化单层 GPTR 报告与尾巴素材，供 skip_completed resume 重建。"""
+    if not artifact_dir or not substudy_id:
+        return
+    try:
+        _phase3_write_ultra_json(_gptr_layer_cache_path(artifact_dir, substudy_id), {
+            "schema": "gptr_layer_cache.v1",
+            "substudy_id": str(substudy_id),
+            "layer": str(layer or ""),
+            "report": str(report or ""),
+            "tail_materials": list(tail_materials or []),
+        })
+    except Exception:
+        logger.debug("[Phase6] GPTR 层缓存写入失败(不影响主流程)", exc_info=True)
+
+
+def _read_gptr_layer_cache(artifact_dir, substudy_id):
+    if not artifact_dir or not substudy_id:
+        return {}
+    try:
+        with open(_gptr_layer_cache_path(artifact_dir, substudy_id),
+                  "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 class _EngineGptrPort:  # [Phase3 Step10]
     """GPTR 子研究端口：委托 ``SearchManager.deep_research``（Step7 ctx / Step9 身份 meta）。"""
 
-    def __init__(self, searcher):
+    def __init__(self, searcher, llm=None, cfg=None, task_text="",
+                 artifact_dir="", usage_sink=None):
         self._searcher = searcher
+        self._llm = llm
+        self._cfg = dict(cfg or {})
+        self._task_text = str(task_text or "")
+        self._artifact_dir = str(artifact_dir or "")
+        self._usage_sink = usage_sink  # [Phase4] usage_sink 可选（默认 None 零变化）
         self.collected_reports = []
+        self.collected_briefs = []
+        self.collected_tail_materials = []
 
     async def submit(self, layer_run, ctx):
         from shared.orchestration.runner import LayerGptrResult
 
         query = str(getattr(layer_run, "gptr_query", "") or "")
+        substudy_id = getattr(layer_run, "substudy_id", "") or ""
+        layer = getattr(layer_run, "layer", "") or ""
         identity = {
             "task_id": (ctx or {}).get("task_id", ""),
             "plan_id": (ctx or {}).get("plan_id", ""),
             "ultra_plan_id": (ctx or {}).get("ultra_plan_id", ""),
-            "substudy_id": getattr(layer_run, "substudy_id", "") or "",
-            "layer": getattr(layer_run, "layer", "") or "",
+            "substudy_id": substudy_id,
+            "layer": layer,
             "batch_id": (ctx or {}).get("batch_id", ""),
             "call_site": "gptr_main",
             "phase": "gptr_layer",
         }
+        if self._cfg.get("gptr_brief_translation_enabled") and self._llm is not None:
+            unit = build_research_unit_from_layer(
+                layer_run,
+                task_text=self._task_text,
+                max_chars=int(self._cfg.get("gptr_brief_max_chars", 990) or 990),
+            )
+            brief_result = await asyncio.to_thread(
+                translate_research_unit,
+                unit,
+                # [DayReview] 不能走 LLMClient.plan：它会用 planner system prompt 覆盖翻译指令；
+                # 直接走 chat 保留翻译 system prompt，并关闭推理预算避免空正文。
+                lambda messages: self._llm.chat(
+                    messages, max_tokens=3000, reasoning_effort="none"),
+                max_attempts=2,
+            )
+            query = brief_result.text or query
+            self.collected_briefs.append({
+                "substudy_id": substudy_id,
+                "layer": layer,
+                "ok": bool(brief_result.ok),
+                "fallback": bool(brief_result.fallback),
+                "attempts": int(brief_result.attempts),
+                "reasons": list(brief_result.reasons),
+                "chars": len(query),
+            })
+        gptr_started = time.perf_counter()  # [Phase4] 每层 GPTR 会话耗时
         report = await self._searcher.deep_research(
             query, query, _trace_ctx=identity
         )
-        # Step9 身份 meta：离线 fake 直接挂 searcher.last_meta；生产 SearchManager
-        # 的 Step9 submit_with_meta meta 保存在其 gptr 适配器（searcher.gptr.last_meta）。
-        meta = getattr(self._searcher, "last_meta", None)
-        if not isinstance(meta, dict) or not meta:
-            adapter = getattr(self._searcher, "gptr", None)
-            meta = getattr(adapter, "last_meta", None) if adapter is not None else None
-        meta = meta or {}
+        gptr_elapsed_ms = (time.perf_counter() - gptr_started) * 1000.0
+        # Step9 身份 meta：优先生产 adapter（searcher.gptr.last_meta），fake 挂 searcher.last_meta。
+        meta = _resolve_gptr_meta(self._searcher)
         if report:
             self.collected_reports.append(report)
-        return LayerGptrResult(
+        tail_materials = []
+        if report and self._cfg.get("gptr_tail_governance_enabled"):
+            artifacts = meta.get("artifacts") if isinstance(meta, dict) else None
+            raw = (
+                {"result": report or "", "artifacts": artifacts}
+                if isinstance(artifacts, dict) and artifacts
+                else (report or "")
+            )
+            tail = normalize_gptr_envelope(raw)
+            tail_materials = sources_to_materials(
+                tail.get("sources") or [],
+                task_id=str(identity.get("task_id", "") or ""),
+                plan_id=str(identity.get("plan_id", "") or ""),
+                substudy_id=substudy_id,
+                layer=layer,
+            )
+            self.collected_tail_materials.extend(tail_materials)
+        _write_gptr_layer_cache(
+            self._artifact_dir, substudy_id, layer, report or "", tail_materials)
+        result = LayerGptrResult(
             report=report or "",
             gptr_task_id=str(meta.get("gptr_task_id", "") or ""),
             gptr_session_id=str(meta.get("gptr_session_id", "") or ""),
             result_count=1 if report else 0,
             bytes_count=len(report or ""),
         )
+        # [Phase4] 超深度每层 GPTR 会话记入用量台账（usage/estimated_cost=not_recorded）
+        if callable(self._usage_sink):
+            try:
+                self._usage_sink({
+                    "substudy_id": identity["substudy_id"],
+                    "layer": identity["layer"],
+                    "mode": "ultra_layer",
+                    "phase": "gptr_layer",
+                    "gptr_task_id": result.gptr_task_id,
+                    "gptr_session_id": result.gptr_session_id,
+                    "elapsed_ms": gptr_elapsed_ms,
+                    "result_count": result.result_count,
+                    "bytes_count": result.bytes_count,
+                })
+            except Exception:
+                pass
+        return result
 
 
 class _EngineLocalBatchPort:  # [Phase3 Step10]
     """本地批次端口：委托旧的同步 ``SearchManager.execute_search_batches``。"""
 
-    def __init__(self, searcher):
+    def __init__(self, searcher, budget_guard=None):  # [Phase4] budget_guard 可选（默认 None 零变化）
         self._searcher = searcher
+        self._budget_guard = budget_guard
         self.collected_materials = []
 
     async def run(self, batches, rounds, ctx):
@@ -323,9 +519,15 @@ class _EngineLocalBatchPort:  # [Phase3 Step10]
                 traced_batches.append(copied)
             else:
                 traced_batches.append(batch)
-        results = self._searcher.execute_search_batches(
-            traced_batches, max_iterations=int(rounds or 1)
-        )
+        if callable(self._budget_guard):  # [Phase4] 补搜保留额度：本地批次不越过 limit-reserve
+            with self._budget_guard():
+                results = self._searcher.execute_search_batches(
+                    traced_batches, max_iterations=int(rounds or 1)
+                )
+        else:
+            results = self._searcher.execute_search_batches(
+                traced_batches, max_iterations=int(rounds or 1)
+            )
         results = list(results or [])
         self.collected_materials.extend(results)
         total_bytes = 0
@@ -385,6 +587,13 @@ class FusionResearchBot:
         self.clarify_callback = clarify_callback  # 调研翻译器的自动回答回调
         self.on_first_batch_done = on_first_batch_done  # 信源截取回调
         self.llm = LLMClient(cfg)
+        # [Phase4] 用量台账（纯内存旁路；artifact 仅在 usage_ledger_enabled=True 时落盘）
+        self._usage_ledger = UsageLedger() if _HAS_USAGE_LEDGER else None
+        try:
+            if self.llm is not None and hasattr(self.llm, "_usage_callback"):
+                self.llm._usage_callback = self._on_llm_usage_event
+        except Exception:
+            logger.debug("[用量台账] LLM 回调挂接失败(不影响主流程)", exc_info=True)
 
         # 用户确认过的策略（来自报告反馈对话框）
         self._user_strategy = self._load_user_strategy()
@@ -477,6 +686,8 @@ class FusionResearchBot:
         self.claim_ledger = None  # 延迟初始化，run()中创建
         self.event_log = None
         self._quality_gate = None  # QualityGate 实例
+        # [Phase4] 统一缺口账本（纯内存旁路；落盘经 TaskStateStore artifact）
+        self._gap_ledger = GapLedger() if _HAS_GAP_LEDGER else None
         # 记录搜索结果注册前的素材数量，用于增量注册
         self._pre_search_material_count = 0
         self.last_clarification: Dict = {}
@@ -1616,11 +1827,19 @@ class FusionResearchBot:
             if gptr_port is None:
                 # 花费未显式确认时装配零网络 deny 端口（默认安全：不产生放大花费）。
                 gptr_port = (
-                    _EngineGptrPort(self.searcher)
+                    _EngineGptrPort(
+                        self.searcher,
+                        llm=getattr(self, "llm", None),
+                        cfg=self.cfg,
+                        task_text=getattr(self, "refined_task", "") or "",
+                        artifact_dir=artifact_dir,
+                        usage_sink=self._record_gptr_session,
+                    )
                     if spend_confirmed
                     else _DenyUltraGptrPort()
                 )
-            local_port = override.get("local_port") or _EngineLocalBatchPort(self.searcher)
+            local_port = override.get("local_port") or _EngineLocalBatchPort(
+                self.searcher, budget_guard=self._hold_supplement_reserve)
             sink = override.get("sink") or _EngineTraceSink(
                 getattr(self, "_search_tracer", None)
             )
@@ -1769,6 +1988,29 @@ class FusionResearchBot:
             for report in (getattr(gptr_port, "collected_reports", None) or [])
             if str(report or "").strip()
         ]
+        # [DayReview P2-9] skip_completed 层未调用端口：从本地产出缓存重建报告与尾巴素材。
+        skipped_ids = set()
+        ultra_result = getattr(self, "_ultra_last_result", None)
+        decisions = getattr(ultra_result, "decisions", None) or {}
+        if isinstance(decisions, dict):
+            skipped_ids = {
+                ssid for ssid, decision in decisions.items() if decision == "skip"}
+        recovered_tail_materials = []
+        if skipped_ids:
+            for layer in getattr(plan, "layers", []) or []:
+                ssid = getattr(layer, "substudy_id", "")
+                if ssid not in skipped_ids:
+                    continue
+                cached = _read_gptr_layer_cache(artifact_dir, ssid)
+                if not cached:
+                    continue
+                cached_report = cached.get("report")
+                if isinstance(cached_report, str) and cached_report.strip():
+                    reports.append(cached_report)
+                cached_tail = cached.get("tail_materials")
+                if isinstance(cached_tail, list):
+                    recovered_tail_materials.extend(
+                        item for item in cached_tail if isinstance(item, dict))
         if reports:
             raw_path = os.path.join(
                 str(self.cfg.get("output_dir", ".") or "."),
@@ -1784,6 +2026,44 @@ class FusionResearchBot:
         materials = list(getattr(local_port, "collected_materials", None) or [])
         if materials:
             self._append_materials(materials)
+
+        # [Phase6] 尾巴治理开关开启时：三层 GPTR 结构化尾巴入池 + 翻译审计留痕。
+        if self.cfg.get("gptr_tail_governance_enabled"):
+            tail_materials = list(
+                getattr(gptr_port, "collected_tail_materials", None) or [])
+            if recovered_tail_materials:
+                tail_materials.extend(recovered_tail_materials)
+            if tail_materials:
+                converted = []
+                for material in tail_materials:
+                    if isinstance(material, dict):
+                        url = str(material.get("url") or "")
+                        if any(domain in url.lower() for domain in GPTR_DOMAIN_BLACKLIST):
+                            continue
+                        converted.append(SearchResult(
+                            title=material.get("title", ""),
+                            url=url,
+                            content=material.get("content", ""),
+                            source="gptr",
+                            source_type=material.get("source_type", "report"),
+                            claim_nature=material.get("claim_nature", ""),
+                            material_id=material.get("material_id", ""),
+                            task_id=material.get("task_id", ""),
+                            plan_id=material.get("plan_id", ""),
+                            substudy_id=material.get("substudy_id", ""),
+                            layer=material.get("layer", ""),
+                        ))
+                    else:
+                        converted.append(material)
+                self._append_materials(converted)
+        briefs = list(getattr(gptr_port, "collected_briefs", None) or [])
+        if briefs and (
+                self.cfg.get("gptr_brief_translation_enabled")
+                or self.cfg.get("gptr_tail_governance_enabled")):
+            _phase3_write_ultra_json(
+                os.path.join(artifact_dir, "gptr_brief_audit.json"),
+                {"schema": "gptr_brief_audit.v1", "briefs": briefs},
+            )
 
         # 3) 接管成功：复位搜索失败标志（各层失败已由编排内核隔离）。
         try:
@@ -1820,7 +2100,29 @@ class FusionResearchBot:
         time_anchored = self.refined_task + f"\n【时间锚定：{current_year_anchor()}】"
 
         # GPT Researcher 深度研究（plan_text已传入，内部会提取方向+追问构建enriched_query）
+        gptr_started = time.perf_counter()  # [Phase4] 常规 GPTR 会话耗时
         raw_report = await self.searcher.deep_research(self.plan_text, time_anchored)
+        gptr_elapsed_ms = (time.perf_counter() - gptr_started) * 1000.0
+        # [Phase4] 常规 GPTR 会话记入用量台账（保留旧 cost_tracker 调用兼容）
+        try:
+            gptr_meta = getattr(self.searcher, "last_meta", None)
+            if not isinstance(gptr_meta, dict) or not gptr_meta:
+                gptr_adapter = getattr(self.searcher, "gptr", None)
+                gptr_meta = getattr(gptr_adapter, "last_meta", None) if gptr_adapter is not None else None
+            gptr_meta = gptr_meta or {}
+            self._record_gptr_session({
+                "substudy_id": "ss_main",
+                "layer": "main",
+                "mode": "regular",
+                "phase": "gptr_main",
+                "gptr_task_id": str(gptr_meta.get("gptr_task_id", "") or ""),
+                "gptr_session_id": str(gptr_meta.get("gptr_session_id", "") or ""),
+                "elapsed_ms": gptr_elapsed_ms,
+                "result_count": 1 if raw_report else 0,
+                "bytes_count": len(raw_report or ""),
+            })
+        except Exception:
+            logger.debug("[用量台账] 常规 GPTR 会话记账失败(不影响主流程)", exc_info=True)
 
         # 检查搜索是否彻底失败（GPTR+DDG均失败）
         if self.searcher.search_failure:
@@ -1841,8 +2143,23 @@ class FusionResearchBot:
             gptr_cost = self.cfg.get("gptr_cost_per_session", 0.8)
             self.cost_tracker.record_search("gptr", self.refined_task[:50], len(raw_report.split('\n')), gptr_cost)
 
-        materials = parse_research_to_materials(raw_report, self.llm, self.cfg.get("plan_model", "deepseek-flash"),
-                                                 plan_directions=self.plan_directions)
+        materials = []
+        if self.cfg.get("gptr_tail_governance_enabled"):
+            try:
+                task_id, plan_id = _gptr_foreign_keys_for_bot(self)
+                structured = _gptr_tail_materials_from_meta(
+                    self.searcher,
+                    raw_report,
+                    task_id=task_id,
+                    plan_id=plan_id,
+                )
+                if _has_substantive_gptr_materials(structured):
+                    materials = structured
+            except Exception:
+                materials = []
+        if not materials:
+            materials = parse_research_to_materials(raw_report, self.llm, self.cfg.get("plan_model", "deepseek-flash"),
+                                                     plan_directions=self.plan_directions)
         if materials:
             # 根据信源等级调整素材截断长度，避免高价值内容丢失
             def _gptr_content_length(m: dict) -> int:
@@ -1859,6 +2176,10 @@ class FusionResearchBot:
                 content=m.get("content", "")[:_gptr_content_length(m)], source="gptr",
                 source_type=m.get("source_type", "report"),
                 claim_nature=m.get("claim_nature", ""),
+                task_id=m.get("task_id", ""),
+                plan_id=m.get("plan_id", ""),
+                substudy_id=m.get("substudy_id", ""),
+                layer=m.get("layer", ""),
             ) for m in materials]
             # 用 add_fast 避免LLM压缩阻塞
             # 域名分级处理
@@ -1916,11 +2237,19 @@ class FusionResearchBot:
             # 预算按实际外部查询在 SearchManager 提交前逐条预留，不能按批数预扣。
             batch_count = len(self.search_batches)
             batch_results = []
-            if not self.state.has_budget():
+            # [Phase4] 补搜保留额度：默认 0 时与 has_budget() 判据等价（零变化）
+            reserve = self._supplement_reserve_budget()
+            if compute_depth_search_budget(self.state.search_budget, reserve) <= 0:
                 self._batch_budget_skipped = True
-                logger.warning(
-                    f"[批次搜索] 搜索预算已耗尽，跳过{batch_count}个批次"
-                )
+                if reserve > 0 and self.state.search_budget > 0:
+                    # [Phase4 r1 P3-7] 余额仍等于保留额度：措辞区分“全部保留”与“耗尽”
+                    logger.warning(
+                        f"[批次搜索] 剩余预算已全部保留给写作期补搜，跳过{batch_count}个批次"
+                    )
+                else:
+                    logger.warning(
+                        f"[批次搜索] 搜索预算已耗尽，跳过{batch_count}个批次"
+                    )
             else:
                 logger.info(
                     f"[批次搜索] 准备执行{batch_count}个搜索批次，"
@@ -1930,7 +2259,10 @@ class FusionResearchBot:
                 # 时视图原样返回 self.search_batches（同一对象，零变化）；有 plan
                 # 时仅浅拷贝并加法 batch_id/layer 键，queries/顺序/数量不变。
                 identity_batches = self._identity_view_for_batches(self.search_batches)
-                batch_results = self.searcher.execute_search_batches(identity_batches, max_iterations=int(self.cfg.get("max_iterations", 2)))
+                # [Phase4] 批次阶段暂存补搜保留额度（reserve=0 时零变化）
+                with self._hold_supplement_reserve():
+                    batch_results = self.searcher.execute_search_batches(
+                        identity_batches, max_iterations=int(self.cfg.get("max_iterations", 2)))
             if batch_results:
                 logger.info(f"[批次搜索] 补充 {len(batch_results)} 条素材")
                 self._append_materials(batch_results)
@@ -2298,16 +2630,29 @@ class FusionResearchBot:
             logger.info("[自动补搜] 未启用，跳过")
             return
 
-        if self.state.search_budget <= 0:
-            logger.warning("[自动补搜] 搜索预算已耗尽，跳过")
-            return
-
         gap_queries = []
         gap_items = []
         for key, info in coverage.items():
             if info.get("status") == "空缺" and info.get("query"):
                 gap_queries.append(info["query"])
                 gap_items.append({"direction": key, "query": info["query"], "status": "空缺"})
+
+        # [Phase4] 每个空缺方向登记缺口账本（预算耗尽也记 deferred，不静默丢弃）
+        gap_needs = []
+        for item in gap_items:
+            info = coverage.get(item["direction"], {}) or {}
+            gap_needs.append(self._record_gap_need(
+                "plan_gap_supplement",
+                gap=info.get("name") or item["direction"],
+                suggested_query=item["query"],
+            ))
+
+        if self.state.search_budget <= 0:
+            logger.warning("[自动补搜] 搜索预算已耗尽，跳过")
+            for need in gap_needs:
+                self._mark_gap_need(need, "deferred", reason="budget_exhausted")
+            self._save_gap_ledger()
+            return
 
         if not gap_queries:
             logger.info("[自动补搜] 所有方向覆盖充足，无需补充搜索")
@@ -2319,33 +2664,89 @@ class FusionResearchBot:
                 f"[自动补搜] 发现{len(gap_items)}个空缺方向，启用搜索密度深挖"
                 f"(剩余预算{self.state.search_budget}条，按实际查询预留)..."
             )
+            density_need_id = (
+                gap_needs[0].need_id
+                if len(gap_needs) == 1 and gap_needs[0] is not None else ""
+            )
             density_results = self.searcher.search_density(
-                gap_items, top_k=int(self.cfg.get("search_density_top_k", 10)))
+                gap_items, top_k=int(self.cfg.get("search_density_top_k", 10)),
+                _trace_ctx={"call_site": "plan_gap_supplement",
+                            "phase": "plan_gap_supplement",
+                            "need_id": density_need_id},  # [Phase4]
+            )
             if density_results:
-                self._append_materials(density_results)
+                added = self._append_materials(density_results)
                 logger.info(
                     f"[搜索密度深挖] 补充{len(density_results)}条素材，预算剩余{self.state.search_budget}")
+                # [Phase4] 密度结果只入池，先记 deferred(not_consumed)，由消费判定收口；
+                # [Phase4 r1 P2-4] 只按 _append_materials 实际新增的素材归因（全重复按 duplicate）
+                added_list = list(added) if added is not None else list(density_results)
+                if added_list:
+                    density_ids = self._material_ids_of(added_list)
+                    for need in gap_needs:
+                        self._mark_gap_need(need, "deferred", reason="not_consumed",
+                                            material_ids=density_ids)
+                else:
+                    for need in gap_needs:
+                        self._mark_gap_need(need, "rejected", reason="duplicate")
+                self._save_gap_ledger()
                 # 深挖后重新匹配章节素材
                 self._auto_assign_chapter_materials()
                 return
+            for need in gap_needs:
+                self._mark_gap_need(need, "deferred", reason="no_results")
+            self._save_gap_ledger()
 
+        need_id_ctx = (
+            gap_needs[0].need_id
+            if len(gap_needs) == 1 and gap_needs[0] is not None else ""
+        )
         supplement_results, executed_queries = self._search_within_budget(
             gap_queries, max_results=3, workers=3, limit=5,
             _trace_ctx={"call_site": "plan_gap_supplement",
-                        "phase": "plan_gap_supplement"},  # [Phase3 Step7] C4
+                        "phase": "plan_gap_supplement",
+                        "need_id": need_id_ctx},  # [Phase3 Step7] C4 / [Phase4] need_id
         )
         supplement_results = [
             m for m in (supplement_results or [])
             if self._material_relevant(m, self.refined_task)
         ]
         if supplement_results:
-            self._append_materials(supplement_results)
+            added = self._append_materials(supplement_results)
             logger.info(
                 f"[自动补搜] 补充{len(supplement_results)}条素材，预算剩余{self.state.search_budget}")
+            # [Phase4] 按 result.query 归因素材到各缺口；仅入池先记 deferred(not_consumed)
+            added_list = list(added) if added is not None else list(supplement_results)
+            need_by_query = {}
+            for item, need in zip(gap_items, gap_needs):
+                if need is not None:
+                    need_by_query.setdefault(item["query"], []).append(need)
+            matched_ids = {}
+            for m in added_list:
+                q = getattr(m, "query", "") or ""
+                mid = getattr(m, "material_id", "")
+                for need in need_by_query.get(q, []):
+                    if mid:
+                        matched_ids.setdefault(need.need_id, []).append(mid)
+            for need in gap_needs:
+                if need is None:
+                    continue
+                mids = matched_ids.get(need.need_id, [])
+                if mids:
+                    self._mark_gap_need(need, "deferred", reason="not_consumed",
+                                        material_ids=mids)
+                elif not added_list:
+                    self._mark_gap_need(need, "rejected", reason="duplicate")
+                else:
+                    self._mark_gap_need(need, "deferred", reason="no_results")
+            self._save_gap_ledger()
             # 补搜后立即重新匹配章节素材
             self._auto_assign_chapter_materials()
         else:
             logger.warning("[自动补搜] 补充搜索无结果")
+            for need in gap_needs:
+                self._mark_gap_need(need, "deferred", reason="no_results")
+            self._save_gap_ledger()
 
     def _build_cluster_briefing(self) -> str:
         """
@@ -2844,7 +3245,7 @@ class FusionResearchBot:
 
     def _material_reference_id(self, ref):
         """把大纲中的 1-based 展示序号或稳定 ID 解析为 material_id。"""
-        if isinstance(ref, str) and ref.startswith("mat_"):
+        if isinstance(ref, str) and ref.startswith(("mat_", "gptr_")):
             if any(getattr(m, "material_id", "") == ref for m in self.all_materials):
                 return ref
             return None
@@ -2858,7 +3259,7 @@ class FusionResearchBot:
         for chapter in self.outline.get("chapters", []):
             ids = []
             for ref in chapter.get("material_idxs", []) or []:
-                if isinstance(ref, str) and ref.startswith("mat_"):
+                if isinstance(ref, str) and ref.startswith(("mat_", "gptr_")):
                     # 暂时无法在素材表解析的 ID 也保留，避免恢复时破坏性清空。
                     material_id = ref
                 else:
@@ -3583,7 +3984,7 @@ class FusionResearchBot:
             if midx:
                 resolved_refs = []
                 for ref in midx:
-                    if isinstance(ref, str) and ref.startswith("mat_"):
+                    if isinstance(ref, str) and ref.startswith(("mat_", "gptr_")):
                         resolved_refs.append(ref)
                     elif isinstance(ref, int) and ref > 0:
                         # 兼容旧大纲的 1-based 展示序号；先转稳定 ID。
@@ -3605,11 +4006,19 @@ class FusionResearchBot:
             expand_threshold = self.cfg.get("expand_min_materials", 3)
             empty_attempts = 0
             if self.cfg.get("enable_expand_gap_fill", True) and len(tm) < expand_threshold:
+                gap_query = f"{ch['title']} {' '.join(ch.get('points', []))} 最新数据 案例"
+                chapter_id = f"chapter_{idx}"
                 if not self.state.has_budget():
                     logger.warning(
                         f"[EXPAND] 第{idx+1}章素材不足({len(tm)}<{expand_threshold})，"
                         f"但搜索预算已耗尽，未补搜"
                     )
+                    # [Phase4] 预算耗尽也把章节缺口记 deferred，不静默丢弃
+                    expand_need = self._record_gap_need(
+                        "chapter_expand", gap=ch["title"], suggested_query=gap_query,
+                        chapter_id=chapter_id)
+                    self._mark_gap_need(expand_need, "deferred", reason="budget_exhausted")
+                    self._save_gap_ledger()
                     if self._state_store and not tm:
                         self._state_store.optional_failed(
                             "chapter_materials",
@@ -3617,31 +4026,45 @@ class FusionResearchBot:
                         )
                 else:
                     logger.info(f"[EXPAND] 第{idx+1}章素材不足({len(tm)}<{expand_threshold})，触发定向补搜...")
+                    expand_need = self._record_gap_need(
+                        "chapter_expand", gap=ch["title"], suggested_query=gap_query,
+                        chapter_id=chapter_id)
                     try:
-                        gap_query = f"{ch['title']} {' '.join(ch.get('points', []))} 最新数据 案例"
                         supplement = self.searcher.multi_search(
                             [gap_query], max_results=5, workers=3,
                             _trace_ctx={"call_site": "chapter_expand",
-                                        "phase": "chapter_expand"},  # [Phase3 Step7] C5
+                                        "phase": "chapter_expand",
+                                        "need_id": expand_need.need_id if expand_need is not None else ""},  # [Phase3 Step7] C5 / [Phase4]
                         )
                         supplement = [
                             m for m in (supplement or [])
                             if self._material_relevant(m, self.refined_task)
                         ]
                         if supplement:
-                            self._append_materials(supplement)
+                            added = self._append_materials(supplement)
                             tm = self.memory.search(f"{ch['title']} {' '.join(ch.get('points', []))}", top_k=10)
                             tm = [
                                 m for m in tm
                                 if ((m.get('meta', {}).get('content') or m.get('meta', {}).get('fact_card') or '').strip())
                             ]
                             logger.info(f"[EXPAND] 补搜{len(supplement)}条，素材增至{len(tm)}条，预算剩余{self.state.search_budget}")
+                            # [Phase4][DayReview P2-6] 命中后先记 deferred(not_consumed)，由 finalize 按正文实际引用收口
+                            added_list = list(added) if added is not None else list(supplement)
+                            if added_list:
+                                self._mark_gap_need(expand_need, "deferred", reason="not_consumed",
+                                                    material_ids=self._material_ids_of(added_list))
+                            else:
+                                self._mark_gap_need(expand_need, "rejected", reason="duplicate")
                         else:
                             empty_attempts += 1
                             logger.info(f"[EXPAND] 补搜无结果")
+                            self._mark_gap_need(expand_need, "deferred", reason="no_results")
+                        self._save_gap_ledger()
                     except Exception as e:
                         empty_attempts += 1
                         logger.warning(f"[EXPAND] 补搜失败: {e}")
+                        self._mark_gap_need(expand_need, "deferred", reason="no_results")
+                        self._save_gap_ledger()
             elif not self.cfg.get("enable_expand_gap_fill", True) and len(tm) < expand_threshold:
                 logger.warning(f"[EXPAND] 第{idx+1}章素材不足({len(tm)})，但补搜开关已关闭")
 
@@ -3649,20 +4072,31 @@ class FusionResearchBot:
             if not tm and self.cfg.get("enable_expand_gap_fill", True) and self.state.has_budget():
                 for alt_query in self._rewrite_chapter_queries(ch)[:2]:
                     if not self.state.has_budget():
+                        alt_need = self._record_gap_need(
+                            "chapter_expand", gap=ch["title"], suggested_query=alt_query,
+                            chapter_id=f"chapter_{idx}")
+                        self._mark_gap_need(alt_need, "deferred", reason="budget_exhausted")
+                        self._save_gap_ledger()
                         break
                     if hasattr(self.searcher, "should_skip") and self.searcher.should_skip(alt_query):
                         logger.info(f"[EXPAND] 替代查询已搜过，跳过: {alt_query}")
                         continue
                     logger.info(f"[EXPAND] 原查询无结果，改用替代查询: {alt_query}")
+                    alt_need = self._record_gap_need(
+                        "chapter_expand", gap=ch["title"], suggested_query=alt_query,
+                        chapter_id=f"chapter_{idx}")
                     try:
                         supplement = self.searcher.multi_search(
                             [alt_query], max_results=5, workers=3,
                             _trace_ctx={"call_site": "chapter_expand",
-                                        "phase": "chapter_expand"},  # [Phase3 Step7] C5
+                                        "phase": "chapter_expand",
+                                        "need_id": alt_need.need_id if alt_need is not None else ""},  # [Phase3 Step7] C5 / [Phase4]
                         )
                     except Exception as e:
                         empty_attempts += 1
                         logger.warning(f"[EXPAND] 替代查询失败: {e}")
+                        self._mark_gap_need(alt_need, "deferred", reason="no_results")
+                        self._save_gap_ledger()
                         continue
                     supplement = [
                         m for m in (supplement or [])
@@ -3671,14 +4105,24 @@ class FusionResearchBot:
                     if not supplement:
                         empty_attempts += 1
                         logger.info(f"[EXPAND] 替代查询仍无结果: {alt_query}")
+                        self._mark_gap_need(alt_need, "deferred", reason="no_results")
+                        self._save_gap_ledger()
                         continue
-                    self._append_materials(supplement)
+                    added = self._append_materials(supplement)
                     tm = self.memory.search(f"{ch['title']} {' '.join(ch.get('points', []))}", top_k=10)
                     tm = [m for m in tm if self._material_has_content(m)]
                     logger.info(
                         f"[EXPAND] 替代查询命中{len(supplement)}条，素材增至{len(tm)}条，"
                         f"预算剩余{self.state.search_budget}"
                     )
+                    added_list = list(added) if added is not None else list(supplement)
+                    if added_list:
+                        # [DayReview] 替代查询命中同样先 deferred(not_consumed)，由 finalize 按实际引用收口。
+                        self._mark_gap_need(alt_need, "deferred", reason="not_consumed",
+                                            material_ids=self._material_ids_of(added_list))
+                    else:
+                        self._mark_gap_need(alt_need, "rejected", reason="duplicate")
+                    self._save_gap_ledger()
                     break
 
             # 补搜可能带回新的同品牌软文，进入写作前再合并一次
@@ -3897,6 +4341,8 @@ class FusionResearchBot:
         if len(self.chapters_md) > 1:
             logger.info("[阶段7] 执行经理(EditorAgent)全篇统稿...")
             self.chapters_md = self._editorial_review(self.chapters_md)
+        # [DayReview P2-4] 固化正文 [n] 引用可映射的素材编号上限（final_gap 追加的素材不参与旧正文映射）。
+        self._chapter_ref_material_limit = len(getattr(self, "all_materials", None) or [])
 
     def _sanitize_output(self, text: str) -> str:
         if not text:
@@ -3927,6 +4373,11 @@ class FusionResearchBot:
             return chapter_md
         if getattr(getattr(self, "state", None), "search_budget", 1) <= 0:
             logger.info(f"[TTD-DR去噪] {chapter_title} 搜索预算为0，跳过无法补搜的缺口审查")
+            # [Phase4] 预算耗尽跳过也登记章节缺口（deferred），不静默丢弃
+            denoise_need = self._record_gap_need(
+                "denoise", gap=chapter_title, suggested_query="")
+            self._mark_gap_need(denoise_need, "deferred", reason="budget_exhausted")
+            self._save_gap_ledger()
             return chapter_md
         logger.info(f"[TTD-DR去噪] {chapter_title}")
 
@@ -3960,12 +4411,36 @@ class FusionResearchBot:
         if not queries:
             return chapter_md
 
+        # [Phase4] 每个有效缺口条目登记一个 GapNeed（多条 query 同属一个 need 时取首条）
+        gap_needs = []
+        need_by_query = {}
+        for g in gaps:
+            q = g.get("query", "")
+            if not self._is_valid_search_query(q):
+                continue
+            claim = str(g.get("claim", "") or "")
+            missing = str(g.get("missing", "") or "")
+            need = self._record_gap_need(
+                "denoise",
+                gap=claim or missing or q,
+                suggested_query=q,
+                claim_ref=claim,
+            )
+            if need is not None:
+                gap_needs.append(need)
+                need_by_query.setdefault(q, []).append(need)
+        single_need_id = gap_needs[0].need_id if len(gap_needs) == 1 else ""
+
         new_mats, executed_queries = self._search_within_budget(
             queries, max_results=3, workers=3,
-            _trace_ctx={"call_site": "denoise", "phase": "denoise"},  # [Phase3 Step7] C7
+            _trace_ctx={"call_site": "denoise", "phase": "denoise",
+                        "need_id": single_need_id},  # [Phase3 Step7] C7 / [Phase4] need_id
         )
         if not executed_queries:
             logger.warning(f"[定向补搜] 预算不足，跳过（剩余{self.state.search_budget}）")
+            for need in gap_needs:
+                self._mark_gap_need(need, "deferred", reason="budget_exhausted")
+            self._save_gap_ledger()
             return chapter_md
 
         logger.info(f"[定向补搜] {chapter_title} 缺口{len(queries)}个，执行补搜（提交前按查询扣预算）")
@@ -3978,7 +4453,25 @@ class FusionResearchBot:
             logger.info(
                 f"[定向补搜] 命中{len(new_mats)}条，剩余预算{self.state.search_budget}"
             )
-            self._append_materials(new_mats)
+            added = self._append_materials(new_mats)
+            # [Phase4][DayReview P2-6] 命中后先记 deferred(not_consumed)，由 finalize 按正文实际引用收口；按 query 归因
+            added_list = list(added) if added is not None else list(new_mats)
+            matched_ids = {}
+            for m in added_list:
+                q = getattr(m, "query", "") or ""
+                mid = getattr(m, "material_id", "")
+                for need in need_by_query.get(q, []):
+                    if mid:
+                        matched_ids.setdefault(need.need_id, []).append(mid)
+            for need in gap_needs:
+                mids = matched_ids.get(need.need_id, [])
+                if mids:
+                    self._mark_gap_need(need, "deferred", reason="not_consumed", material_ids=mids)
+                elif not added_list:
+                    self._mark_gap_need(need, "rejected", reason="duplicate")
+                else:
+                    self._mark_gap_need(need, "deferred", reason="no_results")
+            self._save_gap_ledger()
 
             evidence = "\n".join([f"[{m.title}] {m.content[:400]}" for m in new_mats[:5]])
             rewrite_prompt = f"""【任务】用新素材补充本章缺失的数据和案例，保持原有结构
@@ -3995,6 +4488,10 @@ class FusionResearchBot:
 5. 确保补充后内容流畅自然"""
             return self._agent_call("writer", [{"role": "user", "content": rewrite_prompt}], max_tokens=4000)
 
+        # [Phase4] 补搜已执行但无可用新素材 -> 缺口显式 deferred(no_results)
+        for need in gap_needs:
+            self._mark_gap_need(need, "deferred", reason="no_results")
+        self._save_gap_ledger()
         return chapter_md
 
     def _denoise_chapters_parallel(self, chapters=None, titles=None,
@@ -5324,8 +5821,27 @@ class FusionResearchBot:
     def final_gap_check(self) -> List[str]:
         if not self.final_draft or len(self.final_draft.strip()) < 500:
             return []
-        if self.state.search_budget <= 0:
+        # [Phase4] D5 策略：G4-D5 保守默认 append_only（与 HEAD 零变化）；
+        # advise_only 只输出缺口建议（不搜索/不扣预算）；staged_rewrite 仅枚举拒绝。
+        strategy = str(self.cfg.get("final_gap_strategy", "append_only")
+                       or "append_only").strip().lower()
+        if strategy not in ("append_only", "advise_only", "staged_rewrite"):
+            logger.warning(f"[最终缺口检查] 未知 final_gap_strategy={strategy!r}，回退 append_only")
+            strategy = "append_only"
+        advise_mode = strategy in ("advise_only", "staged_rewrite")
+        advise_reason = ("staged_rewrite_not_enabled"
+                         if strategy == "staged_rewrite" else "advise_only")
+        if strategy == "staged_rewrite":
+            logger.warning(
+                "[最终缺口检查] final_gap_strategy=staged_rewrite 未启用（not_enabled），"
+                "仅输出缺口建议，不自动回写正文")
+        if not advise_mode and self.state.search_budget <= 0:
             logger.info("[最终缺口检查] 搜索预算为0，跳过无法补搜的缺口生成")
+            # [Phase4] 预算耗尽跳过也登记缺口（deferred），不静默丢弃
+            need = self._record_gap_need(
+                "final_gap", gap="最终缺口检查因搜索预算耗尽跳过", suggested_query="")
+            self._mark_gap_need(need, "deferred", reason="budget_exhausted")
+            self._save_gap_ledger()
             return []
         prompt = f"""【任务】审视报告，识别最应该补充但未覆盖的子话题
 【报告内容】{self.final_draft[:5000]}
@@ -5342,13 +5858,35 @@ class FusionResearchBot:
         raw = self._agent_call("search", [{"role": "user", "content": prompt}], max_tokens=200)
         gaps = [line.strip("- ") for line in raw.split("\n") if line.strip()]
 
+        # [Phase4] 每个最终缺口先登记账本（缺口清单不因开关/预算而丢失）
+        gap_needs = {}
+        for gap in gaps:
+            gap_needs[gap] = self._record_gap_need(
+                "final_gap", gap=gap, suggested_query=gap if isinstance(gap, str) else str(gap))
+
+        if advise_mode:
+            # [Phase4] advise_only / staged_rewrite(not_enabled)：不调 multi_search、
+            # 不扣搜索预算；缺口清单+建议 query 落 gap_ledger artifact 供人工复核。
+            for gap in gaps:
+                self._mark_gap_need(gap_needs.get(gap), "deferred", reason=advise_reason)
+            self._save_gap_ledger()
+            logger.info(
+                f"[最终缺口检查] 策略={strategy}，不发起搜索；缺口建议{len(gaps)}条已落 gap_ledger")
+            return gaps
+
         if not self.cfg.get("auto_fill_final_gaps", True) or not gaps:
+            for gap in gaps:
+                self._mark_gap_need(gap_needs.get(gap), "deferred", reason="auto_fill_disabled")
+            self._save_gap_ledger()
             return gaps
 
         max_gaps = int(self.cfg.get("auto_fill_max_gaps", 3))
         rounds = max(1, int(self.cfg.get("auto_fill_rounds", 1)))
         sources_per_round = max(1, int(self.cfg.get("auto_fill_sources_per_round", 20)))
         gaps_to_fill = gaps[:max_gaps]
+        for gap in gaps[max_gaps:]:
+            # [Phase4] 超出 max_gaps 未补搜的缺口显式 deferred(not_selected)
+            self._mark_gap_need(gap_needs.get(gap), "deferred", reason="not_selected")
         per_gap = max(1, sources_per_round // max(1, len(gaps_to_fill)))
         modifiers = ["", " 数据 案例", " 趋势 对比", " 政策 风险"]
 
@@ -5364,7 +5902,10 @@ class FusionResearchBot:
                     logger.warning("[缺口补搜] 预算耗尽，停止补搜")
                     break
                 gap_query = gap.get("query", "") if isinstance(gap, dict) else str(gap)
+                need = gap_needs.get(gap)
                 if not self._is_valid_search_query(gap_query):
+                    # [Phase4 r1 P3-1] 无效 query 归因 invalid_query，不混入 budget_exhausted
+                    self._mark_gap_need(need, "deferred", reason="invalid_query")
                     continue
                 query = gap_query + (modifiers[round_idx] if round_idx < len(modifiers) else "")
                 if self.state.search_budget <= 0:
@@ -5373,21 +5914,38 @@ class FusionResearchBot:
                     results = self.searcher.multi_search(
                         [query], max_results=per_gap, workers=2,
                         _trace_ctx={"call_site": "final_gap",
-                                    "phase": "final_gap"},  # [Phase3 Step7] C6
+                                    "phase": "final_gap",
+                                    "need_id": need.need_id if need is not None else ""},  # [Phase3 Step7] C6 / [Phase4]
                     )
                     results = [
                         m for m in (results or [])
                         if self._material_relevant(m, self.refined_task)
                     ]
                     if results:
-                        self._append_materials(results)
+                        added = self._append_materials(results)
                         logger.info(
                             f"[缺口补搜] 第{round_idx + 1}轮 '{query[:30]}' → 补充 {len(results)} 条"
                             f"（剩{self.state.search_budget}预算）"
                         )
+                        # [Phase4] 最终缺口只入池不回写正文 -> 命中即记 deferred(not_consumed)
+                        added_list = list(added) if added is not None else list(results)
+                        if added_list:
+                            self._mark_gap_need(need, "deferred", reason="not_consumed",
+                                                material_ids=self._material_ids_of(added_list))
+                        else:
+                            self._mark_gap_need(need, "rejected", reason="duplicate")
+                    else:
+                        self._mark_gap_need(need, "deferred", reason="no_results")
                 except Exception as e:
                     logger.warning(f"[缺口补搜] 第{round_idx + 1}轮失败: {e}")
+                    self._mark_gap_need(need, "deferred", reason="no_results")
 
+        # [Phase4 r1 P3-1] 仅把因预算中断仍未处理的缺口显式 deferred(budget_exhausted)
+        for gap in gaps_to_fill:
+            need = gap_needs.get(gap)
+            if need is not None and need.status == "open":
+                self._mark_gap_need(need, "deferred", reason="budget_exhausted")
+        self._save_gap_ledger()
         return gaps
 
     def add_action_plan(self, force_refresh: bool = False) -> str:
@@ -5434,6 +5992,7 @@ class FusionResearchBot:
         store = getattr(self, "_state_store", None)
         if not store:
             return
+        self._save_usage_ledger()  # [Phase4] 收尾刷新用量台账（仅开关开启时落盘）
         if self.delivery_required:
             # output 阶段已 done，但 Word 尚未编译/确认。重开 output 并保留
             # running，使进程在 GUI/CLI 编译前后退出仍能被启动恢复发现。
@@ -7082,6 +7641,8 @@ class FusionResearchBot:
             [self.chapters_md[idx] for idx in denoise_indices], denoise_titles)
         for idx, text in zip(denoise_indices, denoised):
             self.chapters_md[idx] = text
+        # [DayReview] 去噪可能追加素材并写入正文：在 final_gap 追加前更新引用边界。
+        self._chapter_ref_material_limit = len(getattr(self, "all_materials", None) or [])
         self._structure_review()
         self._ensure_chapter_integrity()
         pm = self._synthesize_patterns(); rm = self._generate_reference_list()
@@ -7335,6 +7896,7 @@ class FusionResearchBot:
             "report_title": getattr(self, "report_title", ""),
             "material_assessment": self._material_assessment,
             "chapters_md": self.chapters_md,
+            "chapter_ref_material_limit": getattr(self, "_chapter_ref_material_limit", None),
             "action_plan": getattr(self, "_action_plan", ""),
             "search_budget": self.state.search_budget,
             "search_budget_limit": getattr(self.state, "search_budget", 0)
@@ -7345,6 +7907,10 @@ class FusionResearchBot:
         })
         # [Phase2] Stage B：pipeline 快照后累计落盘全部搜索调用记录；失败不影响快照。
         self._flush_search_tracer()
+        # [Phase4] 缺口账本随快照刷新落盘（加法 artifact；无账本时 no-op）。
+        self._save_gap_ledger()
+        # [Phase4] 用量台账仅在 usage_ledger_enabled=True 时随快照刷新（默认关闭零变化）。
+        self._save_usage_ledger()
 
     def _flush_search_tracer(self):  # [Phase2]
         """Phase 2 Stage B：把 tracer 累计的搜索调用记录原子写为
@@ -7362,6 +7928,316 @@ class FusionResearchBot:
             store.save_artifact("search_calls", tracer.to_dict())
         except Exception as e:
             logger.warning(f"[搜索调用追溯] search_calls 落盘失败(不影响主流程): {e}")
+
+    # [Phase4] ============================================================
+    # 统一缺口账本（GapLedger）薄接线：记账 / 终态 / 落盘。纯旁路，不改变
+    # 搜索次数、参数与预算扣减；任何异常都被吞掉，不影响主流程。
+    # ====================================================================
+    def _ledger_task_id(self):  # [Phase4 r1 P2-1]
+        """台账信封/条目使用的任务身份：优先 effective_id（resume 时为 resume_id）。"""
+        return str(getattr(self, "_effective_task_id", "")
+                   or getattr(self, "_task_id", "") or "")
+
+    def _gap_ledger_ref(self):  # [Phase4]
+        """取得（必要时惰性创建）缺口账本；兼容绕过 __init__ 的测试替身。"""
+        ledger = getattr(self, "_gap_ledger", None)
+        if ledger is None and _HAS_GAP_LEDGER:
+            try:
+                ledger = GapLedger(task_id=self._ledger_task_id())
+                self._gap_ledger = ledger
+            except Exception:
+                ledger = None
+        return ledger
+
+    def _record_gap_need(self, source_stage, gap="", suggested_query="",
+                         chapter_id="", claim_ref=""):  # [Phase4]
+        """登记一条缺口并返回 GapNeed；异常时返回 None（不影响主流程）。"""
+        try:
+            ledger = self._gap_ledger_ref()
+            if ledger is None:
+                return None
+            return ledger.add_need(
+                source_stage=source_stage,
+                gap=gap,
+                suggested_query=suggested_query,
+                chapter_id=chapter_id,
+                claim_ref=claim_ref,
+                task_id=self._ledger_task_id(),
+            )
+        except Exception:
+            logger.debug("[缺口账本] 记账失败(不影响主流程)", exc_info=True)
+            return None
+
+    def _mark_gap_need(self, need, action, reason="", material_ids=None):  # [Phase4]
+        """把缺口推进到终态；已终态时幂等跳过，绝不因账本异常影响主流程。"""
+        if need is None:
+            return
+        try:
+            ledger = self._gap_ledger_ref()
+            if ledger is None:
+                return
+            if action == "resolved":
+                if need.status == "rejected":
+                    return
+                if need.status == "deferred":
+                    # [Phase4 r1 P2-5] 恢复/重入时允许 deferred 升级为 resolved，
+                    # 原 reason 由 transition 保留到 note，本轮命中素材同时挂接。
+                    ledger.transition(
+                        need.need_id, "resolved", reason="",
+                        material_ids=material_ids, consumed=True, force=True)
+                    return
+                ledger.mark_resolved(need.need_id, material_ids=material_ids)
+            elif action == "deferred":
+                if need.status in ("resolved", "rejected"):
+                    return
+                if need.status == "deferred" and need.reason and need.reason != reason:
+                    preserved = f"upgraded_from_{need.status}:{need.reason}"
+                    need.note = f"{need.note};{preserved}" if need.note else preserved
+                ledger.mark_deferred(need.need_id, reason=reason, material_ids=material_ids)
+            elif action == "rejected":
+                if need.status in ("resolved", "deferred"):
+                    return
+                ledger.mark_rejected(need.need_id, reason=reason, material_ids=material_ids)
+        except Exception:
+            logger.debug("[缺口账本] 状态更新失败(不影响主流程)", exc_info=True)
+
+    @staticmethod
+    def _material_ids_of(results):  # [Phase4]
+        ids = []
+        for r in results or []:
+            if isinstance(r, dict):
+                mid = r.get("material_id", "")
+            else:
+                mid = getattr(r, "material_id", "")
+            if mid:
+                ids.append(str(mid))
+        return ids
+
+    def _save_gap_ledger(self):  # [Phase4]
+        """把当前缺口账本原子写为 artifacts/gap_ledger.json；失败仅告警。"""
+        try:
+            store = getattr(self, "_state_store", None)
+            ledger = getattr(self, "_gap_ledger", None)
+            if store is None or ledger is None:
+                return
+            store.save_artifact("gap_ledger", ledger.to_dict())
+        except Exception as e:
+            logger.warning(f"[缺口账本] gap_ledger 落盘失败(不影响主流程): {e}")
+
+    def _seed_gap_ledger(self):  # [Phase4]
+        """任务恢复：把磁盘 gap_ledger 信封按 need_id 幂等合并进当前账本。"""
+        try:
+            store = getattr(self, "_state_store", None)
+            ledger = getattr(self, "_gap_ledger", None)
+            if store is None or ledger is None:
+                return 0
+            saved = store.load_artifact("gap_ledger")
+            if saved is None:
+                return 0
+            return ledger.seed_from_dict(saved)
+        except Exception:
+            logger.debug("[缺口账本] 恢复 seed 失败(不影响主流程)", exc_info=True)
+            return 0
+
+    def _seed_usage_ledger(self):  # [Phase4][DayReview]
+        """任务恢复：把磁盘 usage_ledger 信封的 LLM/GPTR 历史合并进当前台账。"""
+        try:
+            store = getattr(self, "_state_store", None)
+            ledger = getattr(self, "_usage_ledger", None)
+            if store is None or ledger is None:
+                return 0
+            saved = store.load_artifact("usage_ledger")
+            if saved is None:
+                return 0
+            return ledger.seed_from_dict(saved)
+        except Exception:
+            logger.debug("[用量台账] 恢复 seed 失败(不影响主流程)", exc_info=True)
+            return 0
+
+    @staticmethod
+    def _material_id_of(obj):  # [Phase4]
+        if isinstance(obj, dict):
+            return str(obj.get("material_id", "") or "")
+        return str(getattr(obj, "material_id", "") or "")
+
+    def _consumed_material_ids(self):  # [Phase4]
+        """消费判定最小版：素材被章节分配（大纲 material_idxs / chapter_materials）
+        或正文出现对应全局引用编号 [n] 即视为已消费。
+
+        [Phase4 r1 P1-1] 结构章（参考文献与数据来源/声明页）中自动生成的 ``[n]``
+        是条目编号而非正文引用，扫描时跳过，避免未消费素材被误判为已消费。
+        [DayReview P2-4] 写作结束时固化素材编号上限，final_gap 之后追加的素材
+        不能被旧正文的越界编号误映射为已消费。
+        """
+        ids = set()
+        materials = getattr(self, "all_materials", None) or []
+        limit = getattr(self, "_chapter_ref_material_limit", None)
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+            limit = len(materials)
+        limit = min(limit, len(materials))
+
+        def _by_index(ref):
+            if isinstance(ref, int) and not isinstance(ref, bool):
+                if 1 <= ref <= limit:
+                    return self._material_id_of(materials[ref - 1])
+            return ""
+
+        outline = getattr(self, "outline", None) or {}
+        chapters = outline.get("chapters", []) if isinstance(outline, dict) else []
+        for ch in chapters or []:
+            if not isinstance(ch, dict):
+                continue
+            for ref in ch.get("material_idxs", []) or []:
+                if isinstance(ref, str) and ref.startswith("mat_"):
+                    ids.add(ref)
+                else:
+                    mid = _by_index(ref)
+                    if mid:
+                        ids.add(mid)
+        for refs in (getattr(self, "chapter_materials", None) or {}).values():
+            for ref in refs or []:
+                mid = _by_index(ref)
+                if mid:
+                    ids.add(mid)
+        chapters_md = getattr(self, "chapters_md", None) or []
+        if isinstance(chapters_md, str):
+            chapters_md = [chapters_md]
+        for chapter in chapters_md:
+            text = str(chapter or "")
+            if not text:
+                continue
+            try:
+                if self._is_claim_excluded_structural_chapter(text):
+                    continue
+            except Exception:
+                pass
+            for match in re.finditer(r"\[(\d+)\]", text):
+                mid = _by_index(int(match.group(1)))
+                if mid:
+                    ids.add(mid)
+        ids.discard("")
+        return ids
+
+    def _finalize_gap_ledger(self):  # [Phase4]
+        """按消费判定收口仍待定/未消费的缺口终态，并刷新 artifact。"""
+        ledger = getattr(self, "_gap_ledger", None)
+        if ledger is None:
+            return
+        try:
+            consumed_ids = self._consumed_material_ids()
+            for need in ledger.needs():
+                if need.status == "rejected" or not need.material_ids:
+                    continue
+                is_consumed = any(mid in consumed_ids for mid in need.material_ids)
+                if need.status == "open":
+                    if is_consumed:
+                        ledger.mark_resolved(need.need_id)
+                    else:
+                        ledger.mark_deferred(need.need_id, reason="not_consumed")
+                elif need.status == "deferred" and need.reason == "not_consumed" and is_consumed:
+                    ledger.transition(need.need_id, "resolved", reason="", consumed=True, force=True)
+            self._save_gap_ledger()
+        except Exception:
+            logger.debug("[缺口账本] 消费判定收口失败(不影响主流程)", exc_info=True)
+
+    def _gap_ledger_coverage_notes(self):  # [Phase4]
+        """未消费补搜素材显式提示（加法进入 coverage_notes，消除静默花费）。"""
+        notes = []
+        try:
+            self._finalize_gap_ledger()
+            ledger = getattr(self, "_gap_ledger", None)
+            if ledger is not None:
+                unconsumed = ledger.unconsumed_with_materials()
+                if unconsumed:
+                    # [Phase4 r1 P2-4] 同一素材可能挂在多个缺口（密度路径）上，按唯一素材计数
+                    material_total = len({
+                        mid for n in unconsumed for mid in n.material_ids})
+                    notes.append(
+                        f"{material_total} 条补搜素材未入正文（缺口 {len(unconsumed)} 个，见 gap_ledger）")
+        except Exception as e:
+            logger.debug(f"[缺口账本] 覆盖说明汇总失败(非致命): {e}")
+        return notes
+
+    # [Phase4] ============================================================
+    # 费用/Token 台账（usage_ledger）薄接线：LLM 事件回调 / GPTR 会话 / 搜索汇总。
+    # 纯旁路；artifact 仅在 usage_ledger_enabled=True 时落盘（保守默认关闭）。
+    # ====================================================================
+    def _usage_ledger_ref(self):  # [Phase4]
+        ledger = getattr(self, "_usage_ledger", None)
+        if ledger is None and _HAS_USAGE_LEDGER:
+            try:
+                ledger = UsageLedger(task_id=self._ledger_task_id())
+                self._usage_ledger = ledger
+            except Exception:
+                ledger = None
+        return ledger
+
+    def _usage_ledger_enabled(self):  # [Phase4]
+        cfg = getattr(self, "cfg", None) or {}
+        return bool(cfg.get("usage_ledger_enabled", False))
+
+    def _on_llm_usage_event(self, event):  # [Phase4]
+        try:
+            ledger = self._usage_ledger_ref()
+            if ledger is not None and isinstance(event, dict):
+                ledger.add_llm_call(event)
+        except Exception:
+            logger.debug("[用量台账] LLM 事件记账失败(不影响主流程)", exc_info=True)
+
+    def _record_gptr_session(self, payload):  # [Phase4]
+        try:
+            ledger = self._usage_ledger_ref()
+            if ledger is not None and isinstance(payload, dict):
+                ledger.add_gptr_session(**payload)
+        except Exception:
+            logger.debug("[用量台账] GPTR 会话记账失败(不影响主流程)", exc_info=True)
+
+    def _usage_ledger_snapshot(self):  # [Phase4]
+        """生成台账信封（含搜索调用/预算汇总）；无台账时返回 None。"""
+        ledger = getattr(self, "_usage_ledger", None)
+        if ledger is None:
+            return None
+        try:
+            tracer = getattr(self, "_search_tracer", None)
+            records = tracer.records() if tracer is not None else None
+            state = getattr(self, "state", None)
+            budget = None
+            if state is not None:
+                remaining = int(getattr(state, "search_budget", 0) or 0)
+                spent = int(getattr(state, "search_spent", 0) or 0)
+                budget = {
+                    "limit": remaining + spent + int(
+                        getattr(self, "_held_supplement_reserve", 0) or 0),
+                    "spent": spent,
+                    "remaining": remaining,
+                }
+            ledger.set_search_summary(records=records, budget=budget)
+            return ledger.to_dict()
+        except Exception:
+            logger.debug("[用量台账] 快照生成失败(不影响主流程)", exc_info=True)
+            return None
+
+    def _save_usage_ledger(self):  # [Phase4]
+        """仅当 usage_ledger_enabled=True 时落盘 artifacts/usage_ledger.json。"""
+        if not self._usage_ledger_enabled():
+            return
+        try:
+            store = getattr(self, "_state_store", None)
+            if store is None:
+                return
+            # [DayReview P2-5] 仅交付恢复不重跑研究：不得用空内存台账覆盖已有 usage_ledger.json。
+            if getattr(self, "output_only_resume", False):
+                try:
+                    if store.load_artifact("usage_ledger") is not None:
+                        return
+                except Exception:
+                    pass
+            payload = self._usage_ledger_snapshot()
+            if payload is None:
+                return
+            store.save_artifact("usage_ledger", payload)
+        except Exception as e:
+            logger.warning(f"[用量台账] usage_ledger 落盘失败(不影响主流程): {e}")
 
     def _save_materials(self):
         if not getattr(self, "_state_store", None):
@@ -7417,6 +8293,47 @@ class FusionResearchBot:
     def _on_search_reserved(self, query: str):
         self._persist_budget_state(query)
 
+    def _supplement_reserve_budget(self):  # [Phase4]
+        """读取补搜保留额度；默认 0（关闭，与 HEAD 行为一致）。"""
+        try:
+            cfg = getattr(self, "cfg", None) or {}
+            return max(0, int(cfg.get("supplement_reserve_budget", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    @contextmanager
+    def _hold_supplement_reserve(self):  # [Phase4]
+        """批次/深度搜索期间暂存补搜保留额度，保证不被批次耗尽；默认 0 零变化。
+
+        只临时下调 ``state.search_budget``，退出时原样归还；快照经
+        ``_held_supplement_reserve`` 补回 limit，不引入第二套预算状态机。
+        """
+        reserve = self._supplement_reserve_budget()
+        state = getattr(self, "state", None)
+        if reserve <= 0 or state is None:
+            yield 0
+            return
+        lock = getattr(state, "_budget_lock", None) or threading.RLock()
+        held = 0
+        try:
+            with lock:
+                available = compute_depth_search_budget(state.search_budget, reserve)
+                held = max(0, int(state.search_budget) - available)
+                state.search_budget = available
+            if held:
+                self._held_supplement_reserve = (
+                    int(getattr(self, "_held_supplement_reserve", 0) or 0) + held)
+            yield held
+        finally:
+            if held:
+                try:
+                    with lock:
+                        state.search_budget += held
+                except Exception:
+                    pass
+                self._held_supplement_reserve = max(
+                    0, int(getattr(self, "_held_supplement_reserve", 0) or 0) - held)
+
     def _persist_budget_state(self, query: str = ""):
         """每次搜索预留后持久化已消费额度，避免崩溃把预算回滚。"""
         if not self._state_store:
@@ -7428,7 +8345,9 @@ class FusionResearchBot:
                     if query:
                         self.state.searched_queries.add(normalize_query(query))
                     snapshot = {
-                        "limit": self.state.search_budget + self.state.search_spent,
+                        # [Phase4] 暂存中的补搜保留额度不计入已消耗，limit 不被污染
+                        "limit": (self.state.search_budget + self.state.search_spent
+                                  + int(getattr(self, "_held_supplement_reserve", 0) or 0)),
                         "spent": self.state.search_spent,
                         "remaining": self.state.search_budget,
                         "searched_queries": sorted(self.state.searched_queries),
@@ -7467,6 +8386,9 @@ class FusionResearchBot:
             if field in snap:
                 setattr(self, field, snap[field])
         self.report_title = snap.get("report_title", getattr(self, "report_title", "调研报告"))
+        restored_limit = snap.get("chapter_ref_material_limit")
+        if isinstance(restored_limit, int) and not isinstance(restored_limit, bool) and restored_limit >= 0:
+            self._chapter_ref_material_limit = restored_limit
         self._material_assessment = snap.get("material_assessment") or {}
         self._restore_budget_state(snap)
         budget_snapshot = store.load_artifact("budget") or {}
@@ -8051,6 +8973,8 @@ class FusionResearchBot:
         for idx, text in enumerate(denoised):
             self.chapters_md[idx] = text
             self._persist_chapter(idx, text)
+        # [DayReview] 去噪可能追加素材并写入正文：在 final_gap 追加前更新引用边界。
+        self._chapter_ref_material_limit = len(getattr(self, "all_materials", None) or [])
 
         # 最终缺口检查必须审视定稿章节，而不是最初的骨架草稿
         self.final_draft = "\n".join(self.chapters_md)
@@ -8099,6 +9023,21 @@ class FusionResearchBot:
             logger.warning(f"[ClaimLedger] 提取跳过: {e}")
 
         self._persist_chapters()
+
+    @staticmethod
+    def _quality_gate_artifact_payload(gate):  # [Phase4]
+        """把 GateResult 结构化字段转成 quality_gate.json 观测载荷（不改判定）。"""
+        return {
+            "passed": bool(getattr(gate, "passed", False)),
+            "summary": str(getattr(gate, "summary", "") or ""),
+            "unsupported": len(getattr(gate, "unsupported_claims", None) or []),
+            "number_miss": len(getattr(gate, "number_miss_claims", None) or []),
+            "disputed": len(getattr(gate, "disputed_claims", None) or []),
+            "stale": len(getattr(gate, "stale_claims", None) or []),
+            "claim_count": int(getattr(gate, "claim_count", 0) or 0),
+            "unsupported_reason_counts": dict(
+                getattr(gate, "unsupported_reason_counts", None) or {}),
+        }
 
     def _step_quality_check(self):
         """步骤14: 质量检查 —— 报告后自检 + 数据防坑 + 来源多样性 + 质量自动评分"""
@@ -8149,6 +9088,8 @@ class FusionResearchBot:
         ai_chapters = sum(1 for ch in self.chapters_md if "【AI训练知识】" in ch)
         if ai_chapters:
             coverage_notes.append(f"{ai_chapters} 个章节由 AI 训练知识补写，无外部来源")
+        # [Phase4] 缺口账本收口 + 未消费补搜素材显式提示（加法）
+        coverage_notes.extend(self._gap_ledger_coverage_notes())
         previous_notes = [str(n) for n in (getattr(self, "_coverage_notes", None) or [])]
         for note in previous_notes:
             if note not in coverage_notes:
@@ -8197,8 +9138,17 @@ class FusionResearchBot:
                     self._insert_quality_gate_notice(gate)
                 if self._state_store:
                     self._state_store.record_deliverable("质量门禁", gate.passed, gate.summary)
+                    # [Phase4] 门禁结构化观测落盘（仅加法；不改 passed 公式/阈值/summary 文案）
+                    try:
+                        self._state_store.save_artifact(
+                            "quality_gate", self._quality_gate_artifact_payload(gate))
+                    except Exception as save_err:
+                        logger.warning(f"[质量门禁] quality_gate 落盘失败(不影响主流程): {save_err}")
             except Exception as e:
                 logger.warning(f"[质量门禁] 执行失败: {e}")
+
+        # [Phase4] 质量阶段收尾刷新用量台账（仅开关开启时落盘）
+        self._save_usage_ledger()
 
         # 质量阶段会修改章节（引用标记、跨章修正、提示），重新落盘最终版本
         if self._state_store:
@@ -8242,6 +9192,15 @@ class FusionResearchBot:
         self._task_id = self.cfg.get("task_id") or f"research_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         resume_id = self.cfg.get("resume_task_id") or ""
         effective_id = resume_id or self._task_id
+        # [Phase4 r1 P2-1] 台账信封 task_id 与 effective_id 对齐（resume 时为 resume_id）
+        self._effective_task_id = effective_id
+        for _ledger_attr in ("_gap_ledger", "_usage_ledger"):
+            _ledger_obj = getattr(self, _ledger_attr, None)
+            if _ledger_obj is not None:
+                try:
+                    _ledger_obj.task_id = effective_id
+                except Exception:
+                    pass
         output_dir = self.cfg.get("output_dir") or os.path.join(os.getcwd(), "output")
 
         self._state_store = TaskStateStore(
@@ -8265,6 +9224,9 @@ class FusionResearchBot:
                 _search_tracer.bind_task(effective_id)
             except Exception:
                 logger.debug("[搜索调用追溯] resume seed/bind_task 失败(不影响主流程)", exc_info=True)
+        # [Phase4] 任务恢复：从 artifacts/gap_ledger.json 幂等重建缺口账本。
+        self._seed_gap_ledger()
+        self._seed_usage_ledger()
 
         # 声明账本/门禁必须在 completed/output-failed 的提前返回前就绪，
         # 否则重新编译时来源附录为空，GUI 也拿不到已恢复的声明状态。

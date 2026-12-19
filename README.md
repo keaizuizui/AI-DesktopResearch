@@ -275,6 +275,8 @@ GPTR 失败时的行为：
 - 默认（`gptr_fallback_to_deepseek=false`）：空上下文或调用失败判为任务失败并明确报错，不会静默切换搜索源。
 - 设为 `true` 时，才自动用 DeepSeek Search 补搜一次。
 
+[Phase 6] GPTR 投喂翻译层与尾巴治理默认关闭：`gptr_brief_translation_enabled=false`（开启后把内部研究单元转成自然语言研究任务书，`gptr_brief_max_chars=990`）、`gptr_tail_governance_enabled=false`（开启后请求并解析结构化 sources/usage/meta，超深度三层 GPTR 产出进入素材池）。关闭时保持旧行为。
+
 GPT Researcher 服务：
 
 ```powershell
@@ -303,9 +305,9 @@ playwright install chromium
 ```mermaid
 flowchart TD
     A[输入需求] --> B[准备：输入清洗]
-    B --> C{超深度模式?}
-    C -- 是 --> D[框架涌现 + 用户确认 + 深度管线]
-    C -- 否 --> E[智能澄清]
+    B --> C{GUI 超深度?}
+    C -- 是（≥40 页软门） --> D[新三层超深度引擎：宏观/中观/微观三层 GPTR]
+    C -- 否（常规 / 行业） --> E[智能澄清]
     E --> F[生成调研计划 + 搜索矩阵]
     F --> G[计划确认]
     G --> H[多轮搜索]
@@ -334,6 +336,8 @@ flowchart TD
 | 章节写作与统稿 | 扩写、核查、编辑 | 可重试 |
 | 质量检查 | 自检、防坑、评分、确定性门禁 | 非核心，门禁结果写入报告和任务状态，不阻断交付 |
 | 输出报告 | 汇编产物 | 可重试 |
+
+> 说明：GUI「超深度」自 Phase 5 起走新三层超深度引擎（`ultra_depth_mode=auto` + `pano_three_layer`，≥40 页软门，需花费确认），不再强制框架涌现；**CLI `--mode deep` / eval `mode=deep` 当前仍触发遗留 V15 框架涌现管线**（`v15_mode_forced=True`，与 GUI 分叉）；`调研工具/v15_3_config.py` 为未使用遗留。详见 [Wiki](docs/WIKI.md)。
 
 更细的机制见 [Wiki](docs/WIKI.md)。
 
@@ -370,7 +374,7 @@ AI-DesktopResearch/
 │  ├─ deep_scraper.py             # DeepSeek Fetch / Crawl4AI 双通道深抓
 │  ├─ task_state.py               # 阶段状态、原子写、失败恢复
 │  ├─ framework_loader.py         # 自定义研究框架模板
-│  ├─ v15_3_config.py             # 信源 S/A/B/C 分级
+│  ├─ v15_3_config.py             # 未使用遗留（信源分级常量；三处导入均未被调用）
 │  ├─ v16_1_utils.py              # 成本追踪、全文增强、截断
 │  ├─ config.py                   # LLM 客户端、提示词、密钥加密
 │  └─ test_*.py                   # 四套回归测试
@@ -447,7 +451,7 @@ v1.2.4 修复发布包配置打包范围：wheel 只包含 `research_config.exam
 - 章节有效性检查会拦截空稿、模型索要原文的元回复、明显截断、表格残缺和连续引用堆积；无法可靠归位的引用不会再集中追加到章末。严重坏章会使写作阶段失败并保留现场，可从失败阶段重试，不会作为已完成正文复用。
 - 计划书仍可展示核心追问、调研方向和用户回答，便于确认与修改；这些执行信息不会作为独立章节进入最终报告。
 - 页数是写作预算，不是 A4 渲染页数：正文按约 600 字/页估算，精炼版按约 800 字/页估算，Word 实际排版页数会随字体、表格和图表变化。
-- 超深度模式已接入统一质量阶段，但不经过常规的 `outline_confirm` 等交互阶段，章节结构约束弱于常规模式；【AI训练知识】章节不计入无来源声明。
+- GUI「超深度」走新三层超深度引擎（≥40 页软门，需花费确认），并接入统一质量阶段；遗留 V15 超深度管线（CLI `--mode deep` 仍触发）不经过常规的 `outline_confirm` 等交互阶段，章节结构约束弱于常规模式；【AI训练知识】章节不计入无来源声明。
 
 ## 文档
 

@@ -62,6 +62,8 @@ class ResearchTask:
     stage: str = ""   # 当前阶段描述
     result: Optional[str] = None
     error: Optional[str] = None
+    # [Phase6] GPTR 结构化尾巴（仅 return_artifacts=True 时填充；旧客户端忽略）
+    artifacts: Optional[Dict[str, Any]] = None
     callback_url: Optional[str] = None
     
     def to_dict(self) -> Dict[str, Any]:
@@ -81,6 +83,7 @@ class ResearchTask:
             "stage": self.stage,
             "result": self.result,
             "error": self.error,
+            "artifacts": self.artifacts,
         }
 
 

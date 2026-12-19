@@ -39,6 +39,7 @@ except ImportError:
 
 # 多路线调度
 from shared.billing import RouteDispatcher
+from shared.planning.brief_translator import GPTR_BRIEF_PREFIX
 from shared.search.models import CLAIM_NATURES, CLAIM_UNKNOWN
 from shared.search.providers import ProviderNotFoundError
 
@@ -562,7 +563,7 @@ def _build_enriched_query(refined_task: str, plan_text: str) -> str:
     # 150 字富化截断；默认 off 路径行为不变。
     for candidate in (refined_task, plan_text):
         text = str(candidate or "").strip()
-        if text.startswith(_ULTRA_LAYER_BRIEF_PREFIX):
+        if text.startswith(_ULTRA_LAYER_BRIEF_PREFIX) or text.startswith(GPTR_BRIEF_PREFIX):
             return text[:1000]
     directions, core_questions = _extract_plan_key_info(plan_text)
 
@@ -683,6 +684,8 @@ def build_gptr_config_overrides(layer_or_matrix=None) -> dict:
 
     G3-ITER 尚未批准：本函数仅做配置翻译与离线锁定；桌面默认调用恒传 None，
     因此 Phase1/2 的 GPTR 请求 config 快照保持零 diff，也不下发 worker.py。
+    [Phase4 Q-ITER 命名澄清] 本函数的 ``gptr_iterations`` 与服务端 GPTR 迭代对应；
+    不要与本地 ``execute_search_batches(max_iterations=...)`` / ``local_query_rounds`` 混用。
     """
     value = layer_or_matrix
     if isinstance(value, dict):
@@ -893,6 +896,9 @@ class GPTRResearcherAdapter:
         # [Phase3 Step9] 仅当三层计划提供合法 G 时加法写入 max_iterations；
         # None/非法 -> {} 不新增键，保证默认请求快照与 Phase1/2 一致。
         config.update(build_gptr_config_overrides(layer_or_matrix))
+        # [Phase6] 尾巴治理开关开启时才请求结构化 artifacts；默认关闭不改请求键。
+        if self.cfg.get("gptr_tail_governance_enabled"):
+            config["return_artifacts"] = True
         return config
 
     def _prepare_gptr_query(self, query: str) -> str:
@@ -900,7 +906,7 @@ class GPTRResearcherAdapter:
         层简报（planner 确定性合成的多行子研究指令）不走普通搜索词闸门，
         但仍做密钥擦洗/控制字符清理并限制在服务端 query 上限 1000 字内。"""
         text = str(query or "").strip()
-        if text.startswith(_ULTRA_LAYER_BRIEF_PREFIX):
+        if text.startswith(_ULTRA_LAYER_BRIEF_PREFIX) or text.startswith(GPTR_BRIEF_PREFIX):
             try:
                 from shared.observability.search_trace import scrub_secret_text
                 text = scrub_secret_text(text)
@@ -914,6 +920,8 @@ class GPTRResearcherAdapter:
     async def _research_round(self, query: str) -> str:
         """通过 GPT-Researcher Service 执行研究（HTTP调用）。
         配置直接透传cfg，避免重复组装。"""
+        # [Phase6] 每次调用先清空上次身份/尾巴 meta，避免失败时跨层复用旧 artifacts。
+        self.last_meta = {}
         query = self._prepare_gptr_query(query)
         try:
             try:
@@ -935,7 +943,9 @@ class GPTRResearcherAdapter:
             # submit_with_meta 时能力检测回退 HEAD 的 submit -> str 契约，并清空残留 meta。
             # [Phase3 F1 修复] 超深度层简报放宽到服务端上限 1000 字；其余仍 400。
             query_cap = (
-                1000 if str(query).lstrip().startswith(_ULTRA_LAYER_BRIEF_PREFIX)
+                1000 if (
+                    str(query).lstrip().startswith(_ULTRA_LAYER_BRIEF_PREFIX)
+                    or str(query).lstrip().startswith(GPTR_BRIEF_PREFIX))
                 else 400)
             submit_with_meta = getattr(client, "submit_with_meta", None)
             if callable(submit_with_meta):
@@ -958,13 +968,15 @@ class GPTRResearcherAdapter:
                 self.last_meta = {}
             return _repair_mojibake(report)
         except Exception as e:
+            self.last_meta = {}
             logger.error(f"[GPTR Service] 调用失败: {e}")
             raise
 
     async def conduct_research(self, plan_text: str, refined_task: str,
                                _trace_ctx: Optional[dict] = None) -> str:  # [Phase3 Step7]
-        # 每次检索入口复位失败标志，避免上一次失败污染本次结果
+        # 每次检索入口复位失败标志与上次 meta，避免上一次失败污染本次结果
         self.last_call_failed = False
+        self.last_meta = {}
         # [Phase3 Step7] 上游身份/阶段 ctx（plan/ultra_plan/substudy/batch/layer），
         # 仅加法透传；None 时回退旧行为。GPTR 托管回退记录统一打 gptr_fallback。
         upstream_trace_ctx = dict(_trace_ctx or {})
@@ -1005,6 +1017,8 @@ class GPTRResearcherAdapter:
         except Exception as e:
             logger.warning(f"[GPT Researcher] 调用失败: {e}")
 
+        # [Phase6] 进入失败/回退路径，清空本轮 meta，避免旧 artifacts 归到当前层。
+        self.last_meta = {}
         if not self.cfg.get("gptr_fallback_to_deepseek", False):
             self.last_call_failed = True
             logger.warning(
@@ -1937,6 +1951,7 @@ class SearchManager:
                 iteration=ctx.get("iteration"),
                 batch_id=ctx.get("batch_id", ""),
                 substudy_id=ctx.get("substudy_id", ""),  # [Phase3 Step5] ss_ 外键加法透传
+                need_id=ctx.get("need_id", ""),  # [Phase4] 缺口账本 need_id 加法透传（缺省空串）
                 call_site=ctx.get("call_site", "SearchManager.search"),
                 phase=ctx.get("phase", ""),
                 gptr_session_id=gptr_session_id or ctx.get("gptr_session_id", ""),
@@ -2127,7 +2142,12 @@ class SearchManager:
 
     def execute_search_batches(self, batches: List[Dict], max_iterations: int = 1) -> List[SearchResult]:
         """分批×迭代搜索矩阵。每批执行max_iterations轮，每轮基于前一轮结果细化查询。
-        TERMINATE信息饱和度检测——新增素材信息增量低于阈值时提前停止。"""
+        TERMINATE信息饱和度检测——新增素材信息增量低于阈值时提前停止。
+
+        [Phase4 Q-ITER 命名澄清] 形参 ``max_iterations`` 是**本地批内查询扩展轮数**
+        （对应计划模型 ``local_query_rounds``）；与服务端 GPTR 内部研究迭代
+        ``gptr_iterations``（gptr_service worker 侧 MAX_ITERATIONS）不是同一语义，
+        不共用默认值。G4-QITER 保守默认：仅命名澄清，不改形参默认/缺省/worker。"""
         max_iterations = int(max_iterations)  # 防护：确保整数类型
         all_results: List[SearchResult] = []
         for batch_idx, batch in enumerate(batches):
@@ -2253,7 +2273,8 @@ class SearchManager:
             logger.warning(f"[细化查询生成失败] {e}")
             return []
 
-    def search_density(self, gaps: List[Dict], top_k: int = 10) -> List[SearchResult]:
+    def search_density(self, gaps: List[Dict], top_k: int = 10,
+                       _trace_ctx: Optional[dict] = None) -> List[SearchResult]:  # [Phase4] 加法追溯上下文
         if not gaps or not self.llm.available:
             return []
         prompt = f"""【角色】搜索策略专家
@@ -2319,7 +2340,10 @@ class SearchManager:
         scored_queries.sort(key=lambda x: x[1], reverse=True)
         top_queries = [q for q, s in scored_queries[:top_k]]
         logger.info(f"[搜索密度] 生成{len(unique_queries)}个候选，执行Top{len(top_queries)}")
-        return self.multi_search(top_queries, max_results=3, workers=5, aggressive=True)
+        if _trace_ctx is None:  # [Phase4] 默认分支与旧调用逐字等价
+            return self.multi_search(top_queries, max_results=3, workers=5, aggressive=True)
+        return self.multi_search(top_queries, max_results=3, workers=5, aggressive=True,
+                                 _trace_ctx=_trace_ctx)
 
     def storm_debate_queries(self, topic: str) -> List[str]:
         if not self.cfg.get("enable_storm_debate", False) or not self.llm.available:

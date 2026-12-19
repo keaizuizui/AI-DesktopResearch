@@ -500,7 +500,7 @@ class HybridMemoryStore:
         tombstoned = getattr(self, "_tombstoned_ids", set())
         for idx in idxs:
             meta = None
-            if isinstance(idx, str) and idx.startswith("mat_"):
+            if isinstance(idx, str) and idx.startswith(("mat_", "gptr_")):
                 meta = next((m for m in active_metas
                              if m.get("material_id") == idx), None)
             elif isinstance(idx, int) and not isinstance(idx, bool):
