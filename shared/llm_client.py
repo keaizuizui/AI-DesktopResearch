@@ -64,3 +64,60 @@ def safe_json_loads(text: str, default=None):
         return json.loads(extract_json_text(text))
     except (json.JSONDecodeError, TypeError, ValueError):
         return default if default is not None else {}
+
+
+def salvage_json_array(text: str) -> list:
+    """
+    从可能被截断的 JSON 数组文本中恢复已完整闭合的对象。
+
+    使用 JSONDecoder.raw_decode 从数组起始 `[` 后逐个解码元素，
+    遇到截断、非法片段或数组结束即停止，返回已成功解码的 dict 列表。
+    兼容 Markdown 代码块包裹、前后解释文字、对象内引号/转义/嵌套结构；
+    不抛出未捕获异常。
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+    source = text.strip()
+    # 优先取 markdown 代码块内容（截断时可能缺少闭合 ```）
+    fence = re.search(r"```(?:json)?\s*(.*?)(?:```|$)", source, re.DOTALL)
+    if fence and "[" in fence.group(1):
+        source = fence.group(1).strip()
+    else:
+        extracted = extract_json_text(source)
+        if "[" in extracted:
+            source = extracted
+
+    # 定位真正的数组起始 `[`：跳过解释文字中的 [注]/[1] 等非数组括号
+    start = -1
+    pos = source.find("[")
+    while pos != -1:
+        nxt = pos + 1
+        while nxt < len(source) and source[nxt] in " \t\r\n":
+            nxt += 1
+        if nxt < len(source) and source[nxt] in "{]":
+            start = pos
+            break
+        pos = source.find("[", pos + 1)
+    if start == -1:
+        return []
+
+    decoder = json.JSONDecoder()
+    results = []
+    idx = start + 1
+    length = len(source)
+    try:
+        while idx < length:
+            # 跳过空白与元素间逗号（含尾随逗号）
+            while idx < length and source[idx] in " \t\r\n,":
+                idx += 1
+            if idx >= length or source[idx] == "]":
+                break
+            obj, end = decoder.raw_decode(source, idx)
+            if isinstance(obj, dict):
+                results.append(obj)
+            if end <= idx:
+                break
+            idx = end
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return results

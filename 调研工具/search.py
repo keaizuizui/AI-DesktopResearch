@@ -24,7 +24,7 @@ def smart_truncate(text, max_chars, min_ratio=0.7):
 
 from config import (
     LLMClient, SearchResult, normalize_query, logger,
-    current_year_anchor, safe_json_loads,
+    current_year_anchor, safe_json_loads, salvage_json_array,
     GPTR_DOMAIN_BLACKLIST,
     AGENT_PROMPTS,  # 专用Agent Prompt
 )
@@ -1261,6 +1261,15 @@ class GPTRResearcherAdapter:
         return merged
 
 
+# GPT Researcher 报告拆分素材的约束：
+# - 单次输出过大时 LLM 会在 max_tokens 处截断，降低分片输入并限制单次输出条数
+# - 整份报告按片覆盖（实测约 2.1-2.4 万字），上限仅作成本兜底
+# - 下游 _append_materials 会去重追加、只把前 10 条加入 confirmed，60 条不破坏下游假设
+GPTR_PARSE_CHUNK_SIZE = 3000
+GPTR_PARSE_MAX_CHARS = 30000
+MAX_GPTR_MATERIALS = 60
+
+
 def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str,
                                  plan_directions: Optional[List[str]] = None) -> List[Dict]:
     """解析GPT Researcher报告时，利用Plan的调研方向标注素材维度。"""
@@ -1271,8 +1280,18 @@ def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str
 【调研方向参考】请将每条素材的tags字段标注为对应的方向编号（如"方向1"、"方向2"）：
 {dir_list}
 """
+
+    def _looks_truncated(raw: str) -> bool:
+        """判断上次输出是否疑似被 max_tokens 截断。"""
+        text = (raw or "").strip()
+        if not text:
+            return False
+        if text.endswith("```"):
+            text = text[:-3].rstrip()
+        return (not text.endswith("]")) or len(raw or "") >= 6000
+
     def _parse_chunk(chunk: str) -> List[Dict]:
-        prompt = f"""【任务】将研究报告拆解为结构化素材条目
+        base_prompt = f"""【任务】将研究报告拆解为结构化素材条目
 【原则】每条素材只包含一个核心事实、数据或案例
 【跳过】纯导航/菜单/页脚、报告列表页、空白模板、乱码页面直接跳过，不要编造素材
 【软文处理】企业官网新闻、招商加盟页、品牌宣传稿不要整篇丢弃：
@@ -1288,6 +1307,7 @@ def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str
 
 【输出要求】
 - 只输出纯JSON数组，不要解释文字
+- 每片最多输出约 10 条素材，确保 JSON 数组完整闭合
 - 每条素材包含完整字段
 - 标准格式：
 [
@@ -1301,25 +1321,47 @@ def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str
     "claim_nature":"企业自述/第三方数据/未知"
   }}
 ]"""
+        truncated_prev = False
         for attempt in range(2):
+            retry_note = ""
+            if attempt > 0 and truncated_prev:
+                retry_note = (
+                    "\n\n【精简重试】上次输出过长被截断，本次请减少输出："
+                    "最多输出 5 条素材，每条 content 不超过 80 字，确保输出完整闭合的 JSON 数组。"
+                )
             try:
-                raw = llm.plan([{"role": "user", "content": prompt}], max_tokens=6000)
+                # 关闭推理预算：实测 deepseek-flash 的 reasoning_tokens 会占用
+                # max_tokens 输出配额（最高约 3900/6000），导致正文截断且单次耗时 12-32s。
+                raw = llm.plan(
+                    [{"role": "user", "content": base_prompt + retry_note}],
+                    max_tokens=6000,
+                    reasoning_effort="none",
+                )
                 mats = safe_json_loads(raw, [])
                 if isinstance(mats, list) and mats:
                     return mats
+                salvaged = salvage_json_array(raw)
+                if salvaged:
+                    logger.warning(
+                        f"[素材解析] 第{attempt+1}次输出疑似被截断，已从残缺JSON恢复 "
+                        f"{len(salvaged)} 条完整素材（LLM 返回 {len(raw or '')} 字）"
+                    )
+                    return salvaged
+                truncated_prev = _looks_truncated(raw)
                 logger.warning(
                     f"[素材解析] 第{attempt+1}次未得到素材数组（LLM 返回 {len(raw or '')} 字）: {(raw or '')[:120]!r}"
                 )
             except (json.JSONDecodeError, TypeError, KeyError, AttributeError) as e:
                 logger.debug(f"[素材解析失败] {e}")
+                truncated_prev = True
                 time.sleep(1)
         return []
 
     # 分片解析：单片过大时 LLM 输出会被 max_tokens 截断，导致 JSON 解析失败
-    chunk_size = 5000
+    report = raw_report or ""
     all_mats: List[Dict] = []
-    for start in range(0, min(len(raw_report), 15000), chunk_size):
-        all_mats.extend(_parse_chunk(raw_report[start:start + chunk_size]))
+    for start in range(0, min(len(report), GPTR_PARSE_MAX_CHARS), GPTR_PARSE_CHUNK_SIZE):
+        all_mats.extend(_parse_chunk(report[start:start + GPTR_PARSE_CHUNK_SIZE]))
 
     seen = set()
     cleaned = []
@@ -1334,7 +1376,7 @@ def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str
         m["claim_nature"] = nature if nature in CLAIM_NATURES else CLAIM_UNKNOWN
         cleaned.append(m)
     logger.info(f"[素材解析] 解析出 {len(cleaned)} 条素材")
-    return cleaned[:30]
+    return cleaned[:MAX_GPTR_MATERIALS]
 
 
 # ─── 搜索入口查询守卫 ───────────────────────────────────────────────
@@ -2298,6 +2340,20 @@ class SearchManager:
             candidates = safe_json_loads(raw, [])
             if isinstance(candidates, dict):
                 candidates = [candidates]
+            if not isinstance(candidates, list) or not candidates:
+                salvaged = salvage_json_array(raw)
+                if salvaged:
+                    logger.warning(
+                        f"[搜索密度] 候选查询输出疑似被截断，已从残缺JSON恢复 "
+                        f"{len(salvaged)} 条候选（LLM 返回 {len(raw or '')} 字）"
+                    )
+                    candidates = salvaged
+                else:
+                    logger.warning(
+                        f"[搜索密度] 未解析到候选查询（LLM 返回 {len(raw or '')} 字）: "
+                        f"{(raw or '')[:120]!r}"
+                    )
+                    candidates = []
         except Exception as e:
             logger.warning(f"[搜索密度生成失败] {e}")
             return []

@@ -744,7 +744,11 @@ if _tool_dir not in sys.path:
     sys.path.insert(0, _tool_dir)  # 调研工具目录最优先
 if _code_root not in sys.path:
     sys.path.insert(1, _code_root)  # 代码包根目录第二优先（from shared.xxx 需要）
-from shared.llm_client import safe_json_loads as _shared_safe_json_loads, extract_json_text
+from shared.llm_client import (
+    safe_json_loads as _shared_safe_json_loads,
+    extract_json_text,
+    salvage_json_array,
+)
 
 # 保留本地的extract_json函数以兼容旧代码
 def extract_json(text: str) -> str:
