@@ -422,7 +422,9 @@ class _EngineGptrPort:  # [Phase3 Step10]
             brief_result = await asyncio.to_thread(
                 translate_research_unit,
                 unit,
-                lambda messages: self._llm.plan(messages, max_tokens=1600),
+                # [DayReview] 真实推理模型默认会吃掉全部预算返回空正文；翻译任务显式关闭思考并留足输出预算。
+                lambda messages: self._llm.plan(
+                    messages, max_tokens=3000, reasoning_effort="none"),
                 max_attempts=2,
             )
             query = brief_result.text or query

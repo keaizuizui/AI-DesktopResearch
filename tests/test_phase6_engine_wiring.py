@@ -38,8 +38,8 @@ class FakeLLM:
         self.outputs = list(outputs)
         self.calls = []
 
-    def plan(self, messages, max_tokens=0):
-        self.calls.append((messages, max_tokens))
+    def plan(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
         if not self.outputs:
             raise AssertionError("FakeLLM 没有更多输出")
         item = self.outputs.pop(0)
@@ -114,6 +114,9 @@ def test_gptr_port_translates_brief_and_collects_tail_materials():
     for term in ("batch_id", "plan_id", "模板角色", "macro", "微观"):
         assert term not in sent
     assert len(llm.calls) == 1
+    call_kwargs = llm.calls[0][1]
+    assert call_kwargs.get("reasoning_effort") == "none"
+    assert int(call_kwargs.get("max_tokens", 0)) >= 2400
     assert port.collected_briefs[0]["ok"] is True
     assert port.collected_briefs[0]["fallback"] is False
     assert port.collected_briefs[0]["substudy_id"] == "ss_micro"
