@@ -15,6 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass, fields as dataclass_fields
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+import hashlib
+import json
 import threading
 
 #: 台账信封 schema 版本。
@@ -131,6 +133,7 @@ def _aggregate_llm(records: List[LlmCallRecord]) -> Dict[str, Any]:
         "error_types": sorted({
             r.error_type for r in records
             if isinstance(r.error_type, str) and r.error_type
+            and r.error_type != NOT_RECORDED
         }),
     }
 
@@ -144,6 +147,7 @@ class UsageLedger:
         self._llm_calls: List[LlmCallRecord] = []
         self._gptr_sessions: List[Dict[str, Any]] = []
         self._search_summary: Dict[str, Any] = self._empty_search_summary()
+        self._seeded_identities: set = set()
 
     @staticmethod
     def _empty_search_summary() -> Dict[str, Any]:
@@ -294,20 +298,39 @@ class UsageLedger:
         if not isinstance(data, dict):
             return 0
         added = 0
+        occurrences: Dict[Any, int] = {}
+
+        def _identity(section: str, item: Any):
+            try:
+                raw = json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+            except Exception:
+                raw = repr(item)
+            digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+            occurrence = occurrences.get((section, digest), 0)
+            occurrences[(section, digest)] = occurrence + 1
+            return section, digest, occurrence
+
         llm = data.get("llm")
         calls = llm.get("calls") if isinstance(llm, dict) else None
         if isinstance(calls, list):
             with self._lock:
                 for item in calls:
+                    identity = _identity("llm", item)
+                    if identity in self._seeded_identities:
+                        continue
                     record = LlmCallRecord.from_event(item)
                     if record is not None:
                         self._llm_calls.append(record)
+                        self._seeded_identities.add(identity)
                         added += 1
         gptr = data.get("gptr")
         sessions = gptr.get("sessions") if isinstance(gptr, dict) else None
         if isinstance(sessions, list):
             for item in sessions:
                 if not isinstance(item, dict):
+                    continue
+                identity = _identity("gptr", item)
+                if identity in self._seeded_identities:
                     continue
                 self.add_gptr_session(
                     substudy_id=item.get("substudy_id", ""),
@@ -322,6 +345,7 @@ class UsageLedger:
                     mode=item.get("mode", ""),
                     phase=item.get("phase", ""),
                 )
+                self._seeded_identities.add(identity)
                 added += 1
         return added
 

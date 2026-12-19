@@ -162,6 +162,29 @@ def test_usage_ledger_seed_restores_history_and_merges_new_calls():
     assert payload["gptr"]["sessions"][0]["gptr_task_id"] == "gt_old"
 
 
+def test_usage_ledger_seed_is_idempotent_and_preserves_identical_calls():
+    old = UsageLedger(task_id="t1")
+    call = {
+        "role": "writer", "model": "deepseek-flash", "status": "success",
+        "elapsed_ms": 100, "input_tokens": 10, "output_tokens": 20,
+        "total_tokens": 30,
+    }
+    old.add_llm_call(call)
+    old.add_llm_call(call)
+    old.add_gptr_session(substudy_id="ss_micro", layer="micro",
+                         gptr_task_id="gt_old", elapsed_ms=500.0)
+    saved = old.to_dict()
+
+    ledger = UsageLedger(task_id="t1")
+    assert ledger.seed_from_dict(saved) == 3
+    assert ledger.seed_from_dict(saved) == 0
+    payload = ledger.to_dict()
+    assert payload["llm"]["call_count"] == 2
+    assert payload["llm"]["error_types"] == []
+    assert payload["gptr"]["session_count"] == 1
+    assert payload["llm"]["totals"]["total_tokens_total"] == 60
+
+
 def test_engine_seed_usage_ledger_merges_saved_history_before_save():
     old = UsageLedger(task_id="t1")
     old.add_llm_call({
