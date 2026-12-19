@@ -339,6 +339,28 @@ flowchart TD
 
 > 说明：GUI「超深度」自 Phase 5 起走新三层超深度引擎（`ultra_depth_mode=auto` + `pano_three_layer`，≥40 页软门，需花费确认），不再强制框架涌现；**CLI `--mode deep` / eval `mode=deep` 当前仍触发遗留 V15 框架涌现管线**（`v15_mode_forced=True`，与 GUI 分叉）；`调研工具/v15_3_config.py` 为未使用遗留。详见 [Wiki](docs/WIKI.md)。
 
+### 架构演进（Phase 0–6）
+
+目标架构是 **GPTR 中心编排 + 统一分解计划 + 可替换 Provider + 缺口可追踪闭环**，同时保留桌面侧的预算、去重、恢复、安全与交付资产。当前落地状态：
+
+| 阶段 | 主题 | 主要落点 | 默认状态 |
+|---|---|---|---|
+| Phase 0 | 只读归因基线 | 搜索调用点/素材回流盘点与证据 | 已完成 |
+| Phase 1 | Provider 统一 | `shared/search/adapters.py`、`providers.py` | 已接入 |
+| Phase 2 | 统一分解计划与搜索追溯 | `shared/planning/`、`shared/observability/search_trace.py` | 已接入 |
+| Phase 3 | 三层超深度编排 | `shared/orchestration/`（规划/门禁/执行/存储） | GUI 超深度启用 |
+| Phase 4 | 缺口账本与用量台账 | `shared/gap_ledger.py`、`shared/observability/usage_ledger.py` | 缺口账本启用；用量台账默认关 |
+| Phase 5 | GUI 模式与新三层超深度接线 | `调研工具/main.py`、`engine.py` | 已接入 |
+| Phase 6 | GPTR 投喂翻译层与尾巴治理 | `shared/planning/brief_translator.py`、`shared/observability/gptr_tail.py` | 默认关闭 |
+
+关键默认值与契约：
+
+- **GPTR query 硬上限 1500 字**（服务端 `ResearchRequest.query` 与桌面端 `GPTR_QUERY_HARD_LIMIT` 同步）；任务书正文上限 1492（含 `【研究任务书】` 前缀总长 ≤1500），给 LLM 的提示软目标 1000；普通外部查询仍按 400 字截断。这个 1500 是本项目自建服务端的请求校验，不是 GPTR 模型限制。
+- **Phase 6 两个开关默认关闭**（`gptr_brief_translation_enabled=false`、`gptr_tail_governance_enabled=false`）：翻译层把层/实体组转成 6 小节自然语言任务书；尾巴治理把 GPTR context 解析为结构化 sources/usage/meta；关闭时行为与旧版一致。
+- **Phase 4 策略键**：`final_gap_strategy=append_only`（默认）、`supplement_reserve_budget=0`（默认关闭）、`usage_ledger_enabled=false`（默认关闭）；缺口账本写入 `artifacts/gap_ledger.json`，密度深挖查询按缺口下标归因。
+- **双底座事实**：GPTR 主研究会话不占桌面 `search_budget`，成本按服务日志/账单另计；本地批次搜索、补搜、STORM、深抓共用桌面预算。
+- 历史 Phase 0–4 设计与施工文档不随仓库发布，核心结论已收口到本 README 与 [Wiki](docs/WIKI.md)。
+
 更细的机制见 [Wiki](docs/WIKI.md)。
 
 ## 产物
@@ -378,9 +400,10 @@ AI-DesktopResearch/
 │  ├─ v16_1_utils.py              # 成本追踪、全文增强、截断
 │  ├─ config.py                   # LLM 客户端、提示词、密钥加密
 │  └─ test_*.py                   # 四套回归测试
-├─ shared/                        # 19 个文件，约 3.8k 行
+├─ shared/                        # 声明账本、推演、安全、检索与 Phase 2-6 纯逻辑
 │  ├─ claim_ledger.py             # 声明账本 + QualityGate
 │  ├─ deduction_engine.py         # 推演引擎：判断必问 / 可推理
+│  ├─ gap_ledger.py               # Phase 4 统一缺口账本
 │  ├─ input_guard.py              # 输入清洗与注入防护
 │  ├─ agent_security.py           # 工具调用策略与审计
 │  ├─ browser_manager.py          # 浏览器生命周期
@@ -388,7 +411,11 @@ AI-DesktopResearch/
 │  ├─ md_to_docx.py               # pandoc / python-docx 双路径
 │  ├─ prompt_cache.py             # 提示词缓存
 │  ├─ prompt_security.py          # 系统提示安全后缀
-│  └─ search/                     # 适配器、信源分级、缓存、打分
+│  ├─ planning/                   # Phase 2 分解计划模型/解析/查询映射 + Phase 6 任务书翻译
+│  ├─ orchestration/              # Phase 3 三层超深度规划/门禁/执行/存储
+│  ├─ observability/              # 搜索追溯、用量台账、GPTR 尾巴解析
+│  ├─ billing/                    # 搜索路线调度
+│  └─ search/                     # Provider/适配器、信源分级、缓存、打分
 ├─ gptr_service/                  # 9 个文件，约 1.4k 行：FastAPI + 队列 + worker + 健康检查
 ├─ third_party/gpt_researcher/    # 109 个 Python 文件；补丁来源、LICENSE 与升级步骤见 UPSTREAM.md
 ├─ cli.py                         # 无 GUI 入口：run / eval 两个子命令
@@ -431,7 +458,7 @@ python test_engine.py --quick
 python -m unittest test_audit_fixes -v   # 在 调研工具/ 目录内运行
 ```
 
-新增的 `tests/` 覆盖预算、恢复、素材身份、引用归因、缓存、输入防护、GPTR 服务、CLI、章节有效性、查询守卫和浏览器工作线程。v1.2.4 的 Windows 离线回归为 **560 项通过、4 项跳过**；跳过项仅因当前账户没有创建 Windows 符号链接的权限，具备权限的环境会执行对应安全断言。另通过历史引擎、22 项综合回归、11 项守卫和 14 项审计自测。默认使用 mock/临时状态，不调用真实 API、不启动 Ollama、不访问网络。完整真实端到端调研需要配置 Key 与本机服务；`test_broad_research.py` 是手动实时脚本，不属于默认离线测试。
+新增的 `tests/` 覆盖预算、恢复、素材身份、引用归因、缓存、输入防护、GPTR 服务、CLI、章节有效性、查询守卫、浏览器工作线程，以及 Phase 1–6 的 Provider、分解计划、三层超深度、缺口/用量台账、翻译层与尾巴治理。当前主检出全量离线回归为 **1161 项通过、4 项跳过、2 项子测试通过**；跳过项仅因当前账户没有创建 Windows 符号链接的权限，具备权限的环境会执行对应安全断言。另通过历史引擎、22 项综合回归、11 项守卫和 14 项审计自测。默认使用 mock/临时状态，不调用真实 API、不启动 Ollama、不访问网络。完整真实端到端调研需要配置 Key 与本机服务；`test_broad_research.py` 是手动实时脚本，不属于默认离线测试。
 
 v1.2.3 已用真实 GUI 任务的素材副本完成写作/恢复复测：坏章不再进入最终报告，引用不再集中堆积，GUI 正确显示质量警告，精炼版正常生成。该次复测的确定性门禁仍未通过，说明“结构完整”和“来源支持率达标”是两件事；关键数据仍需人工复核。
 

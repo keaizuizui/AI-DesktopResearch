@@ -17,6 +17,7 @@
 9. [复核与质量门禁](#九复核与质量门禁)
 10. [失败、恢复与交付](#十失败恢复与交付)
 11. [AI 边界与代码地图](#十一ai-边界与代码地图)
+12. [架构演进与阶段状态（Phase 0–6）](#十二架构演进与阶段状态phase-06)
 
 ---
 
@@ -240,7 +241,7 @@ output_dir/任务状态/<task_id>/
 - GPTR 不可用或调用失败时，由 `search.py` 熔断并回退 DeepSeek Search；
 - GPTR 内部日志默认压到 ERROR；排查召回问题时设置环境变量 `GPTR_LOG_LEVEL=INFO` 打开诊断日志；
 - 健康检查和自动拉起只对本机 GPTR 地址生效；GPTR 服务默认只监听 `127.0.0.1`，如需局域网访问需显式设置 `SERVICE_HOST`；
-- GPTR 任务的 `callback_url` 尚未实现，提交时会被拒绝，请使用任务状态轮询；接口接受的查询会完整传入，不再截断到 400 字；
+- GPTR 任务的 `callback_url` 尚未实现，提交时会被拒绝，请使用任务状态轮询；接口接受的查询会完整传入：普通外部查询按 400 字截断，Phase 6 任务书（`【研究任务书】` 前缀）按 1500 字硬上限截断（正文上限 1492，提示软目标 1000），服务端 `ResearchRequest.query` 同步校验 `max_length=1500`；
 - 搜索结果会写入 `output_dir/.cache` 的搜索缓存（TTL 7 天），相同查询可复用；它只是搜索缓存，不是知识库，不参与大纲或写作；
 - 搜索阶段拿不到任何素材时，`_step_deep_search()` 直接抛错，不带着空素材进入写作；
 - [Phase 6] GPTR 投喂翻译层与尾巴治理默认关闭：`gptr_brief_translation_enabled=false` 时仍用旧的精简查询/模板简报；开启后由翻译层把内部研究单元转成自然语言研究任务书（`gptr_brief_max_chars=1500`，提示软目标 1000）；`gptr_tail_governance_enabled=false` 时仍按旧方式解析 context 文本，开启后 GPTR 服务按请求返回结构化 sources/usage/meta，超深度三层产出经结构化解析进入素材池。
@@ -491,7 +492,7 @@ AI 在这个范围内决定叙事顺序、段落节奏、表格组织、案例�
 补搜规则：
 
 - 只补"空缺"且有查询的方向；
-- 空缺 `>= 3` 时走搜索密度深挖，最多扣 3 预算；
+- 空缺 `>= 3` 时走搜索密度深挖，最多扣 3 预算；密度查询会要求 LLM 标注所服务的缺口下标（`gaps`），素材按缺口归因；未返回归因时兼容旧行为统一挂接；
 - 否则最多补 5 条查询，每条取 3 个结果，按查询数扣预算；
 - 补搜后立即重新匹配章节素材；
 - `auto_supplement=false` 时整层跳过。
@@ -519,7 +520,7 @@ AI 在这个范围内决定叙事顺序、段落节奏、表格组织、案例�
 
 最终缺口补搜发生在章节定稿之后，新增素材进入素材库并记录缺口，但**不会自动回头重写已定稿章节**。它用于收尾补证和给人工复核提供线索。
 
-> **Phase 4 缺口账本与策略键**：四个补搜入口（计划级补搜、章节 EXPAND、去噪、最终缺口）统一记入 `gap_ledger` 账本（`artifacts/gap_ledger.json`，`need_id` 经 `search_calls.json` 透传），素材未被消费时显式标 `deferred(not_consumed)` 并在 `coverage_notes` 提示。`final_gap_strategy` 默认 `append_only`（与现状一致）；显式设为 `advise_only` 时最终缺口只输出缺口清单与建议 query、不搜索不扣预算；`staged_rewrite` 仅枚举拒绝（未启用，不自动回写正文）。`supplement_reserve_budget` 默认 0（关闭），大于 0 时深度搜索批次最多消耗 `余额 - reserve`，为写作期补搜保留额度。
+> **Phase 4 缺口账本与策略键**：四个补搜入口（计划级补搜、章节 EXPAND、去噪、最终缺口）统一记入 `gap_ledger` 账本（`artifacts/gap_ledger.json`，`need_id` 经 `search_calls.json` 透传），素材未被消费时显式标 `deferred(not_consumed)` 并在 `coverage_notes` 提示。`final_gap_strategy` 默认 `append_only`（与现状一致）；显式设为 `advise_only` 时最终缺口只输出缺口清单与建议 query、不搜索不扣预算；`staged_rewrite` 仅枚举拒绝（未启用，不自动回写正文）。`supplement_reserve_budget` 默认 0（关闭），大于 0 时常规 GPTR 回退、批次搜索、STORM、深爬与超深度 GPTR 端口都受保留额度守卫约束，最多消耗 `余额 - reserve`，为写作期补搜保留额度。`usage_ledger_enabled` 默认 false，开启后用量/费用 Token 台账才落盘（缺失或零费用记 `not_recorded`，不填 0）。
 
 ### 8.5 什么时候停
 
@@ -811,6 +812,31 @@ AI 不可以：
 | `core/keepalive.py` | 空闲回收与健康保活 |
 | `core/embedding_check.py` | embedding 输入长度实测 |
 | `client.py` | HTTP 客户端、轮询、清理 |
+
+---
+
+## 十二、架构演进与阶段状态（Phase 0–6）
+
+目标架构是 **GPTR 中心编排 + 统一查询分解计划 + 可替换 Provider + 缺口可追踪闭环**，同时保留桌面侧的预算、去重、断点恢复、安全与交付资产。历史 Phase 0–4 设计与施工文档不随仓库发布，以下是收口后的当前状态。
+
+| 阶段 | 主题 | 主要落点 | 当前状态 |
+|---|---|---|---|
+| Phase 0 | 只读归因基线 | 调用点/素材回流证据 | 已完成 |
+| Phase 1 | Provider 统一 | `shared/search/providers.py`、`adapters.py`、`gptr_service` 配置映射 | 已接入 |
+| Phase 2 | 统一分解计划与搜索追溯 | `shared/planning/`（模型/解析/查询映射）、`shared/observability/search_trace.py` | 已接入 |
+| Phase 3 | 三层超深度编排 | `shared/orchestration/`（规划/门禁/执行/存储）、`engine.py::_maybe_run_ultra_depth` | GUI 超深度启用 |
+| Phase 4 | 缺口账本与用量台账 | `shared/gap_ledger.py`、`shared/observability/usage_ledger.py`、`engine.py` 四补搜入口 | 缺口账本启用；用量台账默认关 |
+| Phase 5 | GUI 模式与新三层超深度接线 | `调研工具/main.py`、`engine.py` | 已接入 |
+| Phase 6 | GPTR 投喂翻译层与尾巴治理 | `shared/planning/brief_translator.py`、`shared/observability/gptr_tail.py`、`gptr_service` 结构化 artifacts | 默认关闭 |
+
+### 12.1 关键设计决策与默认值
+
+- **双底座并存**：`depth_search()` 先调用一次 GPTR 主研究，再执行本地批次搜索与各层补搜；GPTR 会话不占桌面 `search_budget`，成本按服务日志/账单另计，本地搜索共用桌面预算。
+- **GPTR query 长度契约**：服务端 `ResearchRequest.query` 与桌面端 `GPTR_QUERY_HARD_LIMIT` 同步为 **1500 字**（本项目自建服务端校验，不是 GPTR 模型限制）；任务书正文上限 1492（含 `【研究任务书】` 前缀总长 ≤1500），给 LLM 的提示软目标 1000；普通外部查询仍按 400 字截断。服务端/桌面有契约测试防漂移。
+- **Phase 6 默认关闭**：`gptr_brief_translation_enabled=false` 时仍用旧的精简查询/模板简报；开启后翻译层输出 6 小节自然语言任务书（研究目标、必须回答的问题、必须找到的数据点、重点对象与范围、排除项、建议信源），校验禁词与字数，失败降级回退。`gptr_tail_governance_enabled=false` 时仍按旧方式解析 context；开启后 GPTR 服务返回结构化 `sources/usage/meta/visited_urls`，尾巴素材经相关性过滤（实体层保留企业名放行）后入池。默认开启需多任务多轮 A/B 后再决定。
+- **Phase 4 策略**：`gap_ledger` 记录四个补搜入口的缺口终态（`resolved/deferred/rejected`）与素材归因；`final_gap_strategy` 默认 `append_only`，`advise_only` 只给建议不搜索，`staged_rewrite` 未启用；`supplement_reserve_budget` 默认 0，开启后写前搜索不得耗尽写作期保留额度；`usage_ledger_enabled` 默认 false，缺失/零费用记 `not_recorded` 不填 0。
+- **密度深挖归因**：`search_density` 要求 LLM 为每条查询标注 `gaps` 下标并透传到结果；引擎按缺口下标归因素材，未标注时兼容旧行为。
+- **已知边界**：`engine.py` 仍是单体；`search.py` 同时承担搜索/抓取/GPTR 生命周期；遗留 V15 超深度管线（CLI `--mode deep`）与 GUI 新三层引擎分叉；页数是写作预算而非 Word 排版页数；成本估算依赖配置常数而非真实账单。
 
 ---
 
