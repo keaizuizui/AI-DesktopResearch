@@ -202,10 +202,19 @@ def translate_research_unit(
     max_attempts: int = 2,
 ) -> TranslationResult:
     """调用 LLM 翻译研究单元；失败重试后回退到清洗文本。"""
-    messages = build_translation_prompt(unit)
+    base_messages = build_translation_prompt(unit)
     reasons: List[str] = []
+    last_issues: List[str] = []
     attempts = max(1, int(max_attempts or 1))
     for attempt in range(1, attempts + 1):
+        messages = list(base_messages)
+        if attempt > 1 and last_issues:
+            feedback = (
+                f"上次输出未通过校验：{'；'.join(dict.fromkeys(last_issues))}。"
+                f"请重写并严格控制在 {int(unit.max_chars or DEFAULT_BRIEF_MAX_CHARS)} 字以内，"
+                "保留全部必需小节与关键数据点，删除解释性长句和重复内容。"
+            )
+            messages.append({"role": "user", "content": feedback})
         try:
             raw = llm_call(messages)
         except Exception as exc:  # noqa: BLE001 - 翻译失败必须降级而不是中断研究
@@ -224,6 +233,7 @@ def translate_research_unit(
             return TranslationResult(
                 text=candidate, ok=True, fallback=False, reasons=[], attempts=attempt)
         reasons.extend(issues)
+        last_issues = list(issues)
     fallback_text = sanitize_fallback_brief(
         unit.plan_text or unit.title or unit.task_text,
         max_chars=unit.max_chars,

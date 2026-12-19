@@ -422,8 +422,9 @@ class _EngineGptrPort:  # [Phase3 Step10]
             brief_result = await asyncio.to_thread(
                 translate_research_unit,
                 unit,
-                # [DayReview] 真实推理模型默认会吃掉全部预算返回空正文；翻译任务显式关闭思考并留足输出预算。
-                lambda messages: self._llm.plan(
+                # [DayReview] 不能走 LLMClient.plan：它会用 planner system prompt 覆盖翻译指令；
+                # 直接走 chat 保留翻译 system prompt，并关闭推理预算避免空正文。
+                lambda messages: self._llm.chat(
                     messages, max_tokens=3000, reasoning_effort="none"),
                 max_attempts=2,
             )

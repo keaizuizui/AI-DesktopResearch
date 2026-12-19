@@ -70,6 +70,19 @@ def test_translate_retries_when_forbidden_terms_present():
     assert len(llm.calls) == 2
 
 
+def test_translate_retry_includes_feedback_when_too_long():
+    long_brief = COMPLIANT_BRIEF + "\n" + "补充说明" * 300
+    llm = FakeLLM([long_brief, COMPLIANT_BRIEF])
+    unit = ResearchUnit(task_text="无糖茶行业研究", max_chars=900)
+    result = translate_research_unit(unit, llm)
+    assert result.ok is True
+    assert result.attempts == 2
+    assert len(llm.calls) == 2
+    feedback = llm.calls[1][-1]["content"]
+    assert "too_long" in feedback
+    assert "900" in feedback
+
+
 def test_translate_falls_back_after_repeated_failures():
     bad = "【超深度子研究简报】层级=宏观（macro）；模板角色=pano.macro\n" + COMPLIANT_BRIEF + " batch_id=pb_1"
     llm = FakeLLM([bad, bad])

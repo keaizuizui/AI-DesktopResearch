@@ -38,7 +38,7 @@ class FakeLLM:
         self.outputs = list(outputs)
         self.calls = []
 
-    def plan(self, messages, **kwargs):
+    def chat(self, messages, **kwargs):
         self.calls.append((messages, kwargs))
         if not self.outputs:
             raise AssertionError("FakeLLM 没有更多输出")
@@ -46,6 +46,8 @@ class FakeLLM:
         if isinstance(item, Exception):
             raise item
         return item
+
+    plan = chat
 
 
 class FakeSearcher:
