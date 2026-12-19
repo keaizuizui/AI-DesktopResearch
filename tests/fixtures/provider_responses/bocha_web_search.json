@@ -1,0 +1,16 @@
+{
+  "code": 200,
+  "log_id": "synthetic-fixture-no-real-request",
+  "data": {
+    "webPages": {
+      "value": [
+        {
+          "name": "博查测试标题",
+          "url": "https://example.com/bocha/b",
+          "snippet": "博查摘要正文",
+          "datePublished": "2026-01-02T03:04:05Z"
+        }
+      ]
+    }
+  }
+}

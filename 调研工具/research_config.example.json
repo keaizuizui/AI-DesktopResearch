@@ -53,5 +53,9 @@
   "gptr_auto_start": true,
   "gptr_start_timeout": 20,
   "gptr_service_path": "",
-  "gptr_task_timeout": 600
+  "gptr_task_timeout": 600,
+  "ultra_depth_mode": "off",
+  "ultra_min_pages": 40,
+  "ultra_template": "pano_three_layer",
+  "ultra_gptr_granularity": "layer"
 }

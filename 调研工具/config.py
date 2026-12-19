@@ -430,6 +430,7 @@ DEFAULT_CONFIG = {
     "plan_model": "deepseek-flash",
     "write_model": "deepseek-flash",
     "search_api_key": "",
+    "bocha_api_key": "",
     "search_api_endpoint": "https://api.deepseek.com/v1/tools/search",
     "search_provider": "deepseek",
     "search_depth": "b",  # 保留兼容，优先使用下方独立控件值
@@ -611,7 +612,7 @@ def load_config(preset: str = None) -> dict:
             logger.warning(f"配置读取失败: {e}，使用默认配置")
     # 兼容历史明文；无法解密的密文不进入运行时密钥，并记录原密文供保存时中止保护。
     decryption_failures: Dict[str, Dict[str, str]] = {}
-    for key in ("llm_api_key", "search_api_key"):
+    for key in ("llm_api_key", "search_api_key", "bocha_api_key"):
         if cfg.get(key):
             original_value = cfg[key]
             try:
@@ -623,6 +624,8 @@ def load_config(preset: str = None) -> dict:
         cfg["llm_api_key"] = os.environ.get("OPENAI_API_KEY", "")
     if not cfg["search_api_key"]:
         cfg["search_api_key"] = os.environ.get("DEEPSEEK_API_KEY", "")
+    if not cfg["bocha_api_key"]:
+        cfg["bocha_api_key"] = os.environ.get("BOCHA_API_KEY", "")
     for key, failure in decryption_failures.items():
         failure["fallback"] = cfg.get(key, "")
     _CONFIG_DECRYPTION_FAILURES[os.path.abspath(path)] = decryption_failures
@@ -650,7 +653,7 @@ def save_config(cfg: dict) -> bool:
                 raise ConfigDecryptionError(
                     f"{key} 原密文无法解密；已中止保存以避免覆盖原配置"
                 )
-        for key in ("llm_api_key", "search_api_key"):
+        for key in ("llm_api_key", "search_api_key", "bocha_api_key"):
             value = to_save.get(key)
             if value:
                 plain_value = decrypt_api_key(value)
@@ -688,12 +691,19 @@ def apply_config_to_env(cfg: dict):
     os.environ["SMART_LLM"] = f"{cfg.get('llm_provider', 'openai')}:{cfg.get('plan_model', '')}"
     os.environ["FAST_LLM"] = f"{cfg.get('llm_provider', 'openai')}:{cfg.get('write_model', '')}"
     os.environ["STRATEGIC_LLM"] = f"{cfg.get('llm_provider', 'openai')}:{cfg.get('plan_model', '')}"
-    os.environ["RETRIEVER"] = "deepseek"
-    os.environ["SEARCH_PROVIDER"] = "deepseek"
+    search_provider = str(cfg.get("search_provider", "deepseek") or "deepseek").strip().lower()
+    if search_provider not in ("deepseek", "bocha"):
+        search_provider = "deepseek"
+    os.environ["RETRIEVER"] = search_provider
+    os.environ["SEARCH_PROVIDER"] = search_provider
     os.environ["DEEPSEEK_API_KEY"] = search_key
     os.environ["DEEPSEEK_SEARCH_ENDPOINT"] = cfg.get(
         "search_api_endpoint", "https://api.deepseek.com/v1/tools/search"
     )
+    bocha_key = (decrypt_api_key(cfg.get("bocha_api_key", ""))
+                 or os.environ.get("BOCHA_API_KEY", ""))
+    if bocha_key:
+        os.environ["BOCHA_API_KEY"] = bocha_key
     os.environ["OLLAMA_BASE_URL"] = cfg.get("ollama_host", "")
     os.environ["EMBEDDING"] = f"ollama:{cfg.get('ollama_model', '')}"
     os.environ["LANGUAGE"] = cfg.get("language", "chinese")

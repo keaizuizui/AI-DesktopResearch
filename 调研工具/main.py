@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import List, Dict
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, simpledialog
 from tkinter import font as tkfont
 
 try:
@@ -27,6 +27,43 @@ from config import load_config, save_config, apply_config_to_env, logger
 from engine import FusionResearchBot
 from deliverables import DeliverableCompiler
 from task_state import StageFailed, list_unfinished_tasks
+
+
+# ============================================================
+# [Phase5] 前端三模式 -> 超深度运行时配置（纯函数，便于离线测试）
+# ============================================================
+
+ULTRA_MIN_PAGES_DEFAULT = 40
+
+
+def build_mode_ultra_config(mode, entities=None):
+    """把 GUI 报告模式映射为 ultra 运行时配置（不读写文件、不弹窗）。
+
+    - quick（常规报告）：关闭超深度，保持原行为；
+    - deep（超深度）：auto + pano_three_layer（三层：宏观/中观/微观），
+      40 页软门由 engine 的 gate 判定（pages>=40 启用，不足软回退）；
+    - industry（行业搜索）：提供企业名单时启用 ent_breadth 逐企业广度
+      （每个实体组 1 个 GPTR run）；未提供名单时返回 off，调用方回退原
+      行业级搜索（至少 3 批 + 自动补搜，不逐企业展开）。
+    """
+    cfg = {
+        "v15_mode_forced": False,
+        "ultra_depth_mode": "off",
+        "ultra_template": "pano_three_layer",
+        "ultra_min_pages": ULTRA_MIN_PAGES_DEFAULT,
+        "ultra_gptr_granularity": "layer",
+        "ultra_fail_policy": "continue_isolated",
+        "ultra_resume": "skip_completed",
+    }
+    if mode == "deep":
+        cfg["ultra_depth_mode"] = "auto"
+    elif mode == "industry":
+        names = [str(n).strip() for n in (entities or []) if str(n).strip()]
+        if names:
+            cfg["ultra_depth_mode"] = "on"
+            cfg["ultra_template"] = "ent_breadth"
+            cfg["ultra_entities"] = names
+    return cfg
 
 
 # ============================================================
@@ -760,16 +797,61 @@ class ResearchGUI:
             if pages > 0:
                 self.config["max_pages"] = pages
         except (ValueError, TypeError):
-            pass
+            pages = int(self.config.get("max_pages", 25) or 25)
         self.task_text = task
         mode = self.mode_var.get()
         self.waiting_state = None
         self._apply_active_strategy()
-        self.config["v15_mode_forced"] = (mode == "deep")
+        # [Phase5] 前端三模式接线：常规=原样；超深度=三层 pano（40 页软门）；
+        # 行业搜索=逐企业广度 ent_breadth（需企业名单，留空回退原行业级搜索）。
+        entities = None
         if mode == "industry":
-            # 行业搜索：行业级搜索，不逐企业展开
-            self.config["search_batches"] = max(3, int(self.config.get("search_batches", 3) or 3))
-            self.config["auto_supplement"] = True
+            raw = simpledialog.askstring(
+                "行业搜索（逐企业广度）",
+                "请输入要逐个研究的企业/品牌名称（每行一个，至少 1 个）。\n"
+                "留空则按原行业级搜索执行：",
+                parent=self.root)
+            entities = [
+                ln.strip()
+                for ln in (raw or "").replace("，", "\n").replace(",", "\n").splitlines()
+                if ln.strip()
+            ]
+        mode_cfg = build_mode_ultra_config(mode, entities)
+        self.config.update(mode_cfg)
+        self.config.pop("ultra_entities", None)
+        if mode_cfg.get("ultra_entities"):
+            self.config["ultra_entities"] = list(mode_cfg["ultra_entities"])
+        self.config.pop("confirm_ultra_spend", None)
+        if mode == "deep":
+            if pages >= ULTRA_MIN_PAGES_DEFAULT:
+                if not messagebox.askyesno(
+                        "超深度确认",
+                        "超深度将按宏观/中观/微观各执行 1 次 GPTR 子研究"
+                        "（共 3 个 GPTR run）并叠加本地批次搜索，会产生 API 费用。\n\n"
+                        "确认开始？",
+                        parent=self.root):
+                    return
+                self.config["confirm_ultra_spend"] = True
+            else:
+                messagebox.showinfo(
+                    "超深度提示",
+                    f"当前目标页数 {pages} 页，低于超深度建议阈值 "
+                    f"{ULTRA_MIN_PAGES_DEFAULT} 页；本次将按 40 页软门自动回退为"
+                    "普通深度流程。\n如需三层超深度，请将报告页数调到 40 页以上。",
+                    parent=self.root)
+        elif mode == "industry":
+            if mode_cfg.get("ultra_entities"):
+                if not messagebox.askyesno(
+                        "行业搜索确认",
+                        f"将逐个企业（共 {len(mode_cfg['ultra_entities'])} 个）"
+                        "执行 GPTR 子研究，会产生 API 费用。\n\n确认开始？",
+                        parent=self.root):
+                    return
+                self.config["confirm_ultra_spend"] = True
+            else:
+                # 回退原行业级搜索：至少 3 批 + 自动补搜，不逐企业展开
+                self.config["search_batches"] = max(3, int(self.config.get("search_batches", 3) or 3))
+                self.config["auto_supplement"] = True
         apply_config_to_env(self.config)
 
         task_id = self._new_task_id()

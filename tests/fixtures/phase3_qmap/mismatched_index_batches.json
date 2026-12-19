@@ -1,0 +1,45 @@
+{
+  "fixture_note": "Phase3 Step5 0/1 基错位反例：每个旧执行批 dict 内自带的 index 字段（疑似 1 基标题批次号）被故意设为 2/3/4/5，与列表 0 基位置 0/1/2/3 及计划 pb_0001-0004 的序号全部错位 1。Q-MAP 必须忽略裸数字 index，仅凭归一化 query 集合（本夹具与 demo_decomposition_plan.json 各批 query 完全相同）映射到正确 pb_。若错误地用 index 直接 join，第一批会被错配到 pb_0002、最后一批 index=5 在计划中不存在。",
+  "plan_fixture": "demo_decomposition_plan.json",
+  "legacy_batches": [
+    {
+      "index": 2,
+      "max_results": 5,
+      "description": "宏观层：总量、历史序列与渠道结构",
+      "queries": [
+        "2025年 合成行业 市场规模 增速 宏观总量",
+        "2019-2025 合成行业 历史规模 序列 尼尔森 欧睿",
+        "合成行业 渠道结构 现代渠道 传统小店 2025"
+      ]
+    },
+    {
+      "index": 3,
+      "max_results": 5,
+      "description": "中观层：品牌份额、价格带与 SKU",
+      "queries": [
+        "头部品牌 合成行业 市场份额 2025 排名 集中度",
+        "合成行业 价格带 规格 SKU 单位价格 对比",
+        "头部品牌 经销商 代理政策 毛利 返利 2025"
+      ]
+    },
+    {
+      "index": 4,
+      "max_results": 5,
+      "description": "微观层：产能、成本、终端动销与消费者",
+      "queries": [
+        "合成行业 产能 代工厂 布局 成本 2025",
+        "合成行业 终端动销 库存周转 陈列 2025",
+        "合成行业 消费者 渗透率 复购率 人群画像"
+      ]
+    },
+    {
+      "index": 5,
+      "max_results": 5,
+      "description": "交叉与参照：替代品挤压、原料成本、成熟市场对标",
+      "queries": [
+        "合成行业 替代品 消费场景 重合 挤压 2025",
+        "海外成熟市场 合成品类 份额 演化 对标"
+      ]
+    }
+  ]
+}

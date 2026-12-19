@@ -58,6 +58,28 @@ class GPTResearcherClient:
         timeout: int = 600,
         queue_timeout: Optional[int] = None,
     ) -> str:
+        """旧同步入口：保持「只返回 report 字符串」的契约；实现委托 submit_with_meta。"""
+        report, _meta = await self.submit_with_meta(
+            query=query,
+            report_type=report_type,
+            tone=tone,
+            config=config,
+            priority=priority,
+            timeout=timeout,
+            queue_timeout=queue_timeout,
+        )
+        return report
+
+    async def submit_with_meta(
+        self,
+        query: str,
+        report_type: str = "research_report",
+        tone: str = "Objective",
+        config: Optional[Dict[str, Any]] = None,
+        priority: int = 2,
+        timeout: int = 600,
+        queue_timeout: Optional[int] = None,
+    ) -> "tuple[str, Dict[str, Any]]":
         """
         提交研究任务并等待结果（同步模式）
         
@@ -85,7 +107,12 @@ class GPTResearcherClient:
             "queue_timeout": queue_timeout,
         })
         resp.raise_for_status()
-        task_id = resp.json()["task_id"]
+        # [Phase3 Step9 G3-SESSION] 真实提交响应字段为 task_id（见
+        # gptr_service/api/routes.py 的 ResearchResponse）；额外容错 id 别名
+        # 形态，但不臆造服务端不存在的 session 字段。
+        submit_data = resp.json()
+        task_id = submit_data.get("task_id") or submit_data.get("id") or ""
+        submitted_session_id = submit_data.get("session_id") or ""
         logger.info(f"[GPTR Client] 任务已提交: {task_id}")
 
         # 轮询等待结果（用单调时钟覆盖 HTTP 请求耗时）。
@@ -131,7 +158,19 @@ class GPTResearcherClient:
                 if status == "completed":
                     elapsed = time.monotonic() - submitted_at
                     logger.info(f"[GPTR Client] 任务完成: {task_id}, 耗时 {elapsed:.0f}s")
-                    return task["result"]
+                    # [Phase3 Step9] 执行期核实 TaskStatusResponse 并无
+                    # session_id 字段（api/routes.py），故真实协议下
+                    # gptr_session_id 恒为 ""；仅当响应显式携带 session_id/id
+                    # （异构/未来形态）时才读取，绝不编造。
+                    final_task_id = task.get("task_id") or task.get("id") or task_id
+                    session_id = (
+                        task.get("session_id") or submitted_session_id or ""
+                    )
+                    meta = {
+                        "gptr_task_id": final_task_id or "",
+                        "gptr_session_id": session_id or "",
+                    }
+                    return task["result"], meta
                 elif status in ("failed", "timeout", "queue_timeout", "cancelled"):
                     remote_terminal = True
                     error = task.get("error", "未知错误")

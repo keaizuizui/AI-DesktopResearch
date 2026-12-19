@@ -47,6 +47,18 @@ from engine import FusionResearchBot  # noqa: E402
 from deliverables import DeliverableCompiler  # noqa: E402
 
 
+_ULTRA_TEMPLATE_ALIASES = {  # [Phase3 Step11] 计划短别名 -> Step4 真实模板枚举
+    "pano": "pano_three_layer",
+    "ent": "ent_breadth",
+}
+
+
+def _normalize_ultra_template(value) -> str:
+    """把 CLI/配置中的模板短别名归一到真实枚举；未知值原样小写返回（内核再兜底）。"""
+    text = str(value or "pano_three_layer").strip().lower()
+    return _ULTRA_TEMPLATE_ALIASES.get(text, text)
+
+
 def build_cfg(args) -> dict:
     """加载配置并应用 CLI 覆盖项。"""
     cfg = load_config(getattr(args, "preset", None))
@@ -56,6 +68,41 @@ def build_cfg(args) -> dict:
         cfg["max_pages"] = args.pages
     if getattr(args, "mode", None):
         cfg["v15_mode_forced"] = args.mode == "deep"
+
+    # [Phase3 Step11] 三层超深度加法配置：优先级 CLI 显式 > cfg 文件 > 安全缺省。
+    # eval 子 parser 没有这些参数，getattr 缺省保证其 build_cfg 行为不变。
+    cfg.setdefault("ultra_depth_mode", "off")
+    cfg.setdefault("ultra_min_pages", 40)
+    cfg.setdefault("ultra_template", "pano_three_layer")
+    cfg.setdefault("ultra_gptr_granularity", "layer")
+    cfg.setdefault("ultra_fail_policy", "continue_isolated")
+    cfg.setdefault("ultra_resume", "skip_completed")
+    cfg.setdefault("confirm_ultra_spend", False)
+
+    cli_ultra_depth = getattr(args, "ultra_depth", None)
+    if cli_ultra_depth is not None:
+        cfg["ultra_depth_mode"] = cli_ultra_depth
+    cli_min_pages = getattr(args, "ultra_min_pages", None)
+    if cli_min_pages is not None:
+        cfg["ultra_min_pages"] = int(cli_min_pages)
+    cli_template = getattr(args, "ultra_template", None)
+    if cli_template is not None:
+        cfg["ultra_template"] = _normalize_ultra_template(cli_template)
+    else:
+        # 配置文件里也可能写计划短别名 pano/ent，统一归一。
+        cfg["ultra_template"] = _normalize_ultra_template(cfg.get("ultra_template"))
+    cli_granularity = getattr(args, "ultra_granularity", None)
+    if cli_granularity is not None:
+        cfg["ultra_gptr_granularity"] = cli_granularity
+    cli_fail_policy = getattr(args, "ultra_fail_policy", None)
+    if cli_fail_policy is not None:
+        cfg["ultra_fail_policy"] = cli_fail_policy
+    cli_resume = getattr(args, "ultra_resume", None)
+    if cli_resume is not None:
+        cfg["ultra_resume"] = cli_resume
+    # 一次性运行时确认：store_true，仅本次内存 cfg 生效，绝不回写配置文件。
+    if getattr(args, "confirm_ultra_spend", False):
+        cfg["confirm_ultra_spend"] = True
     return cfg
 
 
@@ -382,15 +429,124 @@ def _require_key(cfg: dict) -> bool:
     return False
 
 
+def _build_cli_ultra_preview_decomp(task: str, cfg: dict):
+    """构造 dry-run 预览专用最小两层 DecompositionPlan（不调用 LLM、不读真实拆解产物）。
+
+    两层（macro/micro）经 pano 模板复制为三层矩阵，足以确定性预览 gate、totals 与 Q-MAP。
+    """
+    from shared.planning.model import DecompositionPlan, PlanBatch, PlanQuery
+
+    title = str(task or "cli_ultra_preview")[:40]
+    specs = (
+        ("pb_0001", "macro", f"{title}｜宏观概览",
+         ("宏观背景与政策口径", "市场总量与周期阶段")),
+        ("pb_0002", "micro", f"{title}｜微观竞品",
+         ("主要竞品与份额", "竞品技术路线差异")),
+    )
+    batches = []
+    for index, (batch_id, layer, batch_title, query_texts) in enumerate(specs, start=1):
+        queries = [
+            PlanQuery(text=text, ordinal=ordinal)
+            for ordinal, text in enumerate(query_texts, start=1)
+        ]
+        batches.append(PlanBatch(
+            index=index, title=batch_title, layer=layer,
+            queries=queries, batch_id=batch_id,
+        ))
+    task_id = str(cfg.get("task_id") or "cli_ultra_preview")
+    return DecompositionPlan(
+        plan_id="plan_cli_ultra_preview",
+        task_id=task_id,
+        batches=batches,
+        local_query_rounds=int(cfg.get("ultra_local_rounds", 2) or 2),
+        # [Phase3 F3 修复] G3-ITER 未批准：缺省恒 None（不下发 max_iterations）。
+        gptr_iterations=cfg.get("ultra_gptr_iterations"),
+        substudy_ids=["ss_main_cli_preview"],
+    )
+
+
+def _build_ultra_dry_run_preview(cfg: dict, task: str) -> dict:
+    """[Phase3 Step11] 纯离线 gate 判定 + 计划编译 + Q-MAP 预览，并原子落盘预览 JSON。
+
+    只使用 shared 内核的纯函数/编译器与本地文件写入；不 import/实例化
+    ResearchOrchestrator，不调用 run_single/FusionResearchBot，不发任何网络请求。
+    """
+    from shared.orchestration.gate import evaluate_ultra_gate
+    from shared.orchestration import planner as ultra_planner
+    from shared.planning.parser import to_legacy_search_batches
+    from shared.planning.qmap import map_plan_batches_to_legacy
+
+    mode = str(cfg.get("ultra_depth_mode", "off") or "off").strip().lower()
+    threshold = int(cfg.get("ultra_min_pages", 40) or 40)
+    gate_decision = evaluate_ultra_gate(
+        mode=mode,
+        target_pages=cfg.get("max_pages"),
+        threshold=threshold,
+        source_pages="explicit_cli",
+    )
+
+    decomp = _build_cli_ultra_preview_decomp(task, cfg)
+    template = _normalize_ultra_template(cfg.get("ultra_template"))
+    granularity = str(cfg.get("ultra_gptr_granularity", "layer") or "layer").strip().lower()
+    if granularity not in ("layer", "batch", "none"):
+        granularity = "layer"
+    resume = str(cfg.get("ultra_resume", "skip_completed") or "skip_completed").strip().lower()
+    if resume not in ("skip_completed", "rerun_failed", "fresh"):
+        resume = "skip_completed"
+
+    plan = ultra_planner.compile_ultra_plan(
+        decomp,
+        task_id=str(cfg.get("task_id") or "cli_ultra_preview"),
+        plan_id="plan_cli_ultra_preview",
+        template=template,
+        granularity=granularity,
+        local_query_rounds=int(cfg.get("ultra_local_rounds", 2) or 2),
+        # [Phase3 F3 修复] G3-ITER 未批准：缺省恒 None（不下发 max_iterations）。
+        gptr_iterations=cfg.get("ultra_gptr_iterations"),
+        gate=gate_decision,
+        resume_strategy=resume,
+    )
+
+    # Q-MAP：用同一 decomp 生成带 pb_ 外键的旧批视图，再做确定性 plan_sourced 1:1 映射。
+    legacy_batches = to_legacy_search_batches(decomp, with_batch_id=True)
+    mappings = map_plan_batches_to_legacy(decomp, legacy_batches)
+    plan.batch_mapping = mappings
+
+    payload = plan.to_dict()
+    artifact_dir = Path(str(cfg.get("output_dir") or ".")) / "artifacts" / "ultra_depth"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    plan_path = artifact_dir / "ultra_depth_plan.json"
+    tmp_path = plan_path.with_name(plan_path.name + ".tmp")
+    tmp_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+    tmp_path.replace(plan_path)
+
+    return {
+        "plan_path": str(plan_path),
+        "executable": bool(plan.executable),
+        "status": plan.status,
+        "gate": gate_decision.to_dict(),
+        "totals": dict(plan.totals or {}),
+        "batch_mapping": [mapping.to_dict() for mapping in mappings],
+    }
+
+
 def cmd_run(args) -> int:
     cfg = build_cfg(args)
     if args.dry_run:
-        print(json.dumps({
+        payload = {
             "output_dir": cfg.get("output_dir"),
             "max_pages": cfg.get("max_pages"),
             "v15_mode_forced": cfg.get("v15_mode_forced", False),
             "has_llm_key": bool(cfg.get("llm_api_key")),
-        }, ensure_ascii=False, indent=2))
+        }
+        # [Phase3 Step11] auto/on 附加离线超深度编译预览；off/缺省保持旧四键逐字不变。
+        ultra_mode = str(cfg.get("ultra_depth_mode", "off") or "off").strip().lower()
+        if ultra_mode in ("auto", "on"):
+            payload["ultra_preview"] = _build_ultra_dry_run_preview(cfg, args.task)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     if not _require_key(cfg):
         return 2
@@ -579,6 +735,24 @@ def main(argv=None) -> int:
     p_run.add_argument("--no-deliver", action="store_true", help="不生成 Word 交付物")
     p_run.add_argument("--resume-task-id", default=None, help="显式恢复指定任务 ID；默认总是新任务")
     p_run.add_argument("--dry-run", action="store_true", help="只打印配置，不调用模型")
+    # [Phase3 Step11] 三层超深度加法参数；缺省全部安全关闭，不改变既有 run 行为。
+    p_run.add_argument("--ultra-depth", choices=["off", "auto", "on"], default=None,
+                       help="三层超深度模式：off 关闭（缺省）/auto 达页数阈值启用/on 强制启用")
+    p_run.add_argument(
+        "--ultra-template", default=None,
+        choices=["pano", "ent", "hybrid", "pano_three_layer", "ent_breadth"],
+        help="超深度模板：pano(=pano_three_layer 全景三层，生产启用)/ent(=ent_breadth 实体广度，仅离线实验)/hybrid(未启用)",
+    )
+    p_run.add_argument("--ultra-granularity", choices=["layer", "batch", "none"], default=None,
+                       help="GPTR 粒度：每层一次 layer（缺省）/每批一次 batch/仅本地 none")
+    p_run.add_argument("--ultra-fail-policy", choices=["continue_isolated", "fail_fast"],
+                       default=None, help="层失败策略：隔离继续 continue_isolated（缺省）/快速失败 fail_fast")
+    p_run.add_argument("--ultra-resume", choices=["skip_completed", "rerun_failed", "fresh"],
+                       default=None, help="续跑策略：跳过已完成 skip_completed（缺省）/重跑失败/全新")
+    p_run.add_argument("--ultra-min-pages", type=int, default=None,
+                       help="auto 模式启用超深度的目标页数阈值（缺省 40）")
+    p_run.add_argument("--confirm-ultra-spend", action="store_true", default=False,
+                       help="一次性确认超深度真实花费（仅本次运行有效，不写入配置文件）")
     p_run.set_defaults(func=cmd_run)
 
     p_eval = sub.add_parser("eval", parents=[common], help="运行评测题库")

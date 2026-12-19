@@ -18,6 +18,19 @@ else:  # python main.py / uvicorn main:app（服务目录在 sys.path）
     from config.settings import config, validate_task_llm_config
 
 
+# 搜索 Provider → 该 retriever 读取的密钥环境变量。
+# 未知 provider 不做映射，避免把一个厂商的 Key 串写到另一个厂商的变量。
+SEARCH_KEY_ENV_BY_PROVIDER = {
+    "deepseek": "DEEPSEEK_API_KEY",
+    "bocha": "BOCHA_API_KEY",
+}
+
+
+def search_key_env_name(provider: Optional[str]) -> Optional[str]:
+    """返回 provider 对应的搜索密钥环境变量名；未知 provider 返回 None。"""
+    return SEARCH_KEY_ENV_BY_PROVIDER.get(str(provider or "").strip().lower())
+
+
 class GPTRWorker:
     """
     GPT-Researcher 执行器
@@ -108,9 +121,17 @@ class GPTRWorker:
                 overrides["OPENAI_API_BASE"] = str(base_url)
 
             # 搜索 Key 独立：未传时保留全局搜索 Key，绝不用 LLM Key 覆盖。
+            # 按最终 provider 写入对应环境变量（bocha→BOCHA_API_KEY）；
+            # 未知 provider 不映射，避免跨厂商凭据串写。
+            provider_name = str(
+                task_config.get("search_provider")
+                or os.environ.get("SEARCH_PROVIDER")
+                or "deepseek"
+            ).strip().lower()
             search_key = task_config.get("search_api_key")
-            if search_key:
-                overrides["DEEPSEEK_API_KEY"] = str(search_key)
+            key_env = search_key_env_name(provider_name)
+            if search_key and key_env:
+                overrides[key_env] = str(search_key)
 
             max_results = task_config.get("max_search_results")
             if max_results is not None:
@@ -138,8 +159,15 @@ class GPTRWorker:
         if task_config.get("llm_base_url"):
             os.environ["OPENAI_BASE_URL"] = str(task_config["llm_base_url"])
             os.environ["OPENAI_API_BASE"] = str(task_config["llm_base_url"])
+        provider_name = str(
+            task_config.get("search_provider")
+            or os.environ.get("SEARCH_PROVIDER")
+            or "deepseek"
+        ).strip().lower()
         if task_config.get("search_api_key"):
-            os.environ["DEEPSEEK_API_KEY"] = str(task_config["search_api_key"])
+            key_env = search_key_env_name(provider_name)
+            if key_env:
+                os.environ[key_env] = str(task_config["search_api_key"])
         if task_config.get("max_search_results") is not None:
             value = max(1, int(task_config["max_search_results"]))
             os.environ["MAX_SEARCH_RESULTS_PER_QUERY"] = str(value)

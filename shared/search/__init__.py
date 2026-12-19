@@ -37,6 +37,16 @@ from shared.search.models import (
 )
 from shared.search.manager import SearchManager, SearchConfig
 from shared.search.scorer import SearchScorer, ScoreConfig, score_results, score_and_verify_results
+from shared.search.providers import (
+    ProviderError,
+    ProviderNotFoundError,
+    ReservedProviderError,
+    ProviderSpec,
+    normalize_provider_name,
+    available_provider_names,
+    get_provider_spec,
+    create_provider,
+)
 
 __all__ = [
     # Models
@@ -47,4 +57,8 @@ __all__ = [
     "SearchManager", "SearchConfig",
     # Scorer
     "SearchScorer", "ScoreConfig", "score_results", "score_and_verify_results",
+    # Provider registry
+    "ProviderError", "ProviderNotFoundError", "ReservedProviderError",
+    "ProviderSpec", "normalize_provider_name", "available_provider_names",
+    "get_provider_spec", "create_provider",
 ]

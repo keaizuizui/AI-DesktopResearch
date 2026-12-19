@@ -1,0 +1,14 @@
+{
+  "results": [
+    {
+      "title": "无糖茶市场测试标题",
+      "url": "https://example.com/deepseek/a?utm_source=x#frag",
+      "snippet": "短摘要",
+      "summary": "2025 年市场规模测试正文",
+      "content": "",
+      "date": "2026-01-02T03:04:05+00:00",
+      "authority": 3,
+      "rerank_score": 2.4
+    }
+  ]
+}

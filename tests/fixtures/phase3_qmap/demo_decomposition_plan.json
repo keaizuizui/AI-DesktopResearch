@@ -1,0 +1,64 @@
+{
+  "plan_id": "plan_58ad7f490d1c",
+  "schema_version": "decomposition_plan.v1",
+  "parser_name": "phase2_heading_parser",
+  "parser_version": "1.0.0",
+  "source_sha1": "phase3_step5_synthetic_fixture_not_a_real_run_sha1",
+  "source_char_count": 0,
+  "parse_status": "heading_parsed",
+  "task_id": "demo-task",
+  "summary": "Phase3 Step5 合成但契约完整的脱敏夹具：使用计划 §2.2 点名的 plan_58ad7f490d1c/pb_0001-0004/ss_main_01 身份；不是 P2EVD 原始产物（真实 demo 产物 ID 见同目录 README 与 step5_cross_artifact_join 证据）。",
+  "batches": [
+    {
+      "index": 1,
+      "title": "宏观层：总量、历史序列与渠道结构",
+      "layer": "macro",
+      "queries": [
+        {"text": "2025年 合成行业 市场规模 增速 宏观总量", "ordinal": 1, "query_id": "pq_fix_0001_01"},
+        {"text": "2019-2025 合成行业 历史规模 序列 尼尔森 欧睿", "ordinal": 2, "query_id": "pq_fix_0001_02"},
+        {"text": "合成行业 渠道结构 现代渠道 传统小店 2025", "ordinal": 3, "query_id": "pq_fix_0001_03"}
+      ],
+      "batch_id": "pb_0001",
+      "source_ordinal": 100
+    },
+    {
+      "index": 2,
+      "title": "中观层：品牌份额、价格带与 SKU",
+      "layer": "meso",
+      "queries": [
+        {"text": "头部品牌 合成行业 市场份额 2025 排名 集中度", "ordinal": 1, "query_id": "pq_fix_0002_01"},
+        {"text": "合成行业 价格带 规格 SKU 单位价格 对比", "ordinal": 2, "query_id": "pq_fix_0002_02"},
+        {"text": "头部品牌 经销商 代理政策 毛利 返利 2025", "ordinal": 3, "query_id": "pq_fix_0002_03"}
+      ],
+      "batch_id": "pb_0002",
+      "source_ordinal": 300
+    },
+    {
+      "index": 3,
+      "title": "微观层：产能、成本、终端动销与消费者",
+      "layer": "micro",
+      "queries": [
+        {"text": "合成行业 产能 代工厂 布局 成本 2025", "ordinal": 1, "query_id": "pq_fix_0003_01"},
+        {"text": "合成行业 终端动销 库存周转 陈列 2025", "ordinal": 2, "query_id": "pq_fix_0003_02"},
+        {"text": "合成行业 消费者 渗透率 复购率 人群画像", "ordinal": 3, "query_id": "pq_fix_0003_03"}
+      ],
+      "batch_id": "pb_0003",
+      "source_ordinal": 500
+    },
+    {
+      "index": 4,
+      "title": "交叉与参照：替代品挤压、原料成本、成熟市场对标",
+      "layer": "cross",
+      "queries": [
+        {"text": "合成行业 替代品 消费场景 重合 挤压 2025", "ordinal": 1, "query_id": "pq_fix_0004_01"},
+        {"text": "海外成熟市场 合成品类 份额 演化 对标", "ordinal": 2, "query_id": "pq_fix_0004_02"}
+      ],
+      "batch_id": "pb_0004",
+      "source_ordinal": 700
+    }
+  ],
+  "local_query_rounds": 2,
+  "gptr_iterations": null,
+  "levels": ["macro", "meso", "micro", "cross"],
+  "substudy_ids": ["ss_main_01"]
+}

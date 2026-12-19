@@ -227,6 +227,147 @@ class ResearchState:
         })
 
 
+# [Phase3 Step10] ============================================================
+# 三层超深度编排（shared/orchestration 内核）与桌面 engine 之间的薄端口适配层。
+# 内核不 import 桌面；这些适配器只把编排端口委托给既有 SearchManager
+# （deep_research / execute_search_batches）与 Phase2 SearchCallTracer。
+# 本区块全部为加法代码，不改变既有深度搜索主体的任何默认行为。
+# ============================================================================
+
+_ULTRA_RUNTIME_ONLY_CFG_KEYS = ("confirm_ultra_spend",)
+
+
+def _strip_runtime_only_cfg(cfg):  # [Phase3 F4]
+    """剔除仅本次进程有效的一次性花费确认键：不持久化进 task.json、resume 不回灌。"""
+    return {k: v for k, v in (cfg or {}).items()
+            if k not in _ULTRA_RUNTIME_ONLY_CFG_KEYS}
+
+
+def _phase3_write_ultra_json(path, payload):  # [Phase3 Step10]
+    """原子写 UTF-8 JSON（tmp + os.replace）；用于 guard 门决策/熔断/错误/合并信封留痕。"""
+    target = str(path)
+    directory = os.path.dirname(target)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp_target = target + ".tmp"
+    with open(tmp_target, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2, default=str)
+    os.replace(tmp_target, target)
+
+
+class _EngineGptrPort:  # [Phase3 Step10]
+    """GPTR 子研究端口：委托 ``SearchManager.deep_research``（Step7 ctx / Step9 身份 meta）。"""
+
+    def __init__(self, searcher):
+        self._searcher = searcher
+        self.collected_reports = []
+
+    async def submit(self, layer_run, ctx):
+        from shared.orchestration.runner import LayerGptrResult
+
+        query = str(getattr(layer_run, "gptr_query", "") or "")
+        identity = {
+            "task_id": (ctx or {}).get("task_id", ""),
+            "plan_id": (ctx or {}).get("plan_id", ""),
+            "ultra_plan_id": (ctx or {}).get("ultra_plan_id", ""),
+            "substudy_id": getattr(layer_run, "substudy_id", "") or "",
+            "layer": getattr(layer_run, "layer", "") or "",
+            "batch_id": (ctx or {}).get("batch_id", ""),
+            "call_site": "gptr_main",
+            "phase": "gptr_layer",
+        }
+        report = await self._searcher.deep_research(
+            query, query, _trace_ctx=identity
+        )
+        # Step9 身份 meta：离线 fake 直接挂 searcher.last_meta；生产 SearchManager
+        # 的 Step9 submit_with_meta meta 保存在其 gptr 适配器（searcher.gptr.last_meta）。
+        meta = getattr(self._searcher, "last_meta", None)
+        if not isinstance(meta, dict) or not meta:
+            adapter = getattr(self._searcher, "gptr", None)
+            meta = getattr(adapter, "last_meta", None) if adapter is not None else None
+        meta = meta or {}
+        if report:
+            self.collected_reports.append(report)
+        return LayerGptrResult(
+            report=report or "",
+            gptr_task_id=str(meta.get("gptr_task_id", "") or ""),
+            gptr_session_id=str(meta.get("gptr_session_id", "") or ""),
+            result_count=1 if report else 0,
+            bytes_count=len(report or ""),
+        )
+
+
+class _EngineLocalBatchPort:  # [Phase3 Step10]
+    """本地批次端口：委托旧的同步 ``SearchManager.execute_search_batches``。"""
+
+    def __init__(self, searcher):
+        self._searcher = searcher
+        self.collected_materials = []
+
+    async def run(self, batches, rounds, ctx):
+        # [Phase3 F2 修复] 为真实本地批次调用注入层身份（浅拷贝，不改 plan 源对象）。
+        identity = dict(ctx or {})
+        substudy_id = str(identity.get("substudy_id", "") or "")
+        layer = str(identity.get("layer", "") or "")
+        traced_batches = []
+        for batch in (batches or []):
+            if isinstance(batch, dict):
+                copied = dict(batch)
+                if not copied.get("substudy_id"):
+                    copied["substudy_id"] = substudy_id
+                if not copied.get("layer"):
+                    copied["layer"] = layer
+                if not copied.get("phase"):
+                    copied["phase"] = (
+                        "local_batch" if copied.get("substudy_id") else "")
+                traced_batches.append(copied)
+            else:
+                traced_batches.append(batch)
+        results = self._searcher.execute_search_batches(
+            traced_batches, max_iterations=int(rounds or 1)
+        )
+        results = list(results or [])
+        self.collected_materials.extend(results)
+        total_bytes = 0
+        for material in results:
+            total_bytes += len(str(getattr(material, "content", "") or ""))
+        return {"result_count": len(results), "bytes": total_bytes}
+
+
+class _EngineTraceSink:  # [Phase3 Step10]
+    """完整事件 sink：按冻结的 SearchCallRecord 字段白名单委托 Phase2 tracer，加法键过滤。"""
+
+    def __init__(self, tracer):
+        self._tracer = tracer
+
+    def record(self, event):
+        tracer = self._tracer
+        if tracer is None:
+            return
+        import dataclasses
+        from shared.observability.search_trace import SearchCallRecord
+
+        allowed = {f.name for f in dataclasses.fields(SearchCallRecord)}
+        payload = {
+            key: value for key, value in dict(event or {}).items() if key in allowed
+        }
+        tracer.record(**payload)
+
+
+class _DenyUltraGptrPort:  # [Phase3 Step10]
+    """花费未确认时的拒绝型 GPTR 端口：自身零网络/不持有客户端，任意 submit 即抛花费门。"""
+
+    def __init__(self, reason=(
+            "ultra-depth GPTR amplification spend not confirmed; "
+            "one-time explicit spend confirmation is required")):
+        self._reason = reason
+
+    async def submit(self, layer_run, ctx):
+        from shared.orchestration.failures import SpendGateBlocked
+
+        raise SpendGateBlocked(self._reason)
+
+
 class FusionResearchBot:
     # 兼容绕过 __init__ 的测试/恢复替身；正常实例由构造参数显式覆盖。
     delivery_required = False
@@ -261,14 +402,24 @@ class FusionResearchBot:
         resolved_budget = self._resolve_search_budget(
             cfg, self.route_config, search_budget, search_budget_explicit)
         self.state = ResearchState(search_budget=resolved_budget)
+        # [Phase2] Stage B：搜索调用追溯器必须先于 SearchManager 构造并注入；
+        # 纯内存、无 IO/网络。构造异常时降级为 None，SearchManager 对 None 全 no-op。
+        try:
+            from shared.observability.search_trace import SearchCallTracer
+            self._search_tracer = SearchCallTracer()
+        except Exception:  # 追溯旁路永不阻断 engine 初始化
+            logger.warning("[搜索调用追溯] tracer 初始化失败，降级为不追踪", exc_info=True)
+            self._search_tracer = None
         self.searcher = SearchManager(
             cfg, self.llm, cost_callback=cost_callback, route=route, budget=self.state,
             on_reserve=self._on_search_reserved,
+            tracer=self._search_tracer,  # [Phase2]
         )
 
         self._task_id = ""
         # 任务状态持久化：核心阶段失败可恢复，不静默降级
         self._state_store: Optional[TaskStateStore] = None
+        self.decomposition_plan = None  # [Phase2] Stage A 旁路结构化分解计划（缺省 None，独立测试/未跑 plan 阶段也有属性）
         self._material_assessment: Dict = {}
         self._stage_retries = int(cfg.get("stage_retries", 2))
 
@@ -998,7 +1149,11 @@ class FusionResearchBot:
 
             # 轻量搜索（不用GPTR，快速获取）
             logger.info(f"[实体清单] 预处理搜索: {search_query}")
-            results = self.searcher.multi_search([search_query], max_results=5, workers=2, aggressive=False)
+            results = self.searcher.multi_search(
+                [search_query], max_results=5, workers=2, aggressive=False,
+                _trace_ctx={"call_site": "entity_prefetch",
+                            "phase": "entity_prefetch"},  # [Phase3 Step7] C3
+            )
             if not results:
                 return ""
 
@@ -1160,6 +1315,60 @@ class FusionResearchBot:
         self.plan_directions, self.plan_core_questions = _extract_plan_key_info(self.plan_text)
         logger.info(f"[Plan提取] 方向数:{len(self.plan_directions)}, 追问数:{len(self.plan_core_questions)}")
 
+        self._record_decomposition_plan()  # [Phase2] 旁路结构化解析+artifact，失败不影响主流程
+
+    def _record_decomposition_plan(self):  # [Phase2]
+        """Phase 2 Stage A：把 plan_text 旁路解析为 DecompositionPlan 并写独立 artifact。
+
+        不修改 self.search_batches（执行链仍用旧解析器 _parse_search_batches +
+        _limit_search_batches 的宏/中/微兜底），也不向 pipeline.json 字典加键。
+        任何异常都被吞掉并记录警告，旁路功能永不阻断计划生成。
+
+        [P3-4 评审修复] 「解析+内存赋值+bind_plan」与「save_artifact 落盘」拆为
+        两个独立 try：落盘失败只 warning，不得把已成功解析的
+        ``self.decomposition_plan`` 置 None（内存结果仍可供本进程后续使用）。
+        """
+        try:
+            from shared.planning import parse_decomposition_plan
+            plan = parse_decomposition_plan(
+                self.plan_text or "",
+                task_id=getattr(self, "_task_id", "") or "",
+            )
+            self.decomposition_plan = plan
+            # [Phase2] Stage B：plan_id 外键绑定到搜索追溯器（仅影响后续新记录）。
+            # getattr 防御：Stage A 测试 23/24 以 object.__new__ 构造 bot、未跑
+            # __init__，不存在 _search_tracer；此时跳过绑定，绝不拖垮本旁路方法。
+            _plan_tracer = getattr(self, "_search_tracer", None)
+            if _plan_tracer is not None:
+                _plan_tracer.bind_plan(getattr(plan, "plan_id", "") or "")
+        except Exception as e:  # 解析/赋值/绑定失败：内存 plan 不可用，置 None 后结束
+            self.decomposition_plan = None
+            logger.warning(f"[分解计划] 旁路解析失败(不影响主流程): {e}")
+            return
+
+        # [P3-4] 落盘隔离段：磁盘/artifact 失败不影响已解析并保留在内存中的 plan。
+        try:
+            store = getattr(self, "_state_store", None)
+            if store is not None:
+                store.save_artifact("decomposition_plan", plan.to_dict())
+        except Exception as e:
+            logger.warning(f"[分解计划] artifact 落盘失败(内存计划已保留，不影响主流程): {e}")
+
+    def _identity_view_for_batches(self, batches, plan=None):
+        """[Phase3 Step5] 构造带 pb_/layer 加法身份键的执行批视图（计划 §3.6）。
+
+        映射纯函数在 ``shared.planning.qmap``；本方法只做 engine 侧薄装配：
+        plan 缺省（``self.decomposition_plan`` 为 None 或属性不存在）时原样返回
+        传入 list（默认路径零行为变化，连浅拷贝都不做）；有 plan 时返回浅拷贝
+        视图，**不**修改 ``self.search_batches`` 的 queries/顺序/数量。映射
+        ambiguous 的批不注入有效 batch_id（qmap 给空串），严禁按 0/1 基 index
+        猜 pb_。substudy_id 的三层注入在 Step 8/10 接线，本期普通路径不加。
+        """
+        from shared.planning.qmap import build_identity_batch_view
+        if plan is None:
+            plan = getattr(self, "decomposition_plan", None)
+        return build_identity_batch_view(batches, plan=plan)
+
     def _load_user_strategy(self) -> str:
         """读取最近一次用户在报告反馈中确认的策略。"""
         try:
@@ -1268,7 +1477,345 @@ class FusionResearchBot:
         except Exception as e:
             logger.warning(f"[搜索预审] 失败(非致命): {e}")
 
+    # [Phase3 Step10] ========================================================
+    # 三层超深度唯一前置 guard。返回 None=门未开/被熔断/装配异常 -> 回退下方既有
+    # depth_search 主体；返回 OrchestratorResult=三层编排已接管 -> 切口直接 return。
+    # 任何异常都被捕获并脱敏留痕后回退，绝不阻断旧深度路径（防御不阻断）。
+    # ========================================================================
+    async def _maybe_run_ultra_depth(self):
+        cfg = getattr(self, "cfg", None) or {}
+        mode = str(cfg.get("ultra_depth_mode", "off") or "off").strip().lower()
+        # 硬门：off/缺省/非法模式必须在创建任何目录之前返回（默认零行为变化）。
+        if mode not in ("auto", "on"):
+            return None
+
+        artifact_dir = getattr(self, "_ultra_artifact_dir", None)
+        if not artifact_dir:
+            # 生产默认：任务输出目录下 artifacts/ultra_depth；离线测试经
+            # bot._ultra_artifact_dir 注入 tmp 路径（直接作为 store root，不再加层）。
+            artifact_dir = os.path.join(
+                str(cfg.get("output_dir", ".") or "."), "artifacts", "ultra_depth"
+            )
+        artifact_dir = str(artifact_dir)
+
+        try:
+            os.makedirs(artifact_dir, exist_ok=True)
+
+            from shared.orchestration.gate import evaluate_ultra_gate
+
+            threshold = int(cfg.get("ultra_min_pages", 40) or 40)
+            decision = evaluate_ultra_gate(
+                mode=mode,
+                target_pages=cfg.get("max_pages"),
+                threshold=threshold,
+                source_pages="config_max_pages",
+            )
+
+            # 软门关闭（auto 低页数/页数未知）：只写门决策快照；绝不实例化 store
+            # （其构造会创建 layer_runs/ 目录），随后回退旧主体。
+            if not decision.enabled:
+                _phase3_write_ultra_json(
+                    os.path.join(artifact_dir, "ultra_depth_plan.json"),
+                    {"gate": decision.to_dict()},
+                )
+                return None
+
+            # 延迟引用 planner 模块（而非顶部 from-import 函数）：保证测试
+            # monkeypatch.setattr("shared.orchestration.planner.compile_ultra_plan")
+            # 在调用时解析到被替换的属性。
+            from shared.orchestration import planner as _ultra_planner
+            from shared.orchestration.runner import ResearchOrchestrator
+            from shared.orchestration.store import JsonlLayerStore
+            from shared.observability.search_trace import scrub_secret_text
+
+            decomp = (
+                getattr(self, "_ultra_decomp_plan", None)
+                or getattr(self, "decomposition_plan", None)
+            )
+            if decomp is None:
+                decomp = self._build_ultra_decomp_from_batches(cfg)
+
+            task_id = str(
+                getattr(decomp, "task_id", "") or cfg.get("task_id", "") or "desktop_task"
+            )
+            plan_id = str(
+                getattr(decomp, "plan_id", "") or cfg.get("plan_id", "") or "plan_ultra_depth"
+            )
+
+            template = str(
+                cfg.get("ultra_template", "pano_three_layer") or "pano_three_layer"
+            ).strip()
+            # 允许 CLI/配置使用 pano 简称；未知值安全回落标准三值。
+            template = {"pano": "pano_three_layer", "ent": "ent_breadth"}.get(
+                template, template
+            )
+            if template not in ("pano_three_layer", "ent_breadth", "hybrid"):
+                template = "pano_three_layer"
+            # [Phase5 行业搜索接线] ent_breadth（逐企业广度）仅在提供实体清单
+            # （cfg["ultra_entities"]）时生产启用；hybrid 仍显式未启用；零实体
+            # ent 留痕并回退旧 depth_search 主体，绝不静默空层接管（F6 保留）。
+            ent_entities = []
+            raw_entities = cfg.get("ultra_entities")
+            if isinstance(raw_entities, (list, tuple)):
+                ent_entities = [
+                    str(e).strip() for e in raw_entities if str(e).strip()]
+            if template == "hybrid" or (
+                    template == "ent_breadth" and not ent_entities):
+                _phase3_write_ultra_json(
+                    os.path.join(
+                        artifact_dir, "ultra_template_not_enabled_fallback.json"),
+                    {
+                        "event": "ultra_template_not_enabled_fallback",
+                        "template": template,
+                        "reason": "template_not_enabled_in_production",
+                        "detail": (
+                            "hybrid_not_enabled" if template == "hybrid"
+                            else "ent_template_requires_entities"),
+                    },
+                )
+                return None
+
+            granularity = str(
+                cfg.get("ultra_gptr_granularity", "layer") or "layer"
+            ).strip()
+            if granularity not in ("layer", "batch", "none"):
+                granularity = "layer"
+
+            resume = str(
+                cfg.get("ultra_resume", "skip_completed") or "skip_completed"
+            ).strip()
+            if resume not in ("skip_completed", "rerun_failed", "fresh"):
+                resume = "skip_completed"
+
+            plan = _ultra_planner.compile_ultra_plan(
+                decomp,
+                task_id=task_id,
+                plan_id=plan_id,
+                template=template,
+                granularity=granularity,
+                local_query_rounds=int(cfg.get("ultra_local_rounds", 2) or 2),
+                # [Phase3 F3 修复] G3-ITER 未批准：缺省恒 None（不下发 max_iterations）。
+                gptr_iterations=cfg.get("ultra_gptr_iterations"),
+                gate=decision,
+                resume_strategy=resume,
+                # [Phase5] 行业搜索逐企业广度：仅 ent_breadth 传入实体清单与行业词。
+                entities=ent_entities if template == "ent_breadth" else None,
+                industry=str(cfg.get("ultra_industry", "") or ""),
+            )
+
+            store = JsonlLayerStore(
+                artifact_dir, task_id=plan.task_id, plan_id=plan.plan_id
+            )
+
+            override = getattr(self, "_ultra_ports_override", None) or {}
+            spend_confirmed = bool(
+                getattr(self, "_ultra_spend_confirmed", False)
+                or cfg.get("confirm_ultra_spend", False)
+            )
+            gptr_port = override.get("gptr_port")
+            if gptr_port is None:
+                # 花费未显式确认时装配零网络 deny 端口（默认安全：不产生放大花费）。
+                gptr_port = (
+                    _EngineGptrPort(self.searcher)
+                    if spend_confirmed
+                    else _DenyUltraGptrPort()
+                )
+            local_port = override.get("local_port") or _EngineLocalBatchPort(self.searcher)
+            sink = override.get("sink") or _EngineTraceSink(
+                getattr(self, "_search_tracer", None)
+            )
+
+            orchestrator = ResearchOrchestrator(
+                gptr_port=gptr_port,
+                local_port=local_port,
+                sink=sink,
+                tracer=getattr(self, "_search_tracer", None),
+                store=store,
+                spend_guard=None,
+                fail_policy=str(
+                    cfg.get("ultra_fail_policy", "continue_isolated")
+                    or "continue_isolated"
+                ),
+                resume_strategy=resume,
+                max_gptr_runs=cfg.get("ultra_max_gptr_runs"),
+                max_local_calls=cfg.get("ultra_max_local_calls"),
+                # 生产显式连续两层失败即熔断（不使用 runner 的 None 默认）。
+                max_consecutive_layer_failures=2,
+                cancel_token=None,
+                is_cancelled=None,
+            )
+            result = await orchestrator.run_all(plan)
+            # append_event 默认缓冲 25 条才落盘；三层事件不足阈值，合并前必须显式 flush。
+            store.flush()
+            self._ultra_last_result = result
+
+            # 花费门熔断：runner 已把 deny 端口的 SpendGateBlocked 封装进
+            # result.spend_blocked（run_all 不逸出）。脱敏留痕后回退旧主体。
+            if getattr(result, "spend_blocked", False):
+                reason = scrub_secret_text(
+                    str(getattr(result, "spend_reason", "") or "SpendGateBlocked")
+                )
+                _phase3_write_ultra_json(
+                    os.path.join(artifact_dir, "ultra_spend_blocked_fallback.json"),
+                    {
+                        "event": "ultra_spend_blocked_fallback",
+                        "error_type": "SpendGateBlocked",
+                        "reason": reason,
+                        "gate": decision.to_dict(),
+                    },
+                )
+                return None
+
+            # 全部层零完成且非花费阻断（gate_blocked/全失败/熔断）：留痕回退。
+            if (
+                getattr(result, "status", "") not in ("completed", "partial_success")
+                and int(getattr(result, "completed_count", 0) or 0) == 0
+            ):
+                _phase3_write_ultra_json(
+                    os.path.join(artifact_dir, "ultra_run_failed_fallback.json"),
+                    {
+                        "event": "ultra_run_failed_fallback",
+                        "status": getattr(result, "status", "failed"),
+                        "halt_reason": getattr(result, "halt_reason", ""),
+                        "gate": decision.to_dict(),
+                    },
+                )
+                return None
+
+            # 接管成功（含部分成功）：把三层产物回填到既有桌面下游契约。
+            self._adopt_ultra_result(plan, store, artifact_dir, gptr_port, local_port)
+            return result
+
+        except Exception as exc:  # noqa: BLE001 - 防御不阻断：留痕并回退旧主体
+            try:
+                os.makedirs(artifact_dir, exist_ok=True)
+                from shared.observability.search_trace import scrub_secret_text
+
+                _phase3_write_ultra_json(
+                    os.path.join(artifact_dir, "ultra_init_error.json"),
+                    {
+                        "event": "ultra_init_error",
+                        "error_type": type(exc).__name__,
+                        "message": scrub_secret_text(str(exc)),
+                    },
+                )
+            except Exception:
+                logger.warning("[Phase3 Step10] ultra init-error marker write failed")
+            logger.warning(
+                "[Phase3 Step10] 三层超深度 guard 异常，回退旧深度路径: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return None
+
+    def _build_ultra_decomp_from_batches(self, cfg):  # [Phase3 Step10]
+        """无显式注入 decomp 时，把旧 ``self.search_batches``（dict 批）确定性
+        合成为 Phase2 DecompositionPlan，供 compile_ultra_plan 编译为可执行三层计划。"""
+        from shared.planning.model import DecompositionPlan, PlanBatch, PlanQuery
+
+        batches = []
+        layer_cycle = ("macro", "meso", "micro")
+        for index, raw in enumerate(getattr(self, "search_batches", None) or []):
+            if not isinstance(raw, dict):
+                continue
+            queries = []
+            for ordinal, text in enumerate(raw.get("queries") or [], start=1):
+                text = str(text or "").strip()
+                if text:
+                    queries.append(PlanQuery(text=text, ordinal=ordinal))
+            if not queries:
+                continue
+
+            description = str(
+                raw.get("description") or raw.get("title") or ""
+            ).strip()
+            layer = str(raw.get("layer") or "").strip().lower()
+            if layer not in ("macro", "meso", "micro"):
+                if "微" in description or "竞品" in description:
+                    layer = "micro"
+                elif "中" in description or "产业链" in description:
+                    layer = "meso"
+                else:
+                    layer = layer_cycle[index % len(layer_cycle)]
+
+            batches.append(
+                PlanBatch(
+                    index=len(batches) + 1,
+                    title=description or f"搜索批次{index + 1}",
+                    layer=layer,
+                    queries=queries,
+                    batch_id=str(raw.get("batch_id") or f"pb_{len(batches) + 1:04d}"),
+                )
+            )
+
+        task_id = str(cfg.get("task_id", "") or "desktop_ultra_task")
+        return DecompositionPlan(
+            plan_id=f"plan_{task_id}",
+            task_id=task_id,
+            batches=batches,
+            local_query_rounds=int(cfg.get("ultra_local_rounds", 2) or 2),
+            # [Phase3 F3 修复] G3-ITER 未批准：缺省恒 None（不下发 max_iterations）。
+            gptr_iterations=cfg.get("ultra_gptr_iterations"),
+            substudy_ids=["ss_main_ultra"],
+        )
+
+    def _adopt_ultra_result(  # [Phase3 Step10]
+        self, plan, store, artifact_dir, gptr_port, local_port
+    ):
+        """把三层编排产物回填到既有 depth_search 下游：原始报告/素材池/状态/合并追溯。"""
+        # 1) 三层 GPTR 报告合并落盘到既有 L1 原始报告路径（等价旧主体 L1_raw_report.md）。
+        reports = [
+            str(report)
+            for report in (getattr(gptr_port, "collected_reports", None) or [])
+            if str(report or "").strip()
+        ]
+        if reports:
+            raw_path = os.path.join(
+                str(self.cfg.get("output_dir", ".") or "."),
+                "后台调试",
+                "L1_raw_report.md",
+            )
+            os.makedirs(os.path.dirname(raw_path), exist_ok=True)
+            with open(raw_path, "w", encoding="utf-8") as fh:
+                fh.write("\n\n".join(reports))
+            self.raw_report_path = raw_path
+
+        # 2) 本地批次素材经既有去重/锁/快照入口入池（兼容 SearchResult/dict）。
+        materials = list(getattr(local_port, "collected_materials", None) or [])
+        if materials:
+            self._append_materials(materials)
+
+        # 3) 接管成功：复位搜索失败标志（各层失败已由编排内核隔离）。
+        try:
+            self.state.search_failure = False
+        except Exception:
+            pass
+
+        # 4) 合并层 JSONL 事件为 Phase2 兼容 search_calls 信封并落 artifacts。
+        merged = store.merge_search_calls(
+            ultra_plan_id=getattr(plan, "ultra_plan_id", None),
+            layer_runs=[lr.to_dict() for lr in getattr(plan, "layers", []) or []],
+            batch_mapping=getattr(plan, "batch_mapping", None),
+        )
+        envelope = getattr(merged, "envelope", None)
+        if envelope is None and isinstance(merged, tuple):
+            envelope = merged[0]
+        if isinstance(envelope, dict):
+            _phase3_write_ultra_json(
+                os.path.join(artifact_dir, "search_calls.json"), envelope
+            )
+
+        # 5) 既有 Phase2 tracer flush（无 _state_store/_search_tracer 时为 no-op）。
+        try:
+            self._flush_search_tracer()
+        except Exception:
+            pass
+
     async def depth_search(self):
+        # [Phase3 Step10] 三层超深度唯一前置 guard：接管（返回非 None）即跳过整个
+        # 旧深度主体；未启用/门关闭/花费未确认/装配异常均返回 None 继续执行旧路径。
+        if await self._maybe_run_ultra_depth() is not None:
+            return
         logger.info("[L1 全景扫描] 启动 GPT Researcher + 批次搜索 + STORM辩论...")
         time_anchored = self.refined_task + f"\n【时间锚定：{current_year_anchor()}】"
 
@@ -1379,7 +1926,11 @@ class FusionResearchBot:
                     f"[批次搜索] 准备执行{batch_count}个搜索批次，"
                     f"按实际查询预留预算(剩{self.state.search_budget})..."
                 )
-                batch_results = self.searcher.execute_search_batches(self.search_batches, max_iterations=int(self.cfg.get("max_iterations", 2)))
+                # [Phase3 Step5] 执行批经身份化视图传入：无 decomposition_plan
+                # 时视图原样返回 self.search_batches（同一对象，零变化）；有 plan
+                # 时仅浅拷贝并加法 batch_id/layer 键，queries/顺序/数量不变。
+                identity_batches = self._identity_view_for_batches(self.search_batches)
+                batch_results = self.searcher.execute_search_batches(identity_batches, max_iterations=int(self.cfg.get("max_iterations", 2)))
             if batch_results:
                 logger.info(f"[批次搜索] 补充 {len(batch_results)} 条素材")
                 self._append_materials(batch_results)
@@ -1424,7 +1975,10 @@ class FusionResearchBot:
             if not qs:
                 logger.warning("[STORM辩论] 搜索预算不足，跳过")
             else:
-                storm_results = self.searcher.multi_search(qs, max_results=2, workers=4, aggressive=True)
+                storm_results = self.searcher.multi_search(
+                    qs, max_results=2, workers=4, aggressive=True,
+                    _trace_ctx={"call_site": "storm", "phase": "storm"},  # [Phase3 Step7] C9
+                )
                 if storm_results:
                     logger.info(
                         f"[STORM辩论] 执行{len(qs)}条查询，补充{len(storm_results)}条素材"
@@ -1462,15 +2016,29 @@ class FusionResearchBot:
                     or getattr(self.searcher, "_reserve_external_search", None))
                 try:
                     signature = inspect.signature(deep_scrape_results)
-                    accepts_reserve = (
-                        "reserve_search" in signature.parameters
-                        or any(p.kind == inspect.Parameter.VAR_KEYWORD
-                               for p in signature.parameters.values()))
+                    params = signature.parameters
+                    accepts_kwargs = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in params.values())
+                    accepts_reserve = "reserve_search" in params or accepts_kwargs
+                    accepts_trace_sink = "trace_sink" in params or accepts_kwargs
                 except (TypeError, ValueError):
                     accepts_reserve = True
+                    accepts_trace_sink = True
+                # [Phase3 F5 修复] 深爬外部搜索桥接主 tracer（字段过滤适配器；
+                # tracer 缺失时保持 None，默认行为零变化）。
+                deep_scrape_tracer = getattr(self, "_search_tracer", None)
+                deep_scrape_sink = (
+                    _EngineTraceSink(deep_scrape_tracer).record
+                    if deep_scrape_tracer is not None else None)
+                call_kwargs = {}
                 if accepts_reserve:
+                    call_kwargs["reserve_search"] = reserve_search
+                if accepts_trace_sink and deep_scrape_sink is not None:
+                    call_kwargs["trace_sink"] = deep_scrape_sink
+                if call_kwargs:
                     scraped = deep_scrape_results(
-                        scrape_input, self.cfg, reserve_search=reserve_search)
+                        scrape_input, self.cfg, **call_kwargs)
                 else:
                     # search agent 接口尚未合入时保留旧深挖行为。
                     scraped = deep_scrape_results(scrape_input, self.cfg)
@@ -1686,7 +2254,8 @@ class FusionResearchBot:
         self.plan_coverage = coverage
         return coverage
 
-    def _search_within_budget(self, queries, max_results=3, workers=3, limit=5):
+    def _search_within_budget(self, queries, max_results=3, workers=3, limit=5,
+                              _trace_ctx=None):  # [Phase3 Step7] 加法阶段 ctx
         """按单次上限截断候选；实际可发数量由 SearchManager 原子预留决定。"""
         candidates = [q for q in queries if isinstance(q, str) and q.strip()]
         # 这里只做候选裁剪和旧接口兼容；并发下的最终额度由 SearchManager 原子预留。
@@ -1694,7 +2263,17 @@ class FusionResearchBot:
         if not qs:
             logger.warning("[搜索] 查询为空，跳过本轮查询")
             return [], []
-        results = self.searcher.multi_search(qs, max_results=max_results, workers=workers)
+        # [Phase3 Step10 ruling step10_legacy_compat_ruling.md A1] 仅追溯上下文激活时
+        # 才注入 _trace_ctx；None 分支与 HEAD 调用形态逐字等价（不出现该键），兼容严格签名旧 searcher。
+        if _trace_ctx is None:
+            results = self.searcher.multi_search(
+                qs, max_results=max_results, workers=workers,
+            )
+        else:
+            results = self.searcher.multi_search(
+                qs, max_results=max_results, workers=workers,
+                _trace_ctx=_trace_ctx,  # [Phase3 Step7] 透传调用点 phase/call_site
+            )
         logger.info(f"[搜索] 提交{len(qs)}条候选查询，命中{len(results or [])}条")
         return results or [], qs
 
@@ -1751,7 +2330,10 @@ class FusionResearchBot:
                 return
 
         supplement_results, executed_queries = self._search_within_budget(
-            gap_queries, max_results=3, workers=3, limit=5)
+            gap_queries, max_results=3, workers=3, limit=5,
+            _trace_ctx={"call_site": "plan_gap_supplement",
+                        "phase": "plan_gap_supplement"},  # [Phase3 Step7] C4
+        )
         supplement_results = [
             m for m in (supplement_results or [])
             if self._material_relevant(m, self.refined_task)
@@ -3037,7 +3619,11 @@ class FusionResearchBot:
                     logger.info(f"[EXPAND] 第{idx+1}章素材不足({len(tm)}<{expand_threshold})，触发定向补搜...")
                     try:
                         gap_query = f"{ch['title']} {' '.join(ch.get('points', []))} 最新数据 案例"
-                        supplement = self.searcher.multi_search([gap_query], max_results=5, workers=3)
+                        supplement = self.searcher.multi_search(
+                            [gap_query], max_results=5, workers=3,
+                            _trace_ctx={"call_site": "chapter_expand",
+                                        "phase": "chapter_expand"},  # [Phase3 Step7] C5
+                        )
                         supplement = [
                             m for m in (supplement or [])
                             if self._material_relevant(m, self.refined_task)
@@ -3069,7 +3655,11 @@ class FusionResearchBot:
                         continue
                     logger.info(f"[EXPAND] 原查询无结果，改用替代查询: {alt_query}")
                     try:
-                        supplement = self.searcher.multi_search([alt_query], max_results=5, workers=3)
+                        supplement = self.searcher.multi_search(
+                            [alt_query], max_results=5, workers=3,
+                            _trace_ctx={"call_site": "chapter_expand",
+                                        "phase": "chapter_expand"},  # [Phase3 Step7] C5
+                        )
                     except Exception as e:
                         empty_attempts += 1
                         logger.warning(f"[EXPAND] 替代查询失败: {e}")
@@ -3233,7 +3823,11 @@ class FusionResearchBot:
                     for alt_query in self._rewrite_chapter_queries(ch, max_queries=2):
                         if not self.state.has_budget():
                             break
-                        got = self.searcher.multi_search([alt_query], max_results=5, workers=3) or []
+                        got = self.searcher.multi_search(
+                            [alt_query], max_results=5, workers=3,
+                            _trace_ctx={"call_site": "chapter_rewrite",
+                                        "phase": "chapter_rewrite"},  # [Phase3 Step7] C5
+                        ) or []
                         got = [
                             m for m in got
                             if self._material_relevant(m, self.refined_task)
@@ -3367,7 +3961,9 @@ class FusionResearchBot:
             return chapter_md
 
         new_mats, executed_queries = self._search_within_budget(
-            queries, max_results=3, workers=3)
+            queries, max_results=3, workers=3,
+            _trace_ctx={"call_site": "denoise", "phase": "denoise"},  # [Phase3 Step7] C7
+        )
         if not executed_queries:
             logger.warning(f"[定向补搜] 预算不足，跳过（剩余{self.state.search_budget}）")
             return chapter_md
@@ -4176,7 +4772,11 @@ class FusionResearchBot:
 
         extra_mats = []
         if extra_queries:
-            extra_mats, executed_queries = self._search_within_budget(extra_queries, max_results=2, workers=3)
+            extra_mats, executed_queries = self._search_within_budget(
+                extra_queries, max_results=2, workers=3,
+                _trace_ctx={"call_site": "chapter_rewrite",
+                            "phase": "chapter_rewrite"},  # [Phase3 Step7] C5
+            )
             extra_mats = [
                 m for m in (extra_mats or [])
                 if self._material_relevant(m, self.refined_task)
@@ -4770,7 +5370,11 @@ class FusionResearchBot:
                 if self.state.search_budget <= 0:
                     break
                 try:
-                    results = self.searcher.multi_search([query], max_results=per_gap, workers=2)
+                    results = self.searcher.multi_search(
+                        [query], max_results=per_gap, workers=2,
+                        _trace_ctx={"call_site": "final_gap",
+                                    "phase": "final_gap"},  # [Phase3 Step7] C6
+                    )
                     results = [
                         m for m in (results or [])
                         if self._material_relevant(m, self.refined_task)
@@ -4933,7 +5537,11 @@ class FusionResearchBot:
                 return False
 
             logger.info(f"[补搜] 第{chapter_idx+1}章 尝试: {keyword}")
-            results = self.searcher.multi_search([keyword], max_results=5, workers=3)
+            results = self.searcher.multi_search(
+                [keyword], max_results=5, workers=3,
+                _trace_ctx={"call_site": "manual_supplement",
+                            "phase": "manual_supplement"},  # [Phase3 Step7] 手动补搜
+            )
             results = [
                 m for m in (results or [])
                 if self._material_relevant(m, self.refined_task)
@@ -6735,6 +7343,25 @@ class FusionResearchBot:
             "report_claim_count": getattr(self, "_report_claim_count", 0),
             "outline_hash": self._outline_version(),
         })
+        # [Phase2] Stage B：pipeline 快照后累计落盘全部搜索调用记录；失败不影响快照。
+        self._flush_search_tracer()
+
+    def _flush_search_tracer(self):  # [Phase2]
+        """Phase 2 Stage B：把 tracer 累计的搜索调用记录原子写为
+        artifacts/search_calls.json（TaskStateStore.save_artifact）。
+
+        纯内存序列化 + 既有原子写；无 store/tracer（独立 engine 测试/未进入
+        run()）时直接返回；任何异常仅告警，绝不影响 pipeline 快照与主流程。
+        每次快照都以当前累计记录全量覆盖写（record_count 单调增长）。
+        """
+        try:
+            store = getattr(self, "_state_store", None)
+            tracer = getattr(self, "_search_tracer", None)
+            if store is None or tracer is None:
+                return
+            store.save_artifact("search_calls", tracer.to_dict())
+        except Exception as e:
+            logger.warning(f"[搜索调用追溯] search_calls 落盘失败(不影响主流程): {e}")
 
     def _save_materials(self):
         if not getattr(self, "_state_store", None):
@@ -6951,7 +7578,8 @@ class FusionResearchBot:
                 self.memory.clear()
                 self.memory.add_fast(self.all_materials)
 
-        saved_cfg = store.data.get("config") or {}
+        # [Phase3 F4 修复] 一次性花费确认不得经 resume 跨进程复活。
+        saved_cfg = _strip_runtime_only_cfg(store.data.get("config") or {})
         if saved_cfg:
             self.cfg.update(saved_cfg)
         logger.info(
@@ -7617,8 +8245,26 @@ class FusionResearchBot:
         output_dir = self.cfg.get("output_dir") or os.path.join(os.getcwd(), "output")
 
         self._state_store = TaskStateStore(
-            output_dir, effective_id, task_text=task, config=self.cfg
+            output_dir, effective_id, task_text=task,
+            config=_strip_runtime_only_cfg(self.cfg),
         )
+        # [Phase2] Stage B：任务 id 绑定到搜索追溯器（仅影响后续新记录，不回填）。
+        _search_tracer = getattr(self, "_search_tracer", None)
+        if _search_tracer is not None:
+            try:
+                # [P1-1 评审修复] resume 跨进程防覆盖：bind 之前先读取并按 call_id
+                # 合并磁盘旧 search_calls 信封。否则空 tracer 会在首次
+                # _snapshot_pipeline -> _flush_search_tracer 整文件覆盖历史记录。
+                # seed 为对坏信封安全 no-op 的纯内存合并；旧记录保留原 task_id，
+                # 随后 bind_task(effective_id) 只影响本进程新增记录（语义不变）。
+                _saved_search_calls = None
+                if self._state_store is not None:
+                    _saved_search_calls = self._state_store.load_artifact("search_calls")
+                if _saved_search_calls is not None:
+                    _search_tracer.seed_from_dict(_saved_search_calls)
+                _search_tracer.bind_task(effective_id)
+            except Exception:
+                logger.debug("[搜索调用追溯] resume seed/bind_task 失败(不影响主流程)", exc_info=True)
 
         # 声明账本/门禁必须在 completed/output-failed 的提前返回前就绪，
         # 否则重新编译时来源附录为空，GUI 也拿不到已恢复的声明状态。

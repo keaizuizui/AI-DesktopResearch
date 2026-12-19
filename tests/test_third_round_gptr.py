@@ -302,6 +302,86 @@ def test_worker_does_not_replace_search_key_with_task_llm_key(monkeypatch):
     assert captured["search"] == "global-search"
 
 
+def test_worker_maps_bocha_task_key_to_bocha_env_and_restores(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "global-deepseek")
+    monkeypatch.setenv("BOCHA_API_KEY", "global-bocha")
+    monkeypatch.setattr(config.search, "deepseek_api_key", "global-deepseek")
+    monkeypatch.setattr(config.service, "min_report_chars", 1)
+
+    captured = {}
+
+    class FakeBochaResearcher:
+        def __init__(self, query, **kwargs):
+            pass
+
+        async def conduct_research(self):
+            captured["bocha"] = os.environ.get("BOCHA_API_KEY")
+            captured["deepseek"] = os.environ.get("DEEPSEEK_API_KEY")
+            captured["retriever"] = os.environ.get("RETRIEVER")
+            captured["search_provider"] = os.environ.get("SEARCH_PROVIDER")
+            return "报告" * 100
+
+    fake_module = types.ModuleType("gpt_researcher")
+    fake_module.GPTResearcher = FakeBochaResearcher
+    monkeypatch.setitem(sys.modules, "gpt_researcher", fake_module)
+
+    task = ResearchTask(
+        task_id="bocha-key-map",
+        query="q",
+        config={"search_provider": "bocha", "search_api_key": "task-bocha"},
+        timeout=5,
+    )
+
+    asyncio.run(GPTRWorker().execute(task))
+
+    assert captured == {
+        "bocha": "task-bocha",
+        "deepseek": "global-deepseek",
+        "retriever": "bocha",
+        "search_provider": "bocha",
+    }
+    assert os.environ["BOCHA_API_KEY"] == "global-bocha"
+    assert os.environ["DEEPSEEK_API_KEY"] == "global-deepseek"
+
+
+def test_worker_unknown_provider_does_not_cross_map_key(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "global-deepseek")
+    monkeypatch.setenv("BOCHA_API_KEY", "global-bocha")
+    monkeypatch.setattr(config.search, "deepseek_api_key", "global-deepseek")
+    monkeypatch.setattr(config.service, "min_report_chars", 1)
+
+    captured = {}
+
+    class FakeUnknownProviderResearcher:
+        def __init__(self, query, **kwargs):
+            pass
+
+        async def conduct_research(self):
+            captured["deepseek"] = os.environ.get("DEEPSEEK_API_KEY")
+            captured["bocha"] = os.environ.get("BOCHA_API_KEY")
+            captured["retriever"] = os.environ.get("RETRIEVER")
+            return "报告" * 100
+
+    fake_module = types.ModuleType("gpt_researcher")
+    fake_module.GPTResearcher = FakeUnknownProviderResearcher
+    monkeypatch.setitem(sys.modules, "gpt_researcher", fake_module)
+
+    task = ResearchTask(
+        task_id="unknown-provider-no-cross-map",
+        query="q",
+        config={"search_provider": "future-x", "search_api_key": "task-x"},
+        timeout=5,
+    )
+
+    asyncio.run(GPTRWorker().execute(task))
+
+    assert captured["deepseek"] == "global-deepseek"
+    assert captured["bocha"] == "global-bocha"
+    assert captured["retriever"] == "future-x"
+    assert os.environ["DEEPSEEK_API_KEY"] == "global-deepseek"
+    assert os.environ["BOCHA_API_KEY"] == "global-bocha"
+
+
 def test_reload_rebuilds_from_startup_snapshot(monkeypatch, tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text(

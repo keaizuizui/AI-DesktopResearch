@@ -40,6 +40,7 @@ except ImportError:
 # 多路线调度
 from shared.billing import RouteDispatcher
 from shared.search.models import CLAIM_NATURES, CLAIM_UNKNOWN
+from shared.search.providers import ProviderNotFoundError
 
 
 def _get_tier_from_url(url: str) -> str:
@@ -54,19 +55,18 @@ class BaseSearchAdapter:
         raise NotImplementedError
 
 
-class DeepSeekAdapter(BaseSearchAdapter):
-    """
-    DeepSeek 官方搜索适配器（委托到 shared.search.adapters）
+class SharedProviderAdapter(BaseSearchAdapter):
+    """通用桌面适配器：委托 shared 注册表中的 provider 实现，
+    复用查询守卫与 _shared_to_search_result 映射。"""
 
-    Endpoint: POST https://api.deepseek.com/v1/tools/search
-    复用 DeepSeek LLM 的 API Key。
-    """
-
-    def __init__(self, api_key: str, endpoint: str = ""):
-        from shared.search.adapters import DeepSeekSearchAdapter as SharedDeepSeek
-        self._adapter = SharedDeepSeek(
+    def __init__(self, provider_name: str, api_key: str = "", endpoint: str = ""):
+        from shared.search.providers import create_provider
+        self.provider_name = provider_name
+        self.log_label = provider_name
+        self._adapter = create_provider(
+            provider_name,
             api_key=api_key,
-            endpoint=endpoint or "https://api.deepseek.com/v1/tools/search",
+            endpoint=endpoint or None,
         )
 
     def search(self, query: str, max_results: int = 5) -> List[SearchResult]:
@@ -76,11 +76,26 @@ class DeepSeekAdapter(BaseSearchAdapter):
         result = (sanitizer(query) if callable(sanitizer)
                   else sanitize_search_query(query))
         if not result.valid:
-            logger.info("[查询守卫拒绝] DeepSeekAdapter reason=%s query=%r",
-                        result.reason, (query or "")[:160])
+            logger.info("[查询守卫拒绝] %s reason=%s query=%r",
+                        self.log_label, result.reason, (query or "")[:160])
             return []
         results = self._adapter.search(result.query, max_results)
         return [_shared_to_search_result(r) for r in results]
+
+
+class DeepSeekAdapter(SharedProviderAdapter):
+    """
+    DeepSeek 官方搜索适配器（shared DeepSeek 适配器的桌面薄封装）
+
+    Endpoint: POST https://api.deepseek.com/v1/tools/search
+    复用 DeepSeek LLM 的 API Key。保留模块级类名与构造签名，兼容既有
+    monkeypatch（search.DeepSeekAdapter）与直接导入。
+    """
+
+    def __init__(self, api_key: str, endpoint: str = ""):
+        super().__init__("deepseek", api_key=api_key, endpoint=endpoint)
+        # 保持历史日志前缀逐字不变。
+        self.log_label = "DeepSeekAdapter"
 
 
 def _shared_to_search_result(r) -> SearchResult:
@@ -118,6 +133,37 @@ def _shared_to_search_result(r) -> SearchResult:
         source_group=getattr(r, 'source_group', ''),
         material_id=getattr(r, 'material_id', ''),
     )
+
+
+DESKTOP_SUPPORTED_PROVIDERS = ("deepseek", "bocha")
+
+
+def resolve_search_provider(cfg: Optional[dict], route_config: Optional[dict] = None) -> str:
+    """决定桌面/GPTR 线使用的搜索 provider：cfg 显式值优先，route 仅作缺省。
+
+    未知/预留名称不使 SearchManager 构造失败：记录 warning 并回退 deepseek，
+    保证默认搜索链路始终可用。
+    """
+    raw = str((cfg or {}).get("search_provider") or "").strip().lower()
+    if not raw:
+        raw = str((route_config or {}).get("gptr_retriever") or "deepseek").strip().lower()
+    if raw in DESKTOP_SUPPORTED_PROVIDERS:
+        return raw
+    logger.warning("[Provider] 不支持或预留的 search_provider=%r，回退 deepseek", raw)
+    return "deepseek"
+
+
+def build_desktop_search_adapter(provider: str, api_key: str, endpoint: str = ""):
+    """构造桌面主搜索适配器。
+
+    必须在调用时经模块全局名解析 DeepSeekAdapter，以保留既有测试对
+    ``search_module.DeepSeekAdapter`` 的 monkeypatch 注入。
+    """
+    if provider == "deepseek":
+        return DeepSeekAdapter(api_key, endpoint)
+    if provider == "bocha":
+        return SharedProviderAdapter("bocha", api_key=api_key)
+    raise ProviderNotFoundError(provider)
 
 
 class PlaywrightEnhancer:
@@ -501,12 +547,23 @@ def _task_year_evidence(task: str) -> str:
     return text
 
 
+# [Phase3 F1] 三层超深度层简报前缀（planner.build_layer_brief 确定性合成）。
+_ULTRA_LAYER_BRIEF_PREFIX = "【超深度子研究简报】"
+
+
 def _build_enriched_query(refined_task: str, plan_text: str) -> str:
     """构建精简查询——任务主体 + 最多 3 个方向标题，上限 150 字。
 
     注意：不要把“方向一、xxx、方向二、xxx”这类长句碎片拼进来，
     否则 GPTR 会拿整段任务当搜索词，召回广告页/报告列表页。
     """
+    # [Phase3 F1 修复] 超深度层简报是完整子研究指令，必须原样送达 GPTR
+    # （服务端 ResearchRequest.query 上限 1000），不得被普通单次 GPTR 的
+    # 150 字富化截断；默认 off 路径行为不变。
+    for candidate in (refined_task, plan_text):
+        text = str(candidate or "").strip()
+        if text.startswith(_ULTRA_LAYER_BRIEF_PREFIX):
+            return text[:1000]
     directions, core_questions = _extract_plan_key_info(plan_text)
 
     def _clean_direction(d: str) -> str:
@@ -609,6 +666,39 @@ def _repair_mojibake(text: str) -> str:
     return fixed if cjk(fixed) > cjk(text) else text
 
 
+# [Phase3 Step9] GPTR 任务配置覆盖允许的最大服务端迭代数（防御性上限）。
+_GPTR_MAX_ITERATIONS_CAP = 100
+
+
+def build_gptr_config_overrides(layer_or_matrix=None) -> dict:
+    """把三层计划的 ``gptr_iterations``（G）翻译为 GPTR 服务端 config 覆盖。
+
+    纯函数、无 IO、不读取密钥。``layer_or_matrix`` 接受：
+
+    * 真实 ``int``：直接作为候选 G（bool 被显式拒绝）；
+    * ``dict``：读取其 ``gptr_iterations`` 键；
+    * ``LayerRunPlan`` / ``MatrixSpec`` 等对象：读取同名属性；
+    * ``None`` / 缺失 / 非法（0、负数、bool、字符串、浮点、超过上限）→ ``{}``，
+      即「忽略非法值、不新增 max_iterations 键」（计划 Step 9 固定策略）。
+
+    G3-ITER 尚未批准：本函数仅做配置翻译与离线锁定；桌面默认调用恒传 None，
+    因此 Phase1/2 的 GPTR 请求 config 快照保持零 diff，也不下发 worker.py。
+    """
+    value = layer_or_matrix
+    if isinstance(value, dict):
+        value = value.get("gptr_iterations")
+    elif value is not None and not isinstance(value, (int, bool)):
+        # LayerRunPlan / MatrixSpec 等对象：只读同名属性，缺失回落 None。
+        value = getattr(value, "gptr_iterations", None)
+
+    # bool 是 int 子类，必须先排除（True/False 不是合法迭代数）。
+    if isinstance(value, bool) or not isinstance(value, int):
+        return {}
+    if value <= 0 or value > _GPTR_MAX_ITERATIONS_CAP:
+        return {}
+    return {"max_iterations": int(value)}
+
+
 class GPTRResearcherAdapter:
     def __init__(self, cfg: dict, llm: LLMClient, gptr_retriever: str = "deepseek",
                  budget=None, reserve_search=None, execute_reserved_search=None,
@@ -630,6 +720,11 @@ class GPTRResearcherAdapter:
         self._gptr_client = None
         self._service_proc = None
         self._auto_start_attempted = False
+        # [Phase3 Step9 G3-SESSION] 最近一次 GPTR 提交的服务端身份
+        # （gptr_task_id/gptr_session_id），由 _research_round 在
+        # submit_with_meta 成功后写入；SearchManager.deep_research 读取并并入
+        # 恰好一条 call_site="gptr_main" 的 trace record。
+        self.last_meta: dict = {}
 
     def _get_gptr_client(self):
         """延迟导入 HTTP 客户端"""
@@ -771,8 +866,12 @@ class GPTRResearcherAdapter:
         self._trip_circuit()
         return False
 
-    def _gptr_request_config(self) -> dict:
-        """构造任务配置；独立搜索 Key 只在显式配置时覆盖服务端凭据。"""
+    def _gptr_request_config(self, layer_or_matrix=None) -> dict:
+        """构造任务配置；独立搜索 Key 只在显式配置时覆盖服务端凭据。
+
+        [Phase3 Step9] 可选 ``layer_or_matrix`` 提供三层 G 覆盖；默认 None 时
+        merge 空 dict，既有 Phase1/2 请求键集合与取值零 diff。
+        """
         config = {
             "smart_model": self.cfg.get("plan_model", "deepseek-flash"),
             "fast_model": self.cfg.get("write_model", "deepseek-flash"),
@@ -783,15 +882,39 @@ class GPTRResearcherAdapter:
             "max_search_results": self.cfg.get("max_search_results", 10),
             "search_provider": self.gptr_retriever,
         }
-        search_key = self.cfg.get("search_api_key", "")
+        if self.gptr_retriever == "bocha":
+            search_key = (self.cfg.get("bocha_api_key", "")
+                          or os.environ.get("BOCHA_API_KEY", ""))
+        else:
+            # DeepSeek 线搜索 Key 独立：只取显式搜索 Key，不回退 LLM Key。
+            search_key = self.cfg.get("search_api_key", "")
         if search_key:
             config["search_api_key"] = search_key
+        # [Phase3 Step9] 仅当三层计划提供合法 G 时加法写入 max_iterations；
+        # None/非法 -> {} 不新增键，保证默认请求快照与 Phase1/2 一致。
+        config.update(build_gptr_config_overrides(layer_or_matrix))
         return config
+
+    def _prepare_gptr_query(self, query: str) -> str:
+        """[Phase3 F1] GPTR 查询准备：普通查询走既有 400 字/单行守卫；超深度
+        层简报（planner 确定性合成的多行子研究指令）不走普通搜索词闸门，
+        但仍做密钥擦洗/控制字符清理并限制在服务端 query 上限 1000 字内。"""
+        text = str(query or "").strip()
+        if text.startswith(_ULTRA_LAYER_BRIEF_PREFIX):
+            try:
+                from shared.observability.search_trace import scrub_secret_text
+                text = scrub_secret_text(text)
+            except Exception:
+                pass
+            text = "".join(
+                ch for ch in text if ord(ch) >= 32 or ch in "\n\t")
+            return text[:1000]
+        return self._sanitize_external_query(query)
 
     async def _research_round(self, query: str) -> str:
         """通过 GPT-Researcher Service 执行研究（HTTP调用）。
         配置直接透传cfg，避免重复组装。"""
-        query = self._sanitize_external_query(query)
+        query = self._prepare_gptr_query(query)
         try:
             try:
                 client = self._get_gptr_client()
@@ -805,21 +928,46 @@ class GPTRResearcherAdapter:
             # 直接透传cfg中的GPTR相关配置，避免重复组装
             gptr_config = self._gptr_request_config()
 
-            report = await client.submit(
-                query=query[:400],
-                report_type=self.cfg.get("report_type", "research_report"),
-                tone=self.cfg.get("report_tone", "Objective"),
-                config=gptr_config,
-                timeout=int(self.cfg.get("gptr_task_timeout", 600)),
-            )
+            # [Phase3 Step9 G3-SESSION] 取 report + 服务端身份 meta；成功后把
+            # task_id/session_id 写回 adapter.last_meta，供 deep_research 并入
+            # 恰好一条 gptr_main trace record（Step7 test_gptr_main_* 锁定）。
+            # [Phase3 Step10 ruling step10_legacy_compat_ruling.md A2] 旧 client/替身无
+            # submit_with_meta 时能力检测回退 HEAD 的 submit -> str 契约，并清空残留 meta。
+            # [Phase3 F1 修复] 超深度层简报放宽到服务端上限 1000 字；其余仍 400。
+            query_cap = (
+                1000 if str(query).lstrip().startswith(_ULTRA_LAYER_BRIEF_PREFIX)
+                else 400)
+            submit_with_meta = getattr(client, "submit_with_meta", None)
+            if callable(submit_with_meta):
+                report, gptr_meta = await submit_with_meta(
+                    query=query[:query_cap],
+                    report_type=self.cfg.get("report_type", "research_report"),
+                    tone=self.cfg.get("report_tone", "Objective"),
+                    config=gptr_config,
+                    timeout=int(self.cfg.get("gptr_task_timeout", 600)),
+                )
+                self.last_meta = dict(gptr_meta or {})
+            else:
+                report = await client.submit(
+                    query=query[:query_cap],
+                    report_type=self.cfg.get("report_type", "research_report"),
+                    tone=self.cfg.get("report_tone", "Objective"),
+                    config=gptr_config,
+                    timeout=int(self.cfg.get("gptr_task_timeout", 600)),
+                )
+                self.last_meta = {}
             return _repair_mojibake(report)
         except Exception as e:
             logger.error(f"[GPTR Service] 调用失败: {e}")
             raise
 
-    async def conduct_research(self, plan_text: str, refined_task: str) -> str:
+    async def conduct_research(self, plan_text: str, refined_task: str,
+                               _trace_ctx: Optional[dict] = None) -> str:  # [Phase3 Step7]
         # 每次检索入口复位失败标志，避免上一次失败污染本次结果
         self.last_call_failed = False
+        # [Phase3 Step7] 上游身份/阶段 ctx（plan/ultra_plan/substudy/batch/layer），
+        # 仅加法透传；None 时回退旧行为。GPTR 托管回退记录统一打 gptr_fallback。
+        upstream_trace_ctx = dict(_trace_ctx or {})
         # 构建富含规划信息的查询
         enriched_query = _build_enriched_query(refined_task, plan_text)
         logger.info(f"[GPT Researcher] enriched_query ({len(enriched_query)}字): {enriched_query[:200]}...")
@@ -874,6 +1022,11 @@ class GPTRResearcherAdapter:
         ]
         all_res = []
         managed_fallback = bool(self.reserve_search and self.execute_reserved_search)
+        # [Phase3 Step7] 回退记录固定 call_site=gptr_fallback（即使上游 ctx 带
+        # gptr_main 也覆盖——这是回退出口的独立调用点），其余外键原样继承。
+        fallback_trace_ctx = dict(upstream_trace_ctx)
+        fallback_trace_ctx["call_site"] = "gptr_fallback"
+        fallback_trace_ctx["phase"] = "gptr_fallback"
         # 保留原有适配器构造与可替换性；托管模式只把“预留/计费”交给 SearchManager。
         adapter = DeepSeekAdapter(
             self.cfg.get("search_api_key", "") or self.cfg.get("llm_api_key", ""),
@@ -896,7 +1049,8 @@ class GPTRResearcherAdapter:
                     break
                 try:
                     all_res.extend(self.execute_reserved_search(
-                        q, max_results=3, adapter=adapter
+                        q, max_results=3, adapter=adapter,
+                        _trace_ctx=fallback_trace_ctx,  # [Phase3 Step7]
                     ) or [])
                 except Exception as e:
                     logger.debug(f"[DeepSeek回退搜索失败] 查询'{q}': {e}")
@@ -1395,7 +1549,8 @@ def sanitize_search_query(
 
 class SearchManager:
     def __init__(self, cfg: dict, llm: LLMClient, cost_callback=None,
-                 route: str = "deepseek_standard", budget=None, on_reserve=None):
+                 route: str = "deepseek_standard", budget=None, on_reserve=None,
+                 tracer=None):  # [Phase2] 尾部可选 tracer；None 时全部埋点 no-op
         self.cfg = cfg
         self.llm = llm
         self.searched_queries: set = set()
@@ -1406,6 +1561,7 @@ class SearchManager:
         # 可选 ResearchState（或等价预算对象）；None 表示不限制，保持旧调用兼容。
         self.budget = budget
         self.on_reserve = on_reserve
+        self.tracer = tracer  # [Phase2] None 时 _trace_search 立即 return，搜索行为逐字不变
         # 默认 None：未接任务上下文时绝不自动改年份。主流程可在任务
         # 确认后调用 set_research_context(refined_task/raw_task)。
         self._target_year = _coerce_research_year(cfg.get("research_year"))
@@ -1418,7 +1574,9 @@ class SearchManager:
         # 路由配置
         self.route = route
         self.route_config = RouteDispatcher.get_route(route)
-        self.gptr_retriever = self.route_config["gptr_retriever"]
+        # Provider 显式配置优先于 route；默认解析为 deepseek，保持历史行为。
+        self.search_provider = resolve_search_provider(cfg, self.route_config)
+        self.gptr_retriever = self.search_provider
 
         # 初始化搜索缓存（统一使用shared版本，7天TTL）
         from shared.search.cache import SearchCache
@@ -1436,10 +1594,15 @@ class SearchManager:
         self.adapters: List[BaseSearchAdapter] = []
         self.search_failure: bool = False  # 搜索彻底失败标志（GPTR+DeepSeek均失败）
 
-        # 全部路线统一使用 DeepSeek 搜索
-        self.adapters.append(DeepSeekAdapter(
-            cfg.get("search_api_key", "") or cfg.get("llm_api_key", ""),
-            cfg.get("search_api_endpoint", ""),
+        # 按解析后的 provider 装配唯一主搜索适配器（默认 deepseek，行为保持）。
+        if self.search_provider == "bocha":
+            provider_key = cfg.get("bocha_api_key", "") or os.environ.get("BOCHA_API_KEY", "")
+            provider_endpoint = ""
+        else:
+            provider_key = cfg.get("search_api_key", "") or cfg.get("llm_api_key", "")
+            provider_endpoint = cfg.get("search_api_endpoint", "")
+        self.adapters.append(build_desktop_search_adapter(
+            self.search_provider, provider_key, provider_endpoint,
         ))
         for adapter in self.adapters:
             adapter.query_sanitizer = self.sanitize_query
@@ -1633,22 +1796,45 @@ class SearchManager:
             return True
 
     def search_reserved(self, query: str, max_results: int = 3,
-                        score_results: bool = False, adapter=None) -> List[SearchResult]:
+                        score_results: bool = False, adapter=None,
+                        tracer=None, _trace_ctx: Optional[dict] = None) -> List[SearchResult]:
         """执行已经由 reserve_external_query 预留的查询，不再次扣费/去重。
 
         用于 GPTR 回退、深度转载等外部搜索路径。适配器异常被记录并返回空列表，
         与主搜索一致：预留成功后的失败不退款、不允许同查询自动重试。
+
+        [Phase3 Step7] 加法埋点：成功/空/异常/预留拒绝四个出口各恰好写一条
+        trace record（默认 call_site="reserved"，可由 ``_trace_ctx`` 覆盖为
+        gptr_fallback/deep_scraper_external 等）；tracer 为 None（含 self.tracer
+        也为空）时全部 no-op，行为与旧实现逐字一致。
         """
+        started = time.perf_counter()
+        ts_started = datetime.now().isoformat()
+        trace_ctx = dict(_trace_ctx or {})
+        trace_ctx.setdefault("call_site", "reserved")
+        active_tracer = tracer if tracer is not None else getattr(self, "tracer", None)
+
+        def _emit(outcome: str, *, results=None, guard_reason: str = "",
+                  error_type: str = "") -> None:
+            self._trace_search(
+                query, outcome=outcome, started=started, ts_started=ts_started,
+                results=results, ctx=trace_ctx, guard_reason=guard_reason,
+                error_type=error_type, tracer_override=active_tracer,
+            )
+
         result = self.sanitize_query(query)
         if self._invalid_query(result, prefix="预留执行拒绝"):
+            _emit("blocked", guard_reason=getattr(result, "reason", "invalid_query"))
             return []
         query = result.query
         if not self._claim_reserved_query(query):
             logger.warning("[预留搜索] 查询未预留、已执行或重复执行，拒绝: %s", query[:100])
+            _emit("blocked", guard_reason="not_reserved_or_already_consumed")
             return []
         self._report_cost(1)
         all_results: List[SearchResult] = []
         adapters = [adapter] if adapter is not None else self.adapters
+        last_error_type = ""
         for active_adapter in adapters:
             try:
                 res = active_adapter.search(query, max_results)
@@ -1656,8 +1842,14 @@ class SearchManager:
                     all_results.extend(res)
                     break
             except Exception as e:
+                # P2-2：仅暂存异常类名，异常消息不入 trace（可能含请求细节/密钥）。
+                last_error_type = type(e).__name__
                 logger.warning(f"[预留搜索适配器错误] {e}")
         if not all_results:
+            _emit(
+                "error" if last_error_type else "empty_results",
+                error_type=last_error_type,
+            )
             return []
         deduped = []
         seen = set()
@@ -1668,27 +1860,119 @@ class SearchManager:
                 deduped.append(r)
         if score_results and self.llm.available:
             deduped = self.scorer.score_batch(deduped, query)
-        return deduped[:max_results]
+        final_results = deduped[:max_results]
+        _emit("success", results=final_results)
+        return final_results
 
-    def search_external(self, query: str, max_results: int = 3) -> List[SearchResult]:
-        """一步完成预留与执行，供深度转载的 search_fallback 回调使用。"""
+    def search_external(self, query: str, max_results: int = 3,
+                        tracer=None, _trace_ctx: Optional[dict] = None) -> List[SearchResult]:
+        """一步完成预留与执行，供深度转载的 search_fallback 回调使用。
+
+        [Phase3 Step7] 加法埋点：预留拒绝出口写一条 call_site="external" 的
+        blocked record；预留成功后的唯一执行 record 由 search_reserved 写出
+        （ctx 默认 call_site="external"），因此每次 search_external 调用恰好一条。
+        """
+        started = time.perf_counter()
+        ts_started = datetime.now().isoformat()
+        trace_ctx = dict(_trace_ctx or {})
+        trace_ctx.setdefault("call_site", "external")
+        active_tracer = tracer if tracer is not None else getattr(self, "tracer", None)
         if not self.reserve_external_query(query):
+            self._trace_search(
+                query, outcome="blocked", started=started, ts_started=ts_started,
+                ctx=trace_ctx, guard_reason="reserve_denied",
+                tracer_override=active_tracer,
+            )
             return []
-        return self.search_reserved(query, max_results=max_results)
+        return self.search_reserved(
+            query, max_results=max_results,
+            tracer=active_tracer, _trace_ctx=trace_ctx,
+        )
+
+    def _trace_search(self, query, *, outcome, started, ts_started,
+                      results=None, ctx=None, guard_reason="", error_type="",
+                      tracer_override=None, gptr_session_id=""):  # [Phase2]
+        """Phase 2 Stage B：把一次 search 出口记录到可选 tracer。
+
+        tracer 为 None（默认）时立即返回；任何记录/序列化异常都被吞掉并仅
+        debug 留痕——追溯旁路绝不影响搜索主流程。传给 tracer.record 的键严格
+        限定为 SearchCallRecord 已定义字段（计划 §3.5 第 2 点完整键集合）。
+
+        [Phase3 Step7] 加法形参：
+        - ``tracer_override``：search_reserved/search_external 显式注入的 tracer，
+          None 时回退 ``self.tracer``（旧调用零变化）；
+        - ``gptr_session_id``：GPTR 主 run 身份写回；
+        - ctx 内 ``plan_id`` 非空时作为显式外键透传（否则沿用 tracer 绑定值）。
+        """
+        tracer = tracer_override if tracer_override is not None else getattr(self, "tracer", None)
+        if tracer is None:
+            return
+        try:
+            ctx = ctx or {}
+            mats = []
+            for r in (results or []):
+                mid = getattr(r, "material_id", "") or ""
+                if mid:
+                    mats.append(mid)
+            record_fields = dict(
+                query=(query or "")[:500],
+                outcome=outcome,
+                guard_reason=guard_reason,
+                error_type=error_type,
+                ts_started=ts_started,
+                ts_ended=datetime.now().isoformat(),
+                latency_ms=(time.perf_counter() - started) * 1000.0,
+                requested_provider=(
+                    ctx.get("requested_provider")
+                    or getattr(self, "search_provider", "") or ""
+                ),
+                effective_provider=(
+                    ctx.get("effective_provider")
+                    or ("cache" if outcome == "cache_hit"
+                        else getattr(self, "search_provider", "") or "")
+                ),
+                result_count=len(results or []),
+                material_ids=mats,
+                batch_index=ctx.get("batch_index"),
+                iteration=ctx.get("iteration"),
+                batch_id=ctx.get("batch_id", ""),
+                substudy_id=ctx.get("substudy_id", ""),  # [Phase3 Step5] ss_ 外键加法透传
+                call_site=ctx.get("call_site", "SearchManager.search"),
+                phase=ctx.get("phase", ""),
+                gptr_session_id=gptr_session_id or ctx.get("gptr_session_id", ""),
+            )
+            # 仅当上游 ctx 显式携带非空 plan_id 时覆盖 tracer 绑定默认值，
+            # 避免空串以 setdefault 语义阻断 tracer.bind_plan 的既有行为。
+            if ctx.get("plan_id"):
+                record_fields["plan_id"] = ctx["plan_id"]
+            tracer.record(**record_fields)
+        except Exception:
+            logger.debug("[search_trace] 记录失败(不影响搜索)", exc_info=True)
 
     def search(self, query: str, max_results: int = 5, score_results: bool = True,
-               enhance_top: int = 0, aggressive: bool = False) -> List[SearchResult]:
+               enhance_top: int = 0, aggressive: bool = False,
+               _trace_ctx: Optional[dict] = None) -> List[SearchResult]:  # [Phase2] 尾部可选追溯上下文
+        # [Phase2] 时间采集仅在注入 tracer 时进行：默认 None 下零额外调用，
+        # 也兼容既存测试把 search_module.datetime 换成只实现 .now().year 的轻量 fake。
+        _trace_started = time.perf_counter() if getattr(self, "tracer", None) is not None else 0.0
+        _trace_ts0 = datetime.now().isoformat() if getattr(self, "tracer", None) is not None else ""
         result = self.sanitize_query(query)
         if not result.valid:
             if result.reason == "empty":
                 logger.info("[空查询跳过] 不调用搜索适配器，不消耗预算")
             else:
                 self._invalid_query(result, prefix="搜索拒绝")
+            self._trace_search(query, outcome="invalid_query", started=_trace_started,
+                               ts_started=_trace_ts0, ctx=_trace_ctx,
+                               guard_reason=getattr(result, "reason", ""))  # [Phase2]
             return []
+
         query = result.query
 
         # 即使命中缓存也先执行查询安全治理：策略变更后不得继续外放旧结果。
         if not self._allow_external_query(query):
+            self._trace_search(query, outcome="guard_blocked", started=_trace_started,
+                               ts_started=_trace_ts0, ctx=_trace_ctx)  # [Phase2]
             return []
 
         # 缓存读取发生在预算预留之前：命中缓存没有外部搜索请求，
@@ -1705,12 +1989,17 @@ class SearchManager:
         if cached_results is not None:
             results = [SearchResult.from_dict(r) for r in cached_results][:max_results]
             logger.info(f"[缓存命中] {query[:50]}... ({len(results)}条结果)")
+            self._trace_search(query, outcome="cache_hit", started=_trace_started,
+                               ts_started=_trace_ts0, results=results,
+                               ctx=_trace_ctx)  # [Phase2]
             return results
 
         with self._query_lock:
             already_searched = self.should_skip(query)
         if already_searched:
             logger.info(f"[去重跳过] {query}")
+            self._trace_search(query, outcome="dedup_skip", started=_trace_started,
+                               ts_started=_trace_ts0, ctx=_trace_ctx)  # [Phase2]
             return []
 
         original_query = query
@@ -1718,11 +2007,16 @@ class SearchManager:
         if not self.reserve_external_query(query, require_token=False,
                                            already_checked=True):
             logger.info(f"[去重或预算不足跳过] {query[:80]}")
+            self._trace_search(query, outcome="budget_skip", started=_trace_started,
+                               ts_started=_trace_ts0, ctx=_trace_ctx)  # [Phase2]
             return []
 
         # 预留成功即视为即将发生一次外部查询；后续空结果/异常不退费。
         self._report_cost(1)
         all_results: List[SearchResult] = []
+        # [P2-2 评审修复] 记录本查询最近一个适配器异常的**类型名**（仅类名，
+        # 严禁 str(e)：异常消息可能含 URL/header/key 片段），供空结果归因。
+        last_error_type = ""
 
         # 并行搜索（free/all模式同时调用多源）
         if self.parallel_search and len(self.adapters) > 1:
@@ -1734,6 +2028,7 @@ class SearchManager:
                         if res:
                             all_results.extend(res)
                     except Exception as e:
+                        last_error_type = type(e).__name__
                         logger.debug(f"[并行搜索错误] {e}")
         else:
             for adapter in self.adapters:
@@ -1743,10 +2038,21 @@ class SearchManager:
                         all_results.extend(res)
                         break
                 except Exception as e:
+                    last_error_type = type(e).__name__
                     logger.warning(f"[搜索适配器错误] {e}")
 
         if not all_results:
-            logger.info(f"[搜索无结果] {query}")
+            # [P2-2] 捕获过适配器异常的空批记 error + error_type（仅类型名）；
+            # 无异常的合法空结果仍为 empty_results（保持原受控字面量语义）。
+            if last_error_type:
+                logger.info(f"[搜索无结果且适配器异常] {query} type={last_error_type}")
+                self._trace_search(query, outcome="error", error_type=last_error_type,
+                                   started=_trace_started, ts_started=_trace_ts0,
+                                   ctx=_trace_ctx)  # [Phase2/P2-2]
+            else:
+                logger.info(f"[搜索无结果] {query}")
+                self._trace_search(query, outcome="empty_results", started=_trace_started,
+                                   ts_started=_trace_ts0, ctx=_trace_ctx)  # [Phase2]
             return []
 
         seen = set()
@@ -1784,13 +2090,19 @@ class SearchManager:
             self.cache.set(original_query, cache_data, context=cache_context)
 
         # 按请求上限截断，避免适配器返回超过 max_results 条（缓存保留完整集）
-        return deduped[:max_results]
+        final_results = deduped[:max_results]  # [Phase2] 提取最终返回的同一列表供追溯
+        self._trace_search(query, outcome="success", started=_trace_started,
+                           ts_started=_trace_ts0, results=final_results,
+                           ctx=_trace_ctx)  # [Phase2]
+        return final_results
 
     def multi_search(self, queries: List[str], max_results: int = 3,
-                     workers: int = 5, aggressive: bool = False) -> List[SearchResult]:
+                     workers: int = 5, aggressive: bool = False,
+                     _trace_ctx: Optional[dict] = None) -> List[SearchResult]:  # [Phase2] 尾部可选追溯上下文
         all_res: List[SearchResult] = []
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {ex.submit(self.search, q, max_results, True, 1, aggressive): q for q in queries}
+            futures = {ex.submit(self.search, q, max_results, True, 1, aggressive,
+                                 _trace_ctx=_trace_ctx): q for q in queries}  # [Phase2] 向每个 search 透传 ctx
             for fut in as_completed(futures):
                 try:
                     res = fut.result()
@@ -1822,6 +2134,10 @@ class SearchManager:
             queries = batch.get("queries", [])
             max_results = batch.get("max_results", 5)
             desc = batch.get("description", f"批次{batch_idx+1}")
+            # [P1-2 契约] 可选稳定批次身份透传：调用方（未来 Phase3 Q-MAP 后的
+            # engine，或测试/脚本）可在批 dict 显式提供 PlanBatch.batch_id（pb_）；
+            # 旧形态批 dict 无此键时为 ""，执行批次来源与调用次数完全不变。
+            batch_id = batch.get("batch_id", "") or ""
 
             batch_results: List[SearchResult] = []
             prev_result_count = 0
@@ -1844,7 +2160,22 @@ class SearchManager:
 
                 iter_label = f"迭代{iteration+1}/{max_iterations}" if max_iterations > 1 else ""
                 logger.info(f"[搜索批次] {desc}{iter_label}: {len(current_queries)}个查询")
-                results = self.multi_search(current_queries, max_results=max_results, workers=5, aggressive=False)
+                # [Phase2/P1-2] 批次/迭代/稳定身份显式上下文：
+                # batch_index 为执行矩阵 0 基序号（见 SearchCallRecord 契约注释）；
+                # batch_id 为调用方可选透传的 pb_ 稳定键，缺省 ""。
+                # [P3-5] 原 batch_desc 死键已删除（无任何消费方，描述不进 trace schema）。
+                _trace_ctx = {"batch_index": batch_idx, "iteration": iteration,
+                              "batch_id": batch_id,
+                              # [Phase3 Step5] 批 dict 可由身份化视图加法携带 ss_；
+                              # 旧形态批 dict 无此键时为 ""，记录行为与 Phase2 一致。
+                              "substudy_id": batch.get("substudy_id", "") or "",
+                              # [Phase3 F2 修复] 批 dict 带层身份时标注 local_batch 阶段。
+                              "phase": batch.get("phase", "") or (
+                                  "local_batch" if batch.get("substudy_id") else ""),
+                              "call_site": "execute_search_batches"}
+                results = self.multi_search(current_queries, max_results=max_results,
+                                            workers=5, aggressive=False,
+                                            _trace_ctx=_trace_ctx)  # [Phase2]
                 if results:
                     batch_results.extend(results)
                 time.sleep(1)
@@ -2023,25 +2354,65 @@ class SearchManager:
             logger.warning(f"[STORM辩论查询失败] {e}")
             return []
 
-    async def deep_research(self, plan_text: str, refined_task: str) -> str:
+    async def deep_research(self, plan_text: str, refined_task: str,
+                            _trace_ctx: Optional[dict] = None) -> str:  # [Phase3 Step7]
         """GPTR搜索入口。
 
         并行模式因Ollama embedding单点瓶颈暂不可用，默认串行。
         上服务器后（无Ollama依赖或embedding服务独立部署）可重新启用：
         设置 enable_gptr_parallel=True, gptr_parallel_queries=3
+
+        [Phase3 Step7] 加法埋点：主 run 结束后恰好写一条 call_site="gptr_main"
+        record（requested/effective provider、latency、outcome、gptr_session_id，
+        身份 meta 由 Step9 submit_with_meta 注入 gptr.last_meta）；``_trace_ctx``
+        中的 plan/ultra_plan/substudy/batch/layer 外键原样透传给串行 GPTR 与记录。
         """
         # 检索入口复位失败标志，成功后不会残留上一次的 True
         self.gptr.last_call_failed = False
-        if self.cfg.get("enable_gptr_parallel", False):
-            max_queries = self.cfg.get("gptr_parallel_queries", 3)
-            report = await self.gptr.conduct_research_parallel(
-                plan_text, refined_task, max_queries=max_queries
+        started = time.perf_counter()
+        ts_started = datetime.now().isoformat()
+        trace_ctx = dict(_trace_ctx or {})
+        trace_ctx.setdefault("call_site", "gptr_main")
+        trace_ctx.setdefault("phase", "gptr_main")
+        try:
+            if self.cfg.get("enable_gptr_parallel", False):
+                max_queries = self.cfg.get("gptr_parallel_queries", 3)
+                report = await self.gptr.conduct_research_parallel(
+                    plan_text, refined_task, max_queries=max_queries
+                )
+            else:
+                report = await self.gptr.conduct_research(
+                    plan_text, refined_task, _trace_ctx=trace_ctx
+                )
+        except Exception as exc:
+            # 与旧语义一致：串行 conduct_research 内部已吞大部分异常；并行路径
+            # 可能外抛。此处只补一条 error record 后原样上抛，不新增吞异常/重试。
+            self.search_failure = True
+            self._trace_search(
+                refined_task or plan_text or "", outcome="error",
+                started=started, ts_started=ts_started, ctx=trace_ctx,
+                error_type=type(exc).__name__,
             )
-        else:
-            report = await self.gptr.conduct_research(plan_text, refined_task)
+            raise
 
         # 按本次调用结果复位失败标志，避免上一次的 True 残留
         self.search_failure = bool(self.gptr.last_call_failed)
+        meta = getattr(self.gptr, "last_meta", None) or {}
+        if self.search_failure:
+            outcome = "error"
+            error_type = str(meta.get("error_type", "")) or "gptr_call_failed"
+        elif not (report or "").strip():
+            outcome = "empty_results"
+            error_type = ""
+        else:
+            outcome = "success"
+            error_type = ""
+        self._trace_search(
+            refined_task or plan_text or "", outcome=outcome,
+            started=started, ts_started=ts_started, ctx=trace_ctx,
+            error_type=error_type,
+            gptr_session_id=str(meta.get("gptr_session_id", "") or ""),
+        )
         return report
 
     def _preprocess_results(self, results: List[SearchResult]) -> List[SearchResult]:

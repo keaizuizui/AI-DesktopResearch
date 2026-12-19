@@ -42,11 +42,7 @@ def prohibit_real_dns(monkeypatch):
     monkeypatch.setattr(socket, "create_connection", forbidden)
 
 
-@pytest.fixture
-def fernet_env(monkeypatch):
-    key = Fernet.generate_key().decode()
-    monkeypatch.setenv("XIAOZUI_ENCRYPTION_KEY", key)
-    return key
+# fernet_env fixture 已按 Phase 2 Step 10 H3（G0 批准）上移至 tests/conftest.py。
 
 
 # ─── 1/2. 查询与缓存身份 ─────────────────────────────────────────────

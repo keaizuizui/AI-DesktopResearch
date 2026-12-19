@@ -10,7 +10,7 @@ Layer 2 定向深挖模块 —— 对 LLM 打分 Top N 的高价值 URL 做全�
 
 import os
 import requests
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Callable  # [Phase3 Step7] Callable 加法
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
 
 from config import logger
@@ -149,7 +149,8 @@ class DeepScraper:
     """Layer 2 定向深挖 —— 对高价值URL做全文抓取"""
 
     def __init__(self, cfg: dict, reserve_search=None, search_fallback=None,
-                 url_resolver=None, allow_independent_fallback: bool = True):
+                 url_resolver=None, allow_independent_fallback: bool = True,
+                 trace_sink: Optional[Callable[[Dict[str, Any]], None]] = None):  # [Phase3 Step7]
         """
         Args:
             cfg: 配置字典。
@@ -160,6 +161,9 @@ class DeepScraper:
             url_resolver: 可注入 DNS resolver，供离线测试；生产默认使用 socket。
             allow_independent_fallback: 仅直接 API 调用允许旧的独立 SearchManager 兜底。
                 引擎便捷函数默认 False，直到显式接入主搜索回调。
+            trace_sink: [Phase3 Step7] 可选事件回调 ``trace_sink(event_dict)``，把
+                深爬外部搜索（托管回调或第二套 shared.search.SearchManager 兜底）的
+                最小事件桥接给主 tracer。默认 None = 零变化；本期不合并两套管理器。
         """
         self.cfg = cfg
         self.reserve_search = reserve_search
@@ -167,6 +171,8 @@ class DeepScraper:
         self.url_resolver = url_resolver
         self.blocked_domains = cfg.get("user_domain_blacklist", []) or []
         self.allow_independent_fallback = bool(allow_independent_fallback)
+        # [Phase3 Step7] 深爬追溯桥（默认 None，搜索路径行为逐字不变）。
+        self.trace_sink = trace_sink
         self.top_n: int = int(cfg.get("deep_scrape_top_n", 5))
 
         # ---------- 构建适配器链 ----------
@@ -255,6 +261,38 @@ class DeepScraper:
 
         return None
 
+    def _emit_trace(self, outcome: str, *, phase: str = "legal_source_managed",
+                    query: str = "", source_url: str = "", error_type: str = "",
+                    result_count: int = 0) -> None:  # [Phase3 Step7]
+        """向可选 ``trace_sink`` 发一个深爬外部搜索最小事件（加法旁路）。
+
+        - sink 为 None（默认）时立即返回，深爬既有行为逐字不变；
+        - sink 自身抛异常只 debug 留痕，绝不影响抓取/搜索主流程；
+        - query 先经共享密钥擦洗再截断，异常只带类型名（与 P2-2 同口径）。
+        本期不合并第二套 shared.search.SearchManager，仅做事件桥接。
+        """
+        sink = self.trace_sink
+        if sink is None:
+            return
+        try:
+            try:
+                from shared.observability.search_trace import scrub_secret_text
+                safe_query = scrub_secret_text(str(query or ""))[:200]
+            except Exception:
+                safe_query = str(query or "")[:200]
+            event = {
+                "call_site": "deep_scraper_external",
+                "phase": phase,
+                "outcome": outcome,
+                "query": safe_query,
+                "source_url": str(source_url or "")[:300],
+                "error_type": str(error_type or ""),
+                "result_count": int(result_count or 0),
+            }
+            sink(event)
+        except Exception:
+            logger.debug("[DeepScraper] trace_sink 回调失败（不影响抓取）", exc_info=True)
+
     def _search_legal_source(self, url: str) -> Optional[str]:
         """搜索合法转载来源 — 替代 OCR 兜底
 
@@ -297,9 +335,15 @@ class DeepScraper:
                     try:
                         if not self.reserve_search(query):
                             logger.debug(f"[DeepScraper] 转载查询未获预留（去重/预算）: {query}")
+                            # [Phase3 Step7] 预留拒绝（去重/预算）-> blocked 最小事件。
+                            self._emit_trace(
+                                "blocked", phase="legal_source_managed",
+                                query=query, source_url=url,
+                            )
                             continue
                         # executor 必须执行“已预留”查询，不得再次扣费。
                         results = executor(query, max_results=3) or []
+                        found_long_content = False
                         for r in results:
                             content = r.get("content", "") if isinstance(r, dict) else getattr(r, "content", "")
                             r_url = r.get("url", "") if isinstance(r, dict) else getattr(r, "url", "")
@@ -308,8 +352,28 @@ class DeepScraper:
                                     f"[DeepScraper] 搜索合法来源成功: "
                                     f"原始={url[:50]}... → 合法来源={r_url[:50]}..."
                                 )
+                                # [Phase3 Step7] 成功出口事件（桥接，不改抓取返回）。
+                                self._emit_trace(
+                                    "success", phase="legal_source_managed",
+                                    query=query, source_url=r_url or url,
+                                    result_count=len(results),
+                                )
+                                found_long_content = True
                                 return content[:15000]
+                        if not found_long_content:
+                            # [Phase3 Step7] 有调用但无可用长正文 -> empty_results。
+                            self._emit_trace(
+                                "empty_results", phase="legal_source_managed",
+                                query=query, source_url=url,
+                                result_count=len(results),
+                            )
                     except Exception as e:
+                        # [Phase3 Step7] 异常出口只带类型名；既有吞异常/continue 不变。
+                        self._emit_trace(
+                            "error", phase="legal_source_managed",
+                            query=query, source_url=url,
+                            error_type=type(e).__name__,
+                        )
                         logger.debug(f"[DeepScraper] 托管转载搜索失败: {e}")
                         continue
                 return None
@@ -357,8 +421,26 @@ class DeepScraper:
                                     f"[DeepScraper] 搜索合法来源成功: "
                                     f"原始={url[:50]}... → 合法来源={r.url[:50]}..."
                                 )
+                                # [Phase3 Step7] 第二套管理器成功出口桥接事件。
+                                self._emit_trace(
+                                    "success", phase="legal_source_independent",
+                                    query=query, source_url=getattr(r, "url", "") or url,
+                                    result_count=len(results),
+                                )
                                 return r.content[:15000]
+                    # [Phase3 Step7] 无长正文可用 -> empty_results（最小事件）。
+                    self._emit_trace(
+                        "empty_results", phase="legal_source_independent",
+                        query=query, source_url=url,
+                        result_count=len(results or []),
+                    )
                 except Exception as e:
+                    # [Phase3 Step7] 第二套管理器异常仅桥接类型名，吞异常语义不变。
+                    self._emit_trace(
+                        "error", phase="legal_source_independent",
+                        query=query, source_url=url,
+                        error_type=type(e).__name__,
+                    )
                     logger.debug(f"[DeepScraper] 搜索合法来源失败: {e}")
                     continue
 
@@ -523,7 +605,8 @@ class DeepScraper:
 # ============================================================
 
 def deep_scrape_results(results: list, cfg: dict, reserve_search=None,
-                        search_fallback=None, url_resolver=None) -> list:
+                        search_fallback=None, url_resolver=None,
+                        trace_sink=None) -> list:
     """便捷函数：对搜索结果做 Layer 2 全文深挖。
 
     Args:
@@ -532,6 +615,8 @@ def deep_scrape_results(results: list, cfg: dict, reserve_search=None,
         reserve_search: 引擎必须传入的查询预留回调 ``(query) -> bool``。
         search_fallback: 执行已预留查询的回调 ``(query, max_results=3) -> results``。
         url_resolver: 可选 DNS 注入点（测试用）。
+        trace_sink: [Phase3 F5] 可选深爬外部搜索事件回调，透传给 ``DeepScraper``；
+            默认 None 保持零变化。
 
     未传 ``reserve_search`` 时关闭转载搜索，但仍允许不产生新查询的直接抓取；
     这样 engine 旧调用不会另建 shared SearchManager 绕过预算。
@@ -542,5 +627,6 @@ def deep_scrape_results(results: list, cfg: dict, reserve_search=None,
         search_fallback=search_fallback,
         url_resolver=url_resolver,
         allow_independent_fallback=False,
+        trace_sink=trace_sink,
     )
     return scraper.scrape_batch(results)
