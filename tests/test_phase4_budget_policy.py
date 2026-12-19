@@ -365,6 +365,31 @@ def test_reserve_guards_storm_search(tmp_path):
     assert state.search_spent == 3
 
 
+def test_reserve_guards_deep_scrape(tmp_path, monkeypatch):
+    state = ResearchState(search_budget=5)
+    adapter = FakeAdapter(results=True)
+    manager = make_manager(state, adapter=adapter)
+    bot = make_depth_bot(tmp_path, state, manager, {
+        "supplement_reserve_budget": 2,
+        "enable_deep_scrape": True,
+    })
+    bot.all_materials.append(SearchResult(
+        title="A", url="https://a.example/x", content="内容"))
+
+    def fake_deep_scrape(scrape_input, cfg, **kwargs):
+        while state.reserve_budget(1) > 0:
+            pass
+        return []
+
+    monkeypatch.setitem(
+        sys.modules, "deep_scraper",
+        SimpleNamespace(deep_scrape_results=fake_deep_scrape))
+    asyncio.run(bot.depth_search())
+
+    assert state.search_budget == 2
+    assert state.search_spent == 3
+
+
 def test_ultra_gptr_port_guards_fallback_budget(tmp_path):
     state = ResearchState(search_budget=5)
     adapter = FakeAdapter(results=True)

@@ -6,7 +6,7 @@
 """
 
 import os, sys, re, json, time, asyncio, logging, threading, inspect
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Optional, Tuple, Set
@@ -441,13 +441,9 @@ class _EngineGptrPort:  # [Phase3 Step10]
                 "chars": len(query),
             })
         gptr_started = time.perf_counter()  # [Phase4] 每层 GPTR 会话耗时
-        if callable(self._budget_guard):
-            # [Phase4 P2-7] GPTR 失败回退到本地搜索时同样不得耗尽写作期保留额度。
-            with self._budget_guard():
-                report = await self._searcher.deep_research(
-                    query, query, _trace_ctx=identity
-                )
-        else:
+        # [Phase4 P2-7] GPTR 失败回退到本地搜索时同样不得耗尽写作期保留额度。
+        guard = self._budget_guard if callable(self._budget_guard) else nullcontext
+        with guard():
             report = await self._searcher.deep_research(
                 query, query, _trace_ctx=identity
             )
@@ -1988,6 +1984,37 @@ class FusionResearchBot:
             substudy_ids=["ss_main_ultra"],
         )
 
+    def _filter_ultra_tail_materials(self, converted, plan):
+        """[DayReview] 超深度尾巴入池前按主题相关性过滤；实体层来源保留企业名放行。"""
+        reference = getattr(self, "refined_task", "") or ""
+        if not (reference or getattr(self, "topic_keywords", None)):
+            return converted
+        entity_anchors = []
+        for layer in getattr(plan, "layers", []) or []:
+            stats = getattr(layer, "stats", None)
+            if not isinstance(stats, dict):
+                continue
+            members = stats.get("members")
+            if isinstance(members, (list, tuple)):
+                entity_anchors.extend(
+                    str(name).strip() for name in members
+                    if str(name).strip())
+
+        def _tail_relevant(item):
+            if not isinstance(item, SearchResult):
+                return True
+            if self._material_relevant(item, reference):
+                return True
+            # 实体层来源可能只提企业名、不含行业词，仍需放行。
+            text = f"{item.title} {item.content[:2000]}"
+            return any(name in text for name in entity_anchors)
+
+        relevant = [item for item in converted if _tail_relevant(item)]
+        if len(relevant) < len(converted):
+            logger.info(
+                f"[GPTR尾巴] 过滤 {len(converted) - len(relevant)} 条与主题无关素材")
+        return relevant
+
     def _adopt_ultra_result(  # [Phase3 Step10]
         self, plan, store, artifact_dir, gptr_port, local_port
     ):
@@ -2066,33 +2093,7 @@ class FusionResearchBot:
                     else:
                         converted.append(material)
                 if converted:
-                    reference = getattr(self, "refined_task", "") or ""
-                    if reference or getattr(self, "topic_keywords", None):
-                        entity_anchors = []
-                        for layer in getattr(plan, "layers", []) or []:
-                            stats = getattr(layer, "stats", None)
-                            if not isinstance(stats, dict):
-                                continue
-                            members = stats.get("members")
-                            if isinstance(members, (list, tuple)):
-                                entity_anchors.extend(
-                                    str(name).strip() for name in members
-                                    if str(name).strip())
-
-                        def _tail_relevant(item):
-                            if not isinstance(item, SearchResult):
-                                return True
-                            if self._material_relevant(item, reference):
-                                return True
-                            # [DayReview] 实体层来源可能只提企业名、不含行业词，仍需放行。
-                            text = f"{item.title} {item.content[:2000]}"
-                            return any(name in text for name in entity_anchors)
-
-                        relevant = [item for item in converted if _tail_relevant(item)]
-                        if len(relevant) < len(converted):
-                            logger.info(
-                                f"[GPTR尾巴] 过滤 {len(converted) - len(relevant)} 条与主题无关素材")
-                        converted = relevant
+                    converted = self._filter_ultra_tail_materials(converted, plan)
                 if converted:
                     self._append_materials(converted)
         briefs = list(getattr(gptr_port, "collected_briefs", None) or [])

@@ -39,7 +39,7 @@ except ImportError:
 
 # 多路线调度
 from shared.billing import RouteDispatcher
-from shared.planning.brief_translator import GPTR_BRIEF_PREFIX
+from shared.planning.brief_translator import GPTR_BRIEF_PREFIX, GPTR_QUERY_HARD_LIMIT
 from shared.search.models import CLAIM_NATURES, CLAIM_UNKNOWN
 from shared.search.providers import ProviderNotFoundError
 
@@ -564,7 +564,7 @@ def _build_enriched_query(refined_task: str, plan_text: str) -> str:
     for candidate in (refined_task, plan_text):
         text = str(candidate or "").strip()
         if text.startswith(_ULTRA_LAYER_BRIEF_PREFIX) or text.startswith(GPTR_BRIEF_PREFIX):
-            return text[:1000]
+            return text[:GPTR_QUERY_HARD_LIMIT]
     directions, core_questions = _extract_plan_key_info(plan_text)
 
     def _clean_direction(d: str) -> str:
@@ -914,7 +914,7 @@ class GPTRResearcherAdapter:
                 pass
             text = "".join(
                 ch for ch in text if ord(ch) >= 32 or ch in "\n\t")
-            return text[:1000]
+            return text[:GPTR_QUERY_HARD_LIMIT]
         return self._sanitize_external_query(query)
 
     async def _research_round(self, query: str) -> str:
@@ -943,7 +943,7 @@ class GPTRResearcherAdapter:
             # submit_with_meta 时能力检测回退 HEAD 的 submit -> str 契约，并清空残留 meta。
             # [Phase3 F1 修复] 超深度层简报放宽到服务端上限 1000 字；其余仍 400。
             query_cap = (
-                1000 if (
+                GPTR_QUERY_HARD_LIMIT if (
                     str(query).lstrip().startswith(_ULTRA_LAYER_BRIEF_PREFIX)
                     or str(query).lstrip().startswith(GPTR_BRIEF_PREFIX))
                 else 400)

@@ -219,6 +219,7 @@ def test_entity_fallback_keeps_company_names():
     assert "甲企业" in result.text and "乙企业" in result.text
     assert "无糖茶企业研究" in result.text
     assert "研究目标" in result.text
+    assert validate_brief(result.text) == []
 
 
 def test_fallback_sanitizes_real_planner_brief_without_internal_terms():

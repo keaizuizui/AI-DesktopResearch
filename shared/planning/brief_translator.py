@@ -12,6 +12,8 @@ import re
 GPTR_BRIEF_PREFIX = "【研究任务书】"
 DEFAULT_BRIEF_MAX_CHARS = 990
 GPTR_QUERY_HARD_LIMIT = 1000  # 服务端 ResearchRequest.query 上限
+BRIEF_SOFT_TARGET_MARGIN = 80  # 模型普遍超写 20-40 字，留出余量避免硬上限拒收
+MIN_BRIEF_TARGET_CHARS = 200
 REQUIRED_BRIEF_SECTIONS = (
     "研究目标",
     "必须回答的问题",
@@ -105,8 +107,11 @@ def _brief_body_limit(max_chars: int) -> int:
 
 
 def _brief_target_chars(max_chars: int) -> int:
-    """给 LLM 的软目标：模型普遍会超写 20-40 字，留 80 字余量避免硬上限拒收。"""
-    return max(200, _brief_body_limit(max_chars) - 80)
+    """给 LLM 的软目标，留出模型超写余量避免触发硬上限拒收。"""
+    return max(
+        MIN_BRIEF_TARGET_CHARS,
+        _brief_body_limit(max_chars) - BRIEF_SOFT_TARGET_MARGIN,
+    )
 
 
 def validate_brief(text: str, max_chars: int = DEFAULT_BRIEF_MAX_CHARS) -> List[str]:
@@ -164,7 +169,10 @@ def sanitize_fallback_brief(
     objective = (
         f"研究目标：围绕{subject}检索并整理可核验的事实与数据。\n"
         "必须回答的问题：该主题的关键事实、数据与趋势是什么？\n"
-        "必须找到的数据点：可核验的指标、年份与来源。"
+        "必须找到的数据点：可核验的指标、年份与来源。\n"
+        "重点对象与范围：与主题直接相关的核心对象、市场或时间段。\n"
+        "排除项：不收录与主题无关的广告、泛泛介绍和无法核验的说法。\n"
+        "建议信源：行业协会、上市公司公告/财报、权威媒体与政府统计。"
     )
     if not body:
         body = objective
