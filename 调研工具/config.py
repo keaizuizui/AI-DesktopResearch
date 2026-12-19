@@ -508,7 +508,7 @@ DEFAULT_CONFIG = {
     # [Phase6] GPTR 投喂翻译层与尾巴治理：默认关闭，关闭时行为与旧版一致。
     "gptr_brief_translation_enabled": False,
     "gptr_tail_governance_enabled": False,
-    "gptr_brief_max_chars": 990,
+    "gptr_brief_max_chars": 1500,
     
     # ===== 搜索缓存配置 =====
     "enable_search_cache": True,           # 启用搜索缓存

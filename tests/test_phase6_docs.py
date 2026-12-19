@@ -16,4 +16,11 @@ def test_docs_and_example_mention_phase6_switches():
         (ROOT / "调研工具" / "research_config.example.json").read_text(encoding="utf-8"))
     assert example["gptr_brief_translation_enabled"] is False
     assert example["gptr_tail_governance_enabled"] is False
-    assert example["gptr_brief_max_chars"] == 990
+    assert example["gptr_brief_max_chars"] == 1500
+
+
+def test_gptr_query_hard_limit_matches_server_contract():
+    from shared.planning.brief_translator import GPTR_QUERY_HARD_LIMIT
+
+    routes = (ROOT / "gptr_service" / "api" / "routes.py").read_text(encoding="utf-8")
+    assert f"max_length={GPTR_QUERY_HARD_LIMIT}" in routes

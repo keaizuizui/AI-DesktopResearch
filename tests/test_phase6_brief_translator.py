@@ -187,17 +187,21 @@ def test_validate_brief_requires_all_six_sections():
 
 
 def test_validate_brief_limit_counts_body_and_caps_server_query():
-    pad = "补" * (990 - len(COMPLIANT_BRIEF))
-    body_990 = COMPLIANT_BRIEF + pad
-    assert len(body_990) == 990
-    candidate = GPTR_BRIEF_PREFIX + "\n" + body_990
-    assert len(candidate) > 990
-    assert validate_brief(candidate, max_chars=990) == []
-    assert "too_long" in validate_brief(candidate + "多", max_chars=990)
+    pad = "补" * (1492 - len(COMPLIANT_BRIEF))
+    body_1492 = COMPLIANT_BRIEF + pad
+    assert len(body_1492) == 1492
+    candidate = GPTR_BRIEF_PREFIX + "\n" + body_1492
+    assert len(candidate) == 1500
+    assert validate_brief(candidate, max_chars=1500) == []
+    assert "too_long" in validate_brief(candidate + "多", max_chars=1500)
+    assert "too_long" in validate_brief(candidate + "多", max_chars=2000)
 
-    body_993 = body_990 + "多多多"
-    assert "too_long" in validate_brief(
-        GPTR_BRIEF_PREFIX + "\n" + body_993, max_chars=1000)
+
+def test_default_prompt_soft_target_is_1000():
+    prompt = build_translation_prompt(ResearchUnit(task_text="无糖茶行业研究"))
+    system = prompt[0]["content"]
+    assert "不超过 1000 字" in system
+    assert "硬上限" not in system
 
 
 def test_fallback_subject_with_forbidden_terms_uses_neutral_topic():

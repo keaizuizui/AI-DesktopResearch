@@ -243,7 +243,7 @@ output_dir/任务状态/<task_id>/
 - GPTR 任务的 `callback_url` 尚未实现，提交时会被拒绝，请使用任务状态轮询；接口接受的查询会完整传入，不再截断到 400 字；
 - 搜索结果会写入 `output_dir/.cache` 的搜索缓存（TTL 7 天），相同查询可复用；它只是搜索缓存，不是知识库，不参与大纲或写作；
 - 搜索阶段拿不到任何素材时，`_step_deep_search()` 直接抛错，不带着空素材进入写作；
-- [Phase 6] GPTR 投喂翻译层与尾巴治理默认关闭：`gptr_brief_translation_enabled=false` 时仍用旧的精简查询/模板简报；开启后由翻译层把内部研究单元转成自然语言研究任务书（`gptr_brief_max_chars=990`）；`gptr_tail_governance_enabled=false` 时仍按旧方式解析 context 文本，开启后 GPTR 服务按请求返回结构化 sources/usage/meta，超深度三层产出经结构化解析进入素材池。
+- [Phase 6] GPTR 投喂翻译层与尾巴治理默认关闭：`gptr_brief_translation_enabled=false` 时仍用旧的精简查询/模板简报；开启后由翻译层把内部研究单元转成自然语言研究任务书（`gptr_brief_max_chars=1500`，提示软目标 1000）；`gptr_tail_governance_enabled=false` 时仍按旧方式解析 context 文本，开启后 GPTR 服务按请求返回结构化 sources/usage/meta，超深度三层产出经结构化解析进入素材池。
 
 ---
 

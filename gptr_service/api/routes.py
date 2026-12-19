@@ -85,7 +85,7 @@ router = APIRouter(dependencies=[Depends(require_api_token)])
 
 class ResearchRequest(BaseModel):
     """研究任务请求"""
-    query: str = Field(..., min_length=1, max_length=1000, description="研究查询")
+    query: str = Field(..., min_length=1, max_length=1500, description="研究查询")
     report_type: str = Field(default="research_report", description="报告类型")
     tone: str = Field(default="Objective", description="语气")
     config: dict = Field(default_factory=dict, description="任务级配置覆盖")

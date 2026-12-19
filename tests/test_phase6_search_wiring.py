@@ -39,14 +39,14 @@ def _adapter_cfg(**overrides):
 def test_default_config_phase6_switches_are_off():
     assert desktop_config.DEFAULT_CONFIG["gptr_brief_translation_enabled"] is False
     assert desktop_config.DEFAULT_CONFIG["gptr_tail_governance_enabled"] is False
-    assert desktop_config.DEFAULT_CONFIG["gptr_brief_max_chars"] == 990
+    assert desktop_config.DEFAULT_CONFIG["gptr_brief_max_chars"] == 1500
 
 
 def test_build_enriched_query_preserves_research_brief_prefix():
-    brief = GPTR_BRIEF_PREFIX + "\n" + "研究目标：了解无糖茶市场。\n" + "必须回答的问题：\n" + "问题" * 600
+    brief = GPTR_BRIEF_PREFIX + "\n" + "研究目标：了解无糖茶市场。\n" + "必须回答的问题：\n" + "问题" * 900
     out = desktop_search._build_enriched_query(brief, "")
     assert out.startswith(GPTR_BRIEF_PREFIX)
-    assert len(out) == 1000
+    assert len(out) == 1500
     assert "研究目标" in out
 
 
@@ -60,7 +60,7 @@ def test_prepare_gptr_query_allows_brief_and_scrubs_secret():
     prepared = adapter._prepare_gptr_query(brief)
     assert prepared.startswith(GPTR_BRIEF_PREFIX)
     assert "sk-abcdefghijklmnopqrstuvwxyz123456" not in prepared
-    assert len(prepared) <= 1000
+    assert len(prepared) <= 1500
 
 
 def test_gptr_request_config_only_adds_return_artifacts_when_enabled():
@@ -91,7 +91,7 @@ def test_research_round_failure_resets_stale_last_meta():
     assert adapter.last_meta == {}
 
 
-def test_research_round_uses_1000_cap_for_brief_query(monkeypatch):
+def test_research_round_uses_1500_cap_for_brief_query(monkeypatch):
     adapter = desktop_search.GPTRResearcherAdapter(
         _adapter_cfg(), SimpleNamespace())
 
@@ -105,9 +105,9 @@ def test_research_round_uses_1000_cap_for_brief_query(monkeypatch):
 
     fake = FakeClient()
     adapter._get_gptr_client = lambda: fake
-    brief = GPTR_BRIEF_PREFIX + "\n" + "研究目标：了解市场。\n" + "问题" * 500
+    brief = GPTR_BRIEF_PREFIX + "\n" + "研究目标：了解市场。\n" + "问题" * 800
     report = asyncio.run(adapter._research_round(brief))
     assert report.startswith("RRR")
     assert len(fake.queries) == 1
     assert fake.queries[0].startswith(GPTR_BRIEF_PREFIX)
-    assert len(fake.queries[0]) == 1000
+    assert len(fake.queries[0]) == 1500
