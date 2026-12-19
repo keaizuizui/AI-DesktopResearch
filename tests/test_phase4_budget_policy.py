@@ -365,6 +365,19 @@ def test_reserve_guards_storm_search(tmp_path):
     assert state.search_spent == 3
 
 
+def test_enable_batch_search_false_skips_batches(tmp_path):
+    state = ResearchState(search_budget=5)
+    adapter = FakeAdapter(results=True)
+    manager = make_manager(state, adapter=adapter)
+    bot = make_depth_bot(tmp_path, state, manager, {"enable_batch_search": False})
+    bot.search_batches = [{"queries": ["批次查询甲 2026"]}]
+
+    asyncio.run(bot.depth_search())
+
+    assert adapter.calls == []
+    assert state.search_budget == 5
+
+
 def test_reserve_guards_deep_scrape(tmp_path, monkeypatch):
     state = ResearchState(search_budget=5)
     adapter = FakeAdapter(results=True)

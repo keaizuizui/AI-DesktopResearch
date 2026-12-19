@@ -435,6 +435,7 @@ DEFAULT_CONFIG = {
     "search_provider": "deepseek",
     "search_depth": "b",  # 保留兼容，优先使用下方独立控件值
     "search_batches": 3,     # 搜索批次数 (1=仅宏观, 2=宏观+中观, 3=宏观+中观+微观)
+    "enable_batch_search": True,  # 常规/超深度本地批次搜索开关（默认开；关闭后仅 GPTR+补搜）
     "auto_supplement": True, # 自动补搜开关（默认开启：搜索后按计划缺口继续补搜）
     "deepseek_cost_per_1k": "0.01",  # DeepSeek每1k token费用(CNY) 约0.01元/千字  # 约0.01元/千字
     "user_domain_blacklist": [],  # 用户自定义域名黑名单

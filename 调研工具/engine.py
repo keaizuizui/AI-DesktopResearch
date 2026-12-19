@@ -501,12 +501,15 @@ class _EngineGptrPort:  # [Phase3 Step10]
 class _EngineLocalBatchPort:  # [Phase3 Step10]
     """本地批次端口：委托旧的同步 ``SearchManager.execute_search_batches``。"""
 
-    def __init__(self, searcher, budget_guard=None):  # [Phase4] budget_guard 可选（默认 None 零变化）
+    def __init__(self, searcher, budget_guard=None, enable_batch_search=True):  # [Phase4] budget_guard 可选（默认 None 零变化）
         self._searcher = searcher
         self._budget_guard = budget_guard
+        self._enable_batch_search = bool(enable_batch_search)
         self.collected_materials = []
 
     async def run(self, batches, rounds, ctx):
+        if not self._enable_batch_search:
+            return {"result_count": 0, "bytes": 0}
         # [Phase3 F2 修复] 为真实本地批次调用注入层身份（浅拷贝，不改 plan 源对象）。
         identity = dict(ctx or {})
         substudy_id = str(identity.get("substudy_id", "") or "")
@@ -1846,7 +1849,8 @@ class FusionResearchBot:
                     else _DenyUltraGptrPort()
                 )
             local_port = override.get("local_port") or _EngineLocalBatchPort(
-                self.searcher, budget_guard=self._hold_supplement_reserve)
+                self.searcher, budget_guard=self._hold_supplement_reserve,
+                enable_batch_search=bool(self.cfg.get("enable_batch_search", True)))
             sink = override.get("sink") or _EngineTraceSink(
                 getattr(self, "_search_tracer", None)
             )
@@ -2276,7 +2280,9 @@ class FusionResearchBot:
             except Exception as e:
                 logger.debug(f"[Meili索引] 写入跳过: {e}")
 
-        if self.search_batches:
+        if self.search_batches and not self.cfg.get("enable_batch_search", True):
+            logger.info(f"[批次搜索] enable_batch_search=false，跳过{len(self.search_batches)}个批次")
+        elif self.search_batches:
             # 预算按实际外部查询在 SearchManager 提交前逐条预留，不能按批数预扣。
             batch_count = len(self.search_batches)
             batch_results = []
