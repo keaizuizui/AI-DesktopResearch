@@ -824,6 +824,38 @@ def test_no_unconsumed_supplement_means_no_coverage_note():
     assert "素材覆盖说明" not in bot.chapters_md[0]
 
 
+def test_density_path_attributes_materials_by_gap_indices():
+    class DensityLLM:
+        available = True
+
+        def plan(self, *args, **kwargs):
+            return json.dumps([
+                {"query": f"无糖茶细分查询{i} 2026", "gaps": [i]} for i in range(3)
+            ], ensure_ascii=False)
+
+        def fast(self, *args, **kwargs):
+            return "8"
+
+    state = engine.ResearchState(search_budget=3)
+    adapter = FakeAdapter(results=True)
+    manager = make_manager(state, adapter=adapter)
+    manager.llm = DensityLLM()
+    bot = make_bot(state, manager, {"auto_supplement": True, "search_density_top_k": 3})
+    bot._auto_assign_chapter_materials = lambda: None
+    coverage = {
+        f"方向{i}": {"status": "空缺", "name": f"缺口{i}", "query": f"无糖茶 缺口{i} 2026"}
+        for i in range(3)
+    }
+
+    bot.auto_supplement_for_gaps(coverage)
+
+    needs = bot._gap_ledger.needs_by_stage("plan_gap_supplement")
+    assert len(needs) == 3
+    assert all(len(n.material_ids) == 1 for n in needs)
+    assert len({n.material_ids[0] for n in needs}) == 3
+    assert all(n.status == "deferred" and n.reason == "not_consumed" for n in needs)
+
+
 def test_density_path_coverage_note_counts_unique_materials():
     class DensityLLM:
         available = True

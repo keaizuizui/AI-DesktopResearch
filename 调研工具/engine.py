@@ -2732,9 +2732,42 @@ class FusionResearchBot:
                 added_list = list(added) if added is not None else list(density_results)
                 if added_list:
                     density_ids = self._material_ids_of(added_list)
-                    for need in gap_needs:
-                        self._mark_gap_need(need, "deferred", reason="not_consumed",
-                                            material_ids=density_ids)
+                    # [Phase4 P2-8] 优先按 search_density 透传的缺口下标归因；缺失时兼容旧行为。
+                    by_need = {}
+                    unattributed = 0
+                    for material in added_list:
+                        mid = getattr(material, "material_id", "")
+                        idxs = getattr(material, "gap_indices", None)
+                        matched = []
+                        if mid and isinstance(idxs, (list, tuple)):
+                            for idx in idxs:
+                                if isinstance(idx, int) and 0 <= idx < len(gap_needs):
+                                    need = gap_needs[idx]
+                                    if need is not None:
+                                        matched.append(need)
+                        if matched:
+                            for need in matched:
+                                by_need.setdefault(need.need_id, []).append(mid)
+                        else:
+                            unattributed += 1
+                    if by_need:
+                        for need in gap_needs:
+                            if need is None:
+                                continue
+                            mids = by_need.get(need.need_id, [])
+                            if mids:
+                                self._mark_gap_need(need, "deferred", reason="not_consumed",
+                                                    material_ids=mids)
+                            else:
+                                self._mark_gap_need(need, "deferred",
+                                                    reason="density_unattributed")
+                        if unattributed:
+                            logger.info(
+                                f"[搜索密度深挖] {unattributed} 条素材未标注缺口归因，未挂接缺口")
+                    else:
+                        for need in gap_needs:
+                            self._mark_gap_need(need, "deferred", reason="not_consumed",
+                                                material_ids=density_ids)
                 else:
                     for need in gap_needs:
                         self._mark_gap_need(need, "rejected", reason="duplicate")

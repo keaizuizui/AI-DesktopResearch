@@ -2289,9 +2289,10 @@ class SearchManager:
 
 【输出要求】
 - 至少生成15个具体查询
+- 每条查询用 "gaps":[0,1] 标注它服务的缺口下标（对应【缺口列表】顺序，可多选，至少一个）
 - 只输出纯JSON数组，不要解释文字
 - 标准格式：
-[{{"query":"具体搜索查询","angle":"时间/主体/反向","expected_info":"预期获取的信息类型"}}]"""
+[{{"query":"具体搜索查询","angle":"时间/主体/反向","expected_info":"预期获取的信息类型","gaps":[0]}}]"""
         try:
             raw = self.llm.plan([{"role": "user", "content": prompt}], max_tokens=2000, json_mode=True)
             candidates = safe_json_loads(raw, [])
@@ -2302,12 +2303,26 @@ class SearchManager:
             return []
 
         unique_queries = []
+        gap_indices_by_query = {}
         for c in candidates:
+            if not isinstance(c, dict):
+                continue
             q = c.get("query", "")
             cleaned = self.sanitize_query(q)
             if (cleaned.valid and not self.should_skip(cleaned.query)
                     and cleaned.query not in unique_queries):
                 unique_queries.append(cleaned.query)
+                raw_gaps = c.get("gaps", c.get("gap_indices"))
+                idxs = []
+                if isinstance(raw_gaps, (list, tuple)):
+                    for idx in raw_gaps:
+                        try:
+                            i = int(idx)
+                        except (TypeError, ValueError):
+                            continue
+                        if 0 <= i < len(gaps):
+                            idxs.append(i)
+                gap_indices_by_query[cleaned.query] = sorted(set(idxs))
 
         if not unique_queries:
             return []
@@ -2341,9 +2356,16 @@ class SearchManager:
         top_queries = [q for q, s in scored_queries[:top_k]]
         logger.info(f"[搜索密度] 生成{len(unique_queries)}个候选，执行Top{len(top_queries)}")
         if _trace_ctx is None:  # [Phase4] 默认分支与旧调用逐字等价
-            return self.multi_search(top_queries, max_results=3, workers=5, aggressive=True)
-        return self.multi_search(top_queries, max_results=3, workers=5, aggressive=True,
-                                 _trace_ctx=_trace_ctx)
+            results = self.multi_search(top_queries, max_results=3, workers=5, aggressive=True)
+        else:
+            results = self.multi_search(top_queries, max_results=3, workers=5, aggressive=True,
+                                        _trace_ctx=_trace_ctx)
+        # [Phase4 P2-8] 把查询的缺口归因透传到结果，供引擎按缺口挂接素材。
+        for r in results:
+            q = getattr(r, "query", "")
+            if q in gap_indices_by_query:
+                r.gap_indices = gap_indices_by_query[q]
+        return results
 
     def storm_debate_queries(self, topic: str) -> List[str]:
         if not self.cfg.get("enable_storm_debate", False) or not self.llm.available:
