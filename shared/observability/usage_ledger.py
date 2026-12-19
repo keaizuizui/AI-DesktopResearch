@@ -326,27 +326,28 @@ class UsageLedger:
         gptr = data.get("gptr")
         sessions = gptr.get("sessions") if isinstance(gptr, dict) else None
         if isinstance(sessions, list):
-            for item in sessions:
-                if not isinstance(item, dict):
-                    continue
-                identity = _identity("gptr", item)
-                if identity in self._seeded_identities:
-                    continue
-                self.add_gptr_session(
-                    substudy_id=item.get("substudy_id", ""),
-                    layer=item.get("layer", ""),
-                    gptr_task_id=item.get("gptr_task_id", ""),
-                    gptr_session_id=item.get("gptr_session_id", ""),
-                    elapsed_ms=item.get("elapsed_ms"),
-                    result_count=item.get("result_count"),
-                    bytes_count=item.get("bytes_count"),
-                    usage=item.get("usage"),
-                    estimated_cost=item.get("estimated_cost"),
-                    mode=item.get("mode", ""),
-                    phase=item.get("phase", ""),
-                )
-                self._seeded_identities.add(identity)
-                added += 1
+            with self._lock:
+                for item in sessions:
+                    if not isinstance(item, dict):
+                        continue
+                    identity = _identity("gptr", item)
+                    if identity in self._seeded_identities:
+                        continue
+                    self.add_gptr_session(
+                        substudy_id=item.get("substudy_id", ""),
+                        layer=item.get("layer", ""),
+                        gptr_task_id=item.get("gptr_task_id", ""),
+                        gptr_session_id=item.get("gptr_session_id", ""),
+                        elapsed_ms=item.get("elapsed_ms"),
+                        result_count=item.get("result_count"),
+                        bytes_count=item.get("bytes_count"),
+                        usage=item.get("usage"),
+                        estimated_cost=item.get("estimated_cost"),
+                        mode=item.get("mode", ""),
+                        phase=item.get("phase", ""),
+                    )
+                    self._seeded_identities.add(identity)
+                    added += 1
         return added
 
     def to_dict(self) -> Dict[str, Any]:
