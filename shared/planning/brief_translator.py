@@ -11,6 +11,15 @@ import re
 
 GPTR_BRIEF_PREFIX = "【研究任务书】"
 DEFAULT_BRIEF_MAX_CHARS = 990
+GPTR_QUERY_HARD_LIMIT = 1000  # 服务端 ResearchRequest.query 上限
+REQUIRED_BRIEF_SECTIONS = (
+    "研究目标",
+    "必须回答的问题",
+    "必须找到的数据点",
+    "重点对象与范围",
+    "排除项",
+    "建议信源",
+)
 
 # 任务书正文不得出现的内部工程术语（大小写不敏感匹配英文项）。
 BRIEF_FORBIDDEN_TERMS = (
@@ -89,6 +98,12 @@ def _brief_body(text: str) -> str:
     return stripped
 
 
+def _brief_body_limit(max_chars: int) -> int:
+    """任务书正文字数上限：LLM 按正文计数，且含前缀后不得超过服务端 1000 字硬限。"""
+    limit = int(max_chars or DEFAULT_BRIEF_MAX_CHARS)
+    return max(1, min(limit, GPTR_QUERY_HARD_LIMIT - len(GPTR_BRIEF_PREFIX) - 1))
+
+
 def validate_brief(text: str, max_chars: int = DEFAULT_BRIEF_MAX_CHARS) -> List[str]:
     """校验任务书，返回问题码列表；空列表表示通过。"""
     issues: List[str] = []
@@ -96,9 +111,9 @@ def validate_brief(text: str, max_chars: int = DEFAULT_BRIEF_MAX_CHARS) -> List[
     body = _brief_body(raw)
     if not body:
         issues.append("empty_brief")
-    if len(raw) > int(max_chars):
+    if len(body) > _brief_body_limit(max_chars):
         issues.append("too_long")
-    for section in ("研究目标", "必须回答的问题", "必须找到的数据点"):
+    for section in REQUIRED_BRIEF_SECTIONS:
         if section not in body:
             issues.append(f"missing_section:{section}")
     issues.extend(_forbidden_issues(raw))
@@ -138,13 +153,19 @@ def sanitize_fallback_brief(
             continue
         kept.append(value)
     body = "\n".join(kept).strip()
+    subject = str(topic or "").strip()
+    if not subject or _forbidden_issues(subject):
+        subject = "研究主题"
+    objective = (
+        f"研究目标：围绕{subject}检索并整理可核验的事实与数据。\n"
+        "必须回答的问题：该主题的关键事实、数据与趋势是什么？\n"
+        "必须找到的数据点：可核验的指标、年份与来源。"
+    )
     if not body:
-        subject = str(topic or "").strip() or "研究主题"
-        body = (
-            f"研究目标：围绕{subject}检索并整理可核验的事实与数据。\n"
-            "必须回答的问题：该主题的关键事实、数据与趋势是什么？\n"
-            "必须找到的数据点：可核验的指标、年份与来源。"
-        )
+        body = objective
+    elif str(topic or "").strip() and "研究目标" not in body:
+        # [Phase6 P3] 降级只剩企业名单/查询线索时，补回可读研究目标。
+        body = objective + "\n" + body
     candidate = f"{GPTR_BRIEF_PREFIX}\n{body}"
     limit = max(len(GPTR_BRIEF_PREFIX) + 1, int(max_chars))
     if len(candidate) > limit:
@@ -154,7 +175,7 @@ def sanitize_fallback_brief(
 
 def build_translation_prompt(unit: ResearchUnit) -> List[Dict[str, str]]:
     """构造翻译层 LLM 消息；要求输出自然语言研究任务书而非 JSON。"""
-    limit = int(unit.max_chars or DEFAULT_BRIEF_MAX_CHARS)
+    limit = _brief_body_limit(unit.max_chars or DEFAULT_BRIEF_MAX_CHARS)
     system = (
         "你是资深研究策划。请把内部研究拆解转写成给外部研究助手（GPT Researcher）"
         "的自然语言研究任务书。外部助手只理解自然语言研究任务，不理解内部层级、"
@@ -211,7 +232,7 @@ def translate_research_unit(
         if attempt > 1 and last_issues:
             feedback = (
                 f"上次输出未通过校验：{'；'.join(dict.fromkeys(last_issues))}。"
-                f"请重写并严格控制在 {int(unit.max_chars or DEFAULT_BRIEF_MAX_CHARS)} 字以内，"
+                f"请重写并严格控制在 {_brief_body_limit(unit.max_chars or DEFAULT_BRIEF_MAX_CHARS)} 字以内，"
                 "保留全部必需小节与关键数据点，删除解释性长句和重复内容。"
             )
             messages.append({"role": "user", "content": feedback})
@@ -234,8 +255,13 @@ def translate_research_unit(
                 text=candidate, ok=True, fallback=False, reasons=[], attempts=attempt)
         reasons.extend(issues)
         last_issues = list(issues)
+    fallback_source = unit.plan_text or unit.title or unit.task_text
+    if unit.unit_kind == "entity" and unit.entities:
+        # [Phase6 P3] 实体单元降级也必须保留企业名单，放在最前避免被长度截断。
+        entity_line = "重点企业：" + "、".join(unit.entities)
+        fallback_source = f"{entity_line}\n{fallback_source}".strip()
     fallback_text = sanitize_fallback_brief(
-        unit.plan_text or unit.title or unit.task_text,
+        fallback_source,
         max_chars=unit.max_chars,
         topic=unit.task_text or unit.title,
     )

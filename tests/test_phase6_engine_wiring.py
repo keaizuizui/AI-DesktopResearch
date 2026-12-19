@@ -257,6 +257,74 @@ def test_adopt_ultra_result_tail_off_keeps_legacy_behavior(tmp_path):
     assert not (artifact_dir / "gptr_brief_audit.json").exists()
 
 
+def test_adopt_ultra_result_keeps_selected_entity_tail_materials(tmp_path):
+    bot = _make_bot(tmp_path, {
+        "output_dir": str(tmp_path),
+        "gptr_tail_governance_enabled": True,
+    })
+    bot.refined_task = "无糖茶渠道研究"
+    bot.topic_keywords = ["无糖茶"]
+    gptr_port = SimpleNamespace(
+        collected_reports=["GPTR report"],
+        collected_briefs=[],
+        collected_tail_materials=[
+            {"material_id": "gptr_ent", "title": "甲企业2025年财报",
+             "url": "https://a.example/fin", "content": "甲企业营收与渠道数据"},
+            {"material_id": "gptr_bad", "title": "汽车销量",
+             "url": "https://b.example/bad", "content": "乘用车出口数据"},
+        ],
+    )
+    entity_layer = SimpleNamespace(
+        stats={"members": ["甲企业"]}, to_dict=lambda: {})
+    plan = SimpleNamespace(
+        ultra_plan_id="ud_1", layers=[entity_layer], batch_mapping=None)
+    store = SimpleNamespace(merge_search_calls=lambda **kwargs: {"envelope": {}})
+    local_port = SimpleNamespace(collected_materials=[])
+    bot._adopt_ultra_result(
+        plan, store, str(tmp_path / "artifacts"), gptr_port, local_port)
+    assert [m.material_id for m in bot.all_materials] == ["gptr_ent"]
+
+
+def test_gptr_port_entity_translation_fallback_keeps_topic_and_entities():
+    cfg = {
+        "gptr_brief_translation_enabled": True,
+        "gptr_tail_governance_enabled": False,
+    }
+    bad = "【超深度子研究简报】层级=实体 macro batch_id=pb_1"
+    searcher = FakeSearcher({})
+    llm = FakeLLM([bad, bad])
+    port = desktop_engine._EngineGptrPort(
+        searcher, llm=llm, cfg=cfg, task_text="无糖茶企业研究")
+    layer_run = _layer_run()
+    layer_run.layer = "entity"
+    layer_run.stats = {"members": ["甲企业", "乙企业"]}
+    asyncio.run(port.submit(layer_run, {"task_id": "t1"}))
+    sent = searcher.deep_calls[0]["refined_task"]
+    assert "无糖茶企业研究" in sent
+    assert "甲企业" in sent and "乙企业" in sent
+
+
+def test_adopt_ultra_result_filters_irrelevant_tail_materials(tmp_path):
+    bot = _make_bot(tmp_path, {
+        "output_dir": str(tmp_path),
+        "gptr_tail_governance_enabled": True,
+    })
+    bot.refined_task = "无糖茶渠道研究"
+    bot.topic_keywords = ["无糖茶"]
+    gptr_port = SimpleNamespace(
+        collected_reports=["GPTR report"],
+        collected_briefs=[],
+        collected_tail_materials=[
+            {"material_id": "gptr_ok", "title": "无糖茶渠道数据",
+             "url": "https://a.example/ok", "content": "无糖茶渠道动销数据"},
+            {"material_id": "gptr_bad", "title": "汽车销量",
+             "url": "https://b.example/bad", "content": "乘用车出口数据"},
+        ],
+    )
+    _adopt(tmp_path, bot, gptr_port)
+    assert [m.material_id for m in bot.all_materials] == ["gptr_ok"]
+
+
 def test_adopt_ultra_result_filters_blacklisted_domains(tmp_path):
     bot = _make_bot(tmp_path, {
         "output_dir": str(tmp_path),
@@ -304,6 +372,10 @@ def test_resolve_gptr_meta_prefers_adapter_and_substantive_check():
     assert desktop_engine._resolve_gptr_meta(searcher)["gptr_task_id"] == "fresh"
     assert desktop_engine._resolve_gptr_meta(
         SimpleNamespace(last_meta={"x": 1})) == {"x": 1}
+    assert desktop_engine._resolve_gptr_meta(
+        SimpleNamespace(last_meta={"gptr_task_id": "fallback"},
+                        gptr=SimpleNamespace(last_meta={}))
+    ) == {"gptr_task_id": "fallback"}
 
     stub = [{"title": "b.example", "url": "https://b.example/y",
              "content": "b.example"}]

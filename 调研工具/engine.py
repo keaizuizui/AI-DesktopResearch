@@ -296,11 +296,12 @@ def _phase3_write_ultra_json(path, payload):  # [Phase3 Step10]
 
 
 def _resolve_gptr_meta(searcher):
-    """[Phase6] 优先读 searcher.gptr.last_meta（生产），fake 只挂 searcher.last_meta。"""
+    """[Phase6] 优先读 searcher.gptr.last_meta（生产），为空时回退 searcher.last_meta。"""
     adapter = getattr(searcher, "gptr", None)
     if adapter is not None and hasattr(adapter, "last_meta"):
         meta = getattr(adapter, "last_meta", None)
-        return meta if isinstance(meta, dict) else {}
+        if isinstance(meta, dict) and meta:
+            return meta
     meta = getattr(searcher, "last_meta", None)
     return meta if isinstance(meta, dict) else {}
 
@@ -386,13 +387,14 @@ class _EngineGptrPort:  # [Phase3 Step10]
     """GPTR 子研究端口：委托 ``SearchManager.deep_research``（Step7 ctx / Step9 身份 meta）。"""
 
     def __init__(self, searcher, llm=None, cfg=None, task_text="",
-                 artifact_dir="", usage_sink=None):
+                 artifact_dir="", usage_sink=None, budget_guard=None):
         self._searcher = searcher
         self._llm = llm
         self._cfg = dict(cfg or {})
         self._task_text = str(task_text or "")
         self._artifact_dir = str(artifact_dir or "")
         self._usage_sink = usage_sink  # [Phase4] usage_sink 可选（默认 None 零变化）
+        self._budget_guard = budget_guard  # [Phase4] GPTR 回退搜索保留额度守卫
         self.collected_reports = []
         self.collected_briefs = []
         self.collected_tail_materials = []
@@ -439,9 +441,16 @@ class _EngineGptrPort:  # [Phase3 Step10]
                 "chars": len(query),
             })
         gptr_started = time.perf_counter()  # [Phase4] 每层 GPTR 会话耗时
-        report = await self._searcher.deep_research(
-            query, query, _trace_ctx=identity
-        )
+        if callable(self._budget_guard):
+            # [Phase4 P2-7] GPTR 失败回退到本地搜索时同样不得耗尽写作期保留额度。
+            with self._budget_guard():
+                report = await self._searcher.deep_research(
+                    query, query, _trace_ctx=identity
+                )
+        else:
+            report = await self._searcher.deep_research(
+                query, query, _trace_ctx=identity
+            )
         gptr_elapsed_ms = (time.perf_counter() - gptr_started) * 1000.0
         # Step9 身份 meta：优先生产 adapter（searcher.gptr.last_meta），fake 挂 searcher.last_meta。
         meta = _resolve_gptr_meta(self._searcher)
@@ -1834,6 +1843,7 @@ class FusionResearchBot:
                         task_text=getattr(self, "refined_task", "") or "",
                         artifact_dir=artifact_dir,
                         usage_sink=self._record_gptr_session,
+                        budget_guard=self._hold_supplement_reserve,
                     )
                     if spend_confirmed
                     else _DenyUltraGptrPort()
@@ -2055,7 +2065,36 @@ class FusionResearchBot:
                         ))
                     else:
                         converted.append(material)
-                self._append_materials(converted)
+                if converted:
+                    reference = getattr(self, "refined_task", "") or ""
+                    if reference or getattr(self, "topic_keywords", None):
+                        entity_anchors = []
+                        for layer in getattr(plan, "layers", []) or []:
+                            stats = getattr(layer, "stats", None)
+                            if not isinstance(stats, dict):
+                                continue
+                            members = stats.get("members")
+                            if isinstance(members, (list, tuple)):
+                                entity_anchors.extend(
+                                    str(name).strip() for name in members
+                                    if str(name).strip())
+
+                        def _tail_relevant(item):
+                            if not isinstance(item, SearchResult):
+                                return True
+                            if self._material_relevant(item, reference):
+                                return True
+                            # [DayReview] 实体层来源可能只提企业名、不含行业词，仍需放行。
+                            text = f"{item.title} {item.content[:2000]}"
+                            return any(name in text for name in entity_anchors)
+
+                        relevant = [item for item in converted if _tail_relevant(item)]
+                        if len(relevant) < len(converted):
+                            logger.info(
+                                f"[GPTR尾巴] 过滤 {len(converted) - len(relevant)} 条与主题无关素材")
+                        converted = relevant
+                if converted:
+                    self._append_materials(converted)
         briefs = list(getattr(gptr_port, "collected_briefs", None) or [])
         if briefs and (
                 self.cfg.get("gptr_brief_translation_enabled")
@@ -2101,7 +2140,9 @@ class FusionResearchBot:
 
         # GPT Researcher 深度研究（plan_text已传入，内部会提取方向+追问构建enriched_query）
         gptr_started = time.perf_counter()  # [Phase4] 常规 GPTR 会话耗时
-        raw_report = await self.searcher.deep_research(self.plan_text, time_anchored)
+        with self._hold_supplement_reserve():
+            # [Phase4 P2-7] GPTR 失败回退到本地搜索时同样不得耗尽写作期保留额度。
+            raw_report = await self.searcher.deep_research(self.plan_text, time_anchored)
         gptr_elapsed_ms = (time.perf_counter() - gptr_started) * 1000.0
         # [Phase4] 常规 GPTR 会话记入用量台账（保留旧 cost_tracker 调用兼容）
         try:
@@ -2303,14 +2344,18 @@ class FusionResearchBot:
         if self.cfg.get("enable_storm_debate", False):
             logger.info("[STORM辩论] 生成多角度查询...")
             storm_queries = self.searcher.storm_debate_queries(self.refined_task)
-            qs = [q for q in (storm_queries or []) if q][: min(8, max(0, self.state.search_budget))]
-            if not qs:
-                logger.warning("[STORM辩论] 搜索预算不足，跳过")
-            else:
-                storm_results = self.searcher.multi_search(
-                    qs, max_results=2, workers=4, aggressive=True,
-                    _trace_ctx={"call_site": "storm", "phase": "storm"},  # [Phase3 Step7] C9
-                )
+            with self._hold_supplement_reserve():
+                # [Phase4 P2-7] STORM 多角度搜索同样不得耗尽写作期保留额度。
+                qs = [q for q in (storm_queries or []) if q][: min(8, max(0, self.state.search_budget))]
+                storm_results = None
+                if not qs:
+                    logger.warning("[STORM辩论] 搜索预算不足，跳过")
+                else:
+                    storm_results = self.searcher.multi_search(
+                        qs, max_results=2, workers=4, aggressive=True,
+                        _trace_ctx={"call_site": "storm", "phase": "storm"},  # [Phase3 Step7] C9
+                    )
+            if qs:
                 if storm_results:
                     logger.info(
                         f"[STORM辩论] 执行{len(qs)}条查询，补充{len(storm_results)}条素材"
@@ -2368,12 +2413,14 @@ class FusionResearchBot:
                     call_kwargs["reserve_search"] = reserve_search
                 if accepts_trace_sink and deep_scrape_sink is not None:
                     call_kwargs["trace_sink"] = deep_scrape_sink
-                if call_kwargs:
-                    scraped = deep_scrape_results(
-                        scrape_input, self.cfg, **call_kwargs)
-                else:
-                    # search agent 接口尚未合入时保留旧深挖行为。
-                    scraped = deep_scrape_results(scrape_input, self.cfg)
+                with self._hold_supplement_reserve():
+                    # [Phase4 P2-7] 深爬外部搜索同样不得耗尽写作期保留额度。
+                    if call_kwargs:
+                        scraped = deep_scrape_results(
+                            scrape_input, self.cfg, **call_kwargs)
+                    else:
+                        # search agent 接口尚未合入时保留旧深挖行为。
+                        scraped = deep_scrape_results(scrape_input, self.cfg)
                 if scraped:
                     # 将抓取到的全文更新到对应素材
                     scraped_map = {s.get("url", ""): s.get("full_content", "") for s in scraped if s.get("full_content")}

@@ -322,3 +322,75 @@ def test_zero_reserve_skip_log_keeps_old_message(tmp_path, caplog):
         asyncio.run(bot.depth_search())
 
     assert "搜索预算已耗尽，跳过1个批次" in caplog.text
+
+
+def test_reserve_guards_regular_gptr_fallback_search(tmp_path):
+    state = ResearchState(search_budget=5)
+    adapter = FakeAdapter(results=True)
+    manager = make_manager(state, adapter=adapter)
+    bot = make_depth_bot(tmp_path, state, manager, {"supplement_reserve_budget": 2})
+
+    async def fake_gptr_fallback(plan_text, refined_task):
+        while state.reserve_budget(1) > 0:
+            pass
+        return ""
+
+    manager.deep_research = fake_gptr_fallback
+    asyncio.run(bot.depth_search())
+
+    assert state.search_budget == 2
+    assert state.search_spent == 3
+
+
+def test_reserve_guards_storm_search(tmp_path):
+    state = ResearchState(search_budget=5)
+    adapter = FakeAdapter(results=True)
+    manager = make_manager(state, adapter=adapter)
+    bot = make_depth_bot(tmp_path, state, manager, {
+        "supplement_reserve_budget": 2,
+        "enable_storm_debate": True,
+    })
+    manager.storm_debate_queries = lambda topic: [
+        f"风暴查询{i} 2026" for i in range(4)]
+
+    def fake_multi(qs, **kwargs):
+        for _ in qs:
+            state.reserve_budget(1)
+        return []
+
+    manager.multi_search = fake_multi
+    asyncio.run(bot.depth_search())
+
+    assert state.search_budget == 2
+    assert state.search_spent == 3
+
+
+def test_ultra_gptr_port_guards_fallback_budget(tmp_path):
+    state = ResearchState(search_budget=5)
+    adapter = FakeAdapter(results=True)
+    manager = make_manager(state, adapter=adapter)
+    bot = make_depth_bot(tmp_path, state, manager, {"supplement_reserve_budget": 2})
+
+    class FakeSearcher:
+        last_meta = {}
+
+        async def deep_research(self, *args, **kwargs):
+            while state.reserve_budget(1) > 0:
+                pass
+            return "Source: https://a.example/x\nTitle: A\nContent: 内容A"
+
+    port = engine._EngineGptrPort(
+        FakeSearcher(), cfg={}, budget_guard=bot._hold_supplement_reserve)
+    layer = SimpleNamespace(
+        substudy_id="ss_test",
+        layer="micro",
+        title="微观层",
+        template_role="pano.micro",
+        gptr_query="旧简报",
+        matrix=SimpleNamespace(batches=[]),
+        stats={},
+    )
+    asyncio.run(port.submit(layer, {"task_id": "t1"}))
+
+    assert state.search_budget == 2
+    assert state.search_spent == 3

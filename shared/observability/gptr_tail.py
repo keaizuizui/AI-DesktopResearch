@@ -157,9 +157,15 @@ def _normalize_usage(raw_usage: Any) -> Dict[str, Any]:
     usage: Dict[str, Any] = {"status": "reported"}
     has_value = False
     for key in keys:
-        if key in raw_usage and raw_usage[key] is not None:
-            usage[key] = raw_usage[key]
-            has_value = True
+        if key not in raw_usage or raw_usage[key] is None:
+            continue
+        value = raw_usage[key]
+        if key == "estimated_cost":
+            # [Phase6 P3] 缺失/零费用按 not_recorded 处理，禁止把 0 当作已报告成本。
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                continue
+        usage[key] = value
+        has_value = True
     if not has_value:
         return {"status": "not_recorded"}
     return usage

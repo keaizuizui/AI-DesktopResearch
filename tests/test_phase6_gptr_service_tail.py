@@ -95,6 +95,43 @@ def test_worker_zero_cost_is_not_recorded(monkeypatch):
     assert task.artifacts["usage"] == {"status": "not_recorded"}
 
 
+def test_worker_scrubs_secret_in_visited_urls(monkeypatch):
+    secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
+
+    class _SecretResearcher(_FakeResearcher):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.visited_urls = {f"https://a.example/x?api_key={secret}"}
+
+    _install_fake(monkeypatch, _SecretResearcher)
+    task = ResearchTask(
+        task_id="t-secret",
+        query="q",
+        config={"return_artifacts": True},
+    )
+    asyncio.run(GPTRWorker().execute_unlocked(task))
+    serialized = str(task.artifacts["visited_urls"])
+    assert secret not in serialized
+    assert "***REDACTED***" in serialized
+
+
+def test_worker_handles_missing_sub_queries(monkeypatch):
+    class _NoSubQueries(_FakeResearcher):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            del self.sub_queries
+
+    _install_fake(monkeypatch, _NoSubQueries)
+    task = ResearchTask(
+        task_id="t-nosub",
+        query="q",
+        config={"return_artifacts": True},
+    )
+    asyncio.run(GPTRWorker().execute_unlocked(task))
+    assert task.artifacts["schema"] == "gptr_tail.v1"
+    assert "sub_queries" not in task.artifacts["meta"]
+
+
 def test_worker_return_artifacts_requires_strict_true(monkeypatch):
     _install_fake(monkeypatch)
     task = ResearchTask(

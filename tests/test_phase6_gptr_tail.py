@@ -113,6 +113,14 @@ def test_missing_usage_is_not_recorded_without_zero_fill():
     assert "estimated_cost" not in tail["usage"]
 
 
+def test_zero_estimated_cost_is_not_recorded():
+    tail = normalize_gptr_envelope({
+        "result": "",
+        "artifacts": {"usage": {"status": "reported", "estimated_cost": 0}},
+    })
+    assert tail["usage"] == {"status": "not_recorded"}
+
+
 def test_tail_scrubs_secrets_and_forces_report_generated_false():
     secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
     raw = {

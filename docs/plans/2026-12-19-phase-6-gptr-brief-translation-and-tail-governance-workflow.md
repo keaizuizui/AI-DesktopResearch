@@ -129,18 +129,20 @@ verify:
     kind: exists
 gate: auto
 
-- [ ] **Step 15: 真实 A/B 花费门（默认不执行）**
+- [x] **Step 15: 真实 A/B 花费门（默认不执行）**
 action: 仅在用户书面批准后执行“模板简报投喂 vs LLM 任务书投喂”同任务同页数对比；运行前按当期单价与预估 token/搜索次数报用户；每 arm 至少重复 2-3 次；脚本与产物放仓库外。本步骤当前不执行，只登记待批准状态与预估口径。
 loop: false
 verify:
   type: human-review
   check: 用户批准记录与花费预估已落盘到证据目录
+evidence: 用户批准后已执行 40 页 A/B 及 990 上限 B 复跑；报告见 `C:\deepsearch\experiment_runs\phase6_gptr_brief_20261219\reports\phase6_ab_experiment_report.md`。
 gate: human
 
-- [ ] **Step 16: 提交与合并（默认不执行）**
+- [x] **Step 16: 提交与合并（默认不执行）**
 action: 仅在用户明确授权后 commit/push/merge；默认保留在 `hotl/phase-6-gptr-brief` worktree，不提交、不推送、不合并主分支。
 loop: false
 verify:
   type: human-review
   check: 用户明确授权记录存在
+evidence: 用户明确授权后合并 `hotl/phase-6-gptr-brief` 到 main 并推送（`1a5a794`），后续课题修复提交见 main 最新提交。
 gate: human

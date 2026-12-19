@@ -11,6 +11,22 @@ import warnings
 import logging
 from typing import Optional
 
+try:
+    from shared.observability.search_trace import scrub_secret_text
+except Exception:  # pragma: no cover - 服务独立部署时回退到等价擦洗
+    import re as _re
+
+    _SECRET_PATTERNS = (
+        _re.compile(r"sk-[A-Za-z0-9]{20,}", _re.IGNORECASE),
+        _re.compile(r"Bearer\s+[A-Za-z0-9._\-]{20,}", _re.IGNORECASE),
+    )
+
+    def scrub_secret_text(value):
+        text = "" if value is None else str(value)
+        for pattern in _SECRET_PATTERNS:
+            text = pattern.sub("***REDACTED***", text)
+        return text
+
 if __package__ and __package__.split(".")[0] == "gptr_service":
     from .queue import ResearchTask, TaskStatus
     from ..config.settings import config, validate_task_llm_config
@@ -293,8 +309,10 @@ class GPTRWorker:
                         visited_urls = []
                         raw_visited = getattr(researcher, "visited_urls", None)
                         if isinstance(raw_visited, (list, tuple, set)):
+                            # [Phase6 P3] API 侧 artifacts 同样擦洗 URL 中的密钥/令牌。
                             visited_urls = list(dict.fromkeys(
-                                str(url).strip() for url in raw_visited if str(url).strip()))
+                                scrub_secret_text(str(url).strip())
+                                for url in raw_visited if str(url).strip()))
                         cost = None
                         get_costs = getattr(researcher, "get_costs", None)
                         if callable(get_costs):
