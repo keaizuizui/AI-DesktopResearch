@@ -16,4 +16,4 @@ def test_docs_and_example_mention_phase6_switches():
         (ROOT / "调研工具" / "research_config.example.json").read_text(encoding="utf-8"))
     assert example["gptr_brief_translation_enabled"] is False
     assert example["gptr_tail_governance_enabled"] is False
-    assert example["gptr_brief_max_chars"] == 900
+    assert example["gptr_brief_max_chars"] == 990

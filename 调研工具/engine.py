@@ -417,7 +417,7 @@ class _EngineGptrPort:  # [Phase3 Step10]
             unit = build_research_unit_from_layer(
                 layer_run,
                 task_text=self._task_text,
-                max_chars=int(self._cfg.get("gptr_brief_max_chars", 900) or 900),
+                max_chars=int(self._cfg.get("gptr_brief_max_chars", 990) or 990),
             )
             brief_result = await asyncio.to_thread(
                 translate_research_unit,

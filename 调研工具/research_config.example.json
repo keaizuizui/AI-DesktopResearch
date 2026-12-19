@@ -59,7 +59,7 @@
   "gptr_task_timeout": 600,
   "gptr_brief_translation_enabled": false,
   "gptr_tail_governance_enabled": false,
-  "gptr_brief_max_chars": 900,
+  "gptr_brief_max_chars": 990,
   "ultra_depth_mode": "off",
   "ultra_min_pages": 40,
   "ultra_template": "pano_three_layer",

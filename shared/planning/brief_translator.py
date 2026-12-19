@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional
 import re
 
 GPTR_BRIEF_PREFIX = "【研究任务书】"
-DEFAULT_BRIEF_MAX_CHARS = 900
+DEFAULT_BRIEF_MAX_CHARS = 990
 
 # 任务书正文不得出现的内部工程术语（大小写不敏感匹配英文项）。
 BRIEF_FORBIDDEN_TERMS = (

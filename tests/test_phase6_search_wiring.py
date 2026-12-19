@@ -39,7 +39,7 @@ def _adapter_cfg(**overrides):
 def test_default_config_phase6_switches_are_off():
     assert desktop_config.DEFAULT_CONFIG["gptr_brief_translation_enabled"] is False
     assert desktop_config.DEFAULT_CONFIG["gptr_tail_governance_enabled"] is False
-    assert desktop_config.DEFAULT_CONFIG["gptr_brief_max_chars"] == 900
+    assert desktop_config.DEFAULT_CONFIG["gptr_brief_max_chars"] == 990
 
 
 def test_build_enriched_query_preserves_research_brief_prefix():

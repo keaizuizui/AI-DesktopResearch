@@ -4,7 +4,7 @@ intent: >-
   人话任务书翻译层，治理 GPTR 自带的摘要/信源尾巴（吸纳结构化证据与用量、停止重复生产
   整篇报告），并修复超深度三层 GPTR 产出未进入素材池的断点。
 success_criteria: >-
-  翻译层输出不超过 900 字、无内部工程术语的自然语言研究任务书（企业按家给问题清单）；
+  翻译层输出不超过 990 字、无内部工程术语的自然语言研究任务书（企业按家给问题清单）；
   GPTR 按请求返回结构化尾巴且不调用 write_report；超深度三层 GPTR 产出经结构化解析进入
   素材池并可追溯 substudy_id/layer；默认开关关闭时全量测试无新增失败；真实 A/B 另行批准。
 risk_level: high
@@ -32,7 +32,7 @@ verify:
 gate: auto
 
 - [x] **Step 3: 实现翻译层**
-action: 新建 `shared/planning/brief_translator.py`（纯标准库，不 import 桌面、不读密钥）。实现：常量 `GPTR_BRIEF_PREFIX="【研究任务书】"`、`DEFAULT_BRIEF_MAX_CHARS=900`；`ResearchUnit`（task_text、unit_kind、title、layer、template_role、entities、batch_titles、queries、plan_text、focus、max_chars）；`TranslationResult`（text、ok、fallback、reasons、attempts）；`build_translation_prompt(unit)`；`validate_brief(text, max_chars=900)`（返回问题列表：空、超长、禁词）；`sanitize_fallback_brief(text, max_chars=900)`；`translate_research_unit(unit, llm_call, max_attempts=2)`（调用 `llm_call(messages)`；剥代码围栏；校验；失败重试；最终失败回退清洗文本并置 fallback）；`build_research_unit_from_layer(layer_run, task_text="", plan_text="", entities=None, max_chars=900)`（从 duck-typed layer_run 提取 title/layer/template_role/matrix batches 标题与 queries；entities 优先用参数或 `stats.get("members")`）。禁词至少含 `macro`、`meso`、`micro`、`宏观`、`中观`、`微观`、`【超深度子研究简报】`、`模板角色`、`batch_id`、`plan_id`、`substudy_id`、`ultra_plan_id`、`层级=`、`跨产物 join`、`resume 比对`。任务书 prompt 明确：用自然语言写研究任务书；企业单元逐家列出具体问题与必查数据点；不输出 JSON/解释；总长不超过 max_chars。
+action: 新建 `shared/planning/brief_translator.py`（纯标准库，不 import 桌面、不读密钥）。实现：常量 `GPTR_BRIEF_PREFIX="【研究任务书】"`、`DEFAULT_BRIEF_MAX_CHARS=990`；`ResearchUnit`（task_text、unit_kind、title、layer、template_role、entities、batch_titles、queries、plan_text、focus、max_chars）；`TranslationResult`（text、ok、fallback、reasons、attempts）；`build_translation_prompt(unit)`；`validate_brief(text, max_chars=990)`（返回问题列表：空、超长、禁词）；`sanitize_fallback_brief(text, max_chars=990)`；`translate_research_unit(unit, llm_call, max_attempts=2)`（调用 `llm_call(messages)`；剥代码围栏；校验；失败重试；最终失败回退清洗文本并置 fallback）；`build_research_unit_from_layer(layer_run, task_text="", plan_text="", entities=None, max_chars=990)`（从 duck-typed layer_run 提取 title/layer/template_role/matrix batches 标题与 queries；entities 优先用参数或 `stats.get("members")`）。禁词至少含 `macro`、`meso`、`micro`、`宏观`、`中观`、`微观`、`【超深度子研究简报】`、`模板角色`、`batch_id`、`plan_id`、`substudy_id`、`ultra_plan_id`、`层级=`、`跨产物 join`、`resume 比对`。任务书 prompt 明确：用自然语言写研究任务书；企业单元逐家列出具体问题与必查数据点；不输出 JSON/解释；总长不超过 max_chars。
 loop: until tests pass
 max_iterations: 3
 verify: python -m pytest tests/test_phase6_brief_translator.py -q
@@ -73,7 +73,7 @@ verify: python -m pytest tests/test_phase6_gptr_service_tail.py tests/test_fourt
 gate: auto
 
 - [x] **Step 8: 桌面配置与搜索接线测试（先写测试）**
-action: 新建 `tests/test_phase6_search_wiring.py`。覆盖：① `DEFAULT_CONFIG` 含 `gptr_brief_translation_enabled is False`、`gptr_tail_governance_enabled is False`、`gptr_brief_max_chars == 900`；② `_build_enriched_query` 对以 `【研究任务书】` 开头的多行文本原样返回（≤1000），不被 150 字截断；③ `_prepare_gptr_query` 对任务书放行多行并限制 1000 字、擦洗形如 `sk-` 的密钥串；④ `_gptr_request_config` 默认键集合不含 `return_artifacts`，尾巴开关开启时含 `return_artifacts=True`；⑤ `_research_round` 的 query 截断上限对任务书为 1000（用 fake client 记录收到的 query）。
+action: 新建 `tests/test_phase6_search_wiring.py`。覆盖：① `DEFAULT_CONFIG` 含 `gptr_brief_translation_enabled is False`、`gptr_tail_governance_enabled is False`、`gptr_brief_max_chars == 990`；② `_build_enriched_query` 对以 `【研究任务书】` 开头的多行文本原样返回（≤1000），不被 150 字截断；③ `_prepare_gptr_query` 对任务书放行多行并限制 1000 字、擦洗形如 `sk-` 的密钥串；④ `_gptr_request_config` 默认键集合不含 `return_artifacts`，尾巴开关开启时含 `return_artifacts=True`；⑤ `_research_round` 的 query 截断上限对任务书为 1000（用 fake client 记录收到的 query）。
 loop: false
 verify:
   type: artifact
@@ -83,7 +83,7 @@ verify:
 gate: auto
 
 - [x] **Step 9: 实现桌面配置与搜索接线**
-action: 修改 `调研工具/config.py`：在 `DEFAULT_CONFIG` 增加 `gptr_brief_translation_enabled: False`、`gptr_tail_governance_enabled: False`、`gptr_brief_max_chars: 900`（注释注明默认关闭、Phase 6）。修改 `调研工具/research_config.example.json`：补这三个键的示例值（默认 false/false/900）。修改 `调研工具/search.py`：导入 `GPTR_BRIEF_PREFIX`；`_build_enriched_query` 识别任务书前缀原样 `[:1000]`；`_prepare_gptr_query` 对任务书前缀做密钥擦洗/控制字符清理并 `[:1000]`；`_research_round` 的 `query_cap` 对超深度简报或任务书用 1000；`_gptr_request_config` 在 `gptr_tail_governance_enabled` 为真时加 `return_artifacts=True`。默认关闭时请求键与行为不变。
+action: 修改 `调研工具/config.py`：在 `DEFAULT_CONFIG` 增加 `gptr_brief_translation_enabled: False`、`gptr_tail_governance_enabled: False`、`gptr_brief_max_chars: 990`（注释注明默认关闭、Phase 6）。修改 `调研工具/research_config.example.json`：补这三个键的示例值（默认 false/false/990）。修改 `调研工具/search.py`：导入 `GPTR_BRIEF_PREFIX`；`_build_enriched_query` 识别任务书前缀原样 `[:1000]`；`_prepare_gptr_query` 对任务书前缀做密钥擦洗/控制字符清理并 `[:1000]`；`_research_round` 的 `query_cap` 对超深度简报或任务书用 1000；`_gptr_request_config` 在 `gptr_tail_governance_enabled` 为真时加 `return_artifacts=True`。默认关闭时请求键与行为不变。
 loop: until tests pass
 max_iterations: 3
 verify: python -m pytest tests/test_phase6_search_wiring.py tests/test_phase3_engine_wiring.py -q
