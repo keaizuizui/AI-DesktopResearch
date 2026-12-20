@@ -48,6 +48,33 @@ def search_key_env_name(provider: Optional[str]) -> Optional[str]:
     return SEARCH_KEY_ENV_BY_PROVIDER.get(str(provider or "").strip().lower())
 
 
+# GPTR 内部研究参数由环境变量生效（Config._set_attributes 读取 os.getenv）。
+# 任务 config 中的同名键在执行期间映射为这些 env，退出后由 _task_environment 恢复。
+RESEARCH_ENV_OVERRIDES = (
+    ("max_iterations", "MAX_ITERATIONS", 1, 100),
+    ("max_subtopics", "MAX_SUBTOPICS", 1, 20),
+    ("deep_research_breadth", "DEEP_RESEARCH_BREADTH", 1, 20),
+    ("deep_research_depth", "DEEP_RESEARCH_DEPTH", 1, 10),
+    ("deep_research_concurrency", "DEEP_RESEARCH_CONCURRENCY", 1, 20),
+)
+
+
+def research_env_overrides(task_config: dict) -> dict:
+    """把任务级研究参数映射为 GPTR 读取的环境变量（非法值忽略）。"""
+    overrides = {}
+    for cfg_key, env_key, low, high in RESEARCH_ENV_OVERRIDES:
+        value = (task_config or {}).get(cfg_key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            ivalue = int(value)
+        except (TypeError, ValueError):
+            continue
+        if low <= ivalue <= high:
+            overrides[env_key] = str(ivalue)
+    return overrides
+
+
 class GPTRWorker:
     """
     GPT-Researcher 执行器
@@ -159,6 +186,8 @@ class GPTRWorker:
             if language:
                 overrides["LANGUAGE"] = str(language)
 
+            overrides.update(research_env_overrides(task_config))
+
             os.environ.update(overrides)
             yield
         finally:
@@ -188,6 +217,7 @@ class GPTRWorker:
         if task_config.get("max_search_results") is not None:
             value = max(1, int(task_config["max_search_results"]))
             os.environ["MAX_SEARCH_RESULTS_PER_QUERY"] = str(value)
+        os.environ.update(research_env_overrides(task_config))
 
     async def execute_unlocked(self, task: ResearchTask) -> str:
         """调用方持有 _execution_lock，且已完成 started/执行超时计时。"""

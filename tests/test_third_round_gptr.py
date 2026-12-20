@@ -272,6 +272,104 @@ def test_worker_restores_env_and_keeps_search_credentials_separate(monkeypatch):
     assert os.environ["MAX_SEARCH_RESULTS_PER_QUERY"] == "5"
 
 
+def test_worker_applies_research_env_overrides_and_restores(monkeypatch):
+    defaults = {
+        "MAX_ITERATIONS": "3",
+        "MAX_SUBTOPICS": "3",
+        "DEEP_RESEARCH_BREADTH": "3",
+        "DEEP_RESEARCH_DEPTH": "2",
+        "DEEP_RESEARCH_CONCURRENCY": "4",
+    }
+    for key, value in defaults.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(config.service, "min_report_chars", 1)
+
+    captured = {}
+
+    class FakeResearcher:
+        def __init__(self, query, **kwargs):
+            pass
+
+        async def conduct_research(self):
+            for key in defaults:
+                captured[key] = os.environ.get(key)
+            return "报告" * 100
+
+    fake_module = types.ModuleType("gpt_researcher")
+    fake_module.GPTResearcher = FakeResearcher
+    monkeypatch.setitem(sys.modules, "gpt_researcher", fake_module)
+
+    task = ResearchTask(
+        task_id="research-params",
+        query="q",
+        config={
+            "max_iterations": 5,
+            "max_subtopics": 4,
+            "deep_research_breadth": 6,
+            "deep_research_depth": 3,
+            "deep_research_concurrency": 2,
+        },
+        timeout=5,
+    )
+
+    asyncio.run(GPTRWorker().execute(task))
+
+    assert captured == {
+        "MAX_ITERATIONS": "5",
+        "MAX_SUBTOPICS": "4",
+        "DEEP_RESEARCH_BREADTH": "6",
+        "DEEP_RESEARCH_DEPTH": "3",
+        "DEEP_RESEARCH_CONCURRENCY": "2",
+    }
+    for key, value in defaults.items():
+        assert os.environ[key] == value
+
+
+def test_worker_ignores_invalid_research_env_overrides(monkeypatch):
+    defaults = {
+        "MAX_ITERATIONS": "3",
+        "MAX_SUBTOPICS": "3",
+        "DEEP_RESEARCH_BREADTH": "3",
+        "DEEP_RESEARCH_DEPTH": "2",
+        "DEEP_RESEARCH_CONCURRENCY": "4",
+    }
+    for key, value in defaults.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(config.service, "min_report_chars", 1)
+
+    captured = {}
+
+    class FakeResearcher:
+        def __init__(self, query, **kwargs):
+            pass
+
+        async def conduct_research(self):
+            for key in defaults:
+                captured[key] = os.environ.get(key)
+            return "报告" * 100
+
+    fake_module = types.ModuleType("gpt_researcher")
+    fake_module.GPTResearcher = FakeResearcher
+    monkeypatch.setitem(sys.modules, "gpt_researcher", fake_module)
+
+    task = ResearchTask(
+        task_id="research-params-invalid",
+        query="q",
+        config={
+            "max_iterations": 0,
+            "max_subtopics": "bad",
+            "deep_research_breadth": 999,
+            "deep_research_depth": True,
+            "deep_research_concurrency": -1,
+        },
+        timeout=5,
+    )
+
+    asyncio.run(GPTRWorker().execute(task))
+
+    assert captured == defaults
+
+
 def test_worker_does_not_replace_search_key_with_task_llm_key(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "global-search")
     monkeypatch.setattr(config.search, "deepseek_api_key", "global-search")
