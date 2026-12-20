@@ -1613,18 +1613,33 @@ class FusionResearchBot:
             self.search_batches = self.search_batches[:hint]
 
     def _parse_search_batches(self, plan_text: str) -> List[Dict]:
-        """从计划书文本解析搜索批次（支持【批次】格式）"""
+        """从计划书文本解析搜索批次（支持【批次N】标题与批次N-标题格式）"""
         batches = []
-        batch_blocks = re.split(r'(?:【?批次|Batch)[\s]*[\d一二三四五]+[\s]*[】]?[：:\-]', plan_text)
+        # 【批次1】标题（】后可直接跟标题文字）与 批次1-标题 / 批次1：标题 均识别
+        batch_blocks = re.split(
+            r'(?:【批次|批次|Batch)[\s]*[\d一二三四五]+[\s]*(?:】[：:\-]?|[：:\-])',
+            plan_text,
+        )
         for block in batch_blocks[1:]:
             lines = [l.strip() for l in block.split('\n') if l.strip() and not l.strip().startswith('【')]
             queries = []
-            for line in lines[:8]:
-                q = re.sub(r'^[-\d\.\s]*', '', line).strip()
+            for line in lines:
+                if re.match(r'^#{1,6}\s', line):
+                    break
+                # 只去掉列表序号与行首符号，避免把查询开头的年份（如 2025）误删
+                q = re.sub(r'^[-\*\s]*(?:\d+[.、)]\s*)?', '', line).strip().strip('`*').strip()
+                # 跳过批次标题与轮次/目的分组行，避免占查询名额与预算
+                if re.match(r'^(宏观层|中观层|微观层|交叉与参照)[：:\-]', q):
+                    continue
+                if re.match(r'^(第[一二三四五六七八九十\d]+轮|迭代目的)[（(：:]', q):
+                    continue
                 if len(q) > 5 and len(q) < 100:
                     queries.append(q)
+                if len(queries) >= 8:
+                    break
             if queries:
-                batches.append({"queries": queries[:8], "max_results": int(self.cfg.get("max_search_results", 5)), "description": lines[0][:40] if lines else ""})
+                desc = lines[0].strip('*`# ').strip() if lines else ""
+                batches.append({"queries": queries[:8], "max_results": int(self.cfg.get("max_search_results", 5)), "description": desc[:40]})
 
         if not batches:
             # 计划书没有【批次】格式时用主题词兜底，避免把任务原文切成碎片当查询

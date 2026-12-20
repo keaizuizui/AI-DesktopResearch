@@ -378,19 +378,51 @@ def _legacy_batches_for_text(text):
     return engine.FusionResearchBot._parse_search_batches(bot, text)
 
 
-def test_legacy_engine_parser_characterization_all_fallback():
+def test_legacy_engine_parser_characterization_brackets_and_fallback():
+    """旧解析器兼容【批次N】标题格式；仅无批次样本走主题词兜底。"""
     samples = _corpus()["samples"]
     assert len(samples) == 4
     for sample in samples:
         batches = _legacy_batches_for_text(sample["plan_text"])
-        assert len(batches) == 3, sample["sample_id"]
-        assert [b["description"] for b in batches] == ["宏观层", "中观层", "微观层"], \
-            sample["sample_id"]
-        assert all(len(b["queries"]) == 2 for b in batches), sample["sample_id"]
         assert all(
             set(b.keys()) == {"queries", "max_results", "description"}
             for b in batches
         ), sample["sample_id"]
+        if "批次" in sample["plan_text"]:
+            assert len(batches) >= 3, sample["sample_id"]
+            assert all(len(b["description"]) > 3 for b in batches), sample["sample_id"]
+            assert all(len(b["queries"]) >= 3 for b in batches), sample["sample_id"]
+            assert all(
+                not q.startswith(("宏观层：", "中观层：", "微观层：", "第一轮", "第二轮"))
+                for b in batches for q in b["queries"]
+            ), sample["sample_id"]
+        else:
+            assert len(batches) == 3, sample["sample_id"]
+            assert [b["description"] for b in batches] == ["宏观层", "中观层", "微观层"], \
+                sample["sample_id"]
+            assert all(len(b["queries"]) == 2 for b in batches), sample["sample_id"]
+
+
+def test_legacy_parser_handles_bracket_batch_format_and_cleans_queries():
+    text = (
+        "### 【搜索批次规划】\n\n"
+        "【批次1】宏观层：总量与增速\n\n"
+        "第一轮（口径）\n"
+        "1. `2025 无糖茶 市场规模 增速`\n"
+        "2. **无糖茶 品牌 份额 2025**\n\n"
+        "【批次2】中观层：竞争格局\n"
+        "- 无糖茶 头部品牌 竞争 格局\n\n"
+        "### 【核心追问】\n"
+        "- 这段不应成为查询词\n"
+    )
+    batches = _legacy_batches_for_text(text)
+    assert len(batches) == 2
+    assert batches[0]["description"].startswith("宏观层")
+    assert batches[0]["queries"] == [
+        "2025 无糖茶 市场规模 增速",
+        "无糖茶 品牌 份额 2025",
+    ]
+    assert batches[1]["queries"] == ["无糖茶 头部品牌 竞争 格局"]
 
 
 def test_new_parser_coverage_not_below_legacy_on_corpus():
@@ -398,7 +430,7 @@ def test_new_parser_coverage_not_below_legacy_on_corpus():
     for sample in _corpus()["samples"]:
         legacy_batches = _legacy_batches_for_text(sample["plan_text"])
         new_plan = planning.parse_decomposition_plan(sample["plan_text"])
-        assert len(legacy_batches) == 3
+        assert len(legacy_batches) >= 3
         assert len(new_plan.batches) >= len(legacy_batches), sample["sample_id"]
 
 
