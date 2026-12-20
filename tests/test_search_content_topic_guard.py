@@ -50,6 +50,18 @@ ENGLISH_PAPER_CONTENT = (
     "This study examines how left-behind experience affects mental health and marital satisfaction among "
     "rural migrant workers, using longitudinal survey data and structural equation modeling. " * 3
 )
+ENGLISH_MATCHED_CONTENT = (
+    "Nongfu Spring leads China's sugar-free ready-to-drink tea market. "
+    "According to Zhongtai Securities, as of June 2025 Nongfu Spring's market share rose to 79.36%, "
+    "and together with Suntory it accounted for 87.3% of the sugar-free RTD tea market, "
+    "while second-tier brands fell to 12.7%. " * 3
+)
+ENGLISH_UNRELATED_PAPER = (
+    "Frontiers | The impact of left-behind experience on the mental health and marital satisfaction\n"
+    "ORIGINAL RESEARCH article\n"
+    "This study examines how left-behind experience affects mental health and marital satisfaction among "
+    "rural migrant workers, using longitudinal survey data and structural equation modeling. " * 4
+)
 NAV_GARBAGE_CONTENT = (
     "关键词： ⇒ 阅读全文 作者： 来源： 编辑： 序号 时间 地区 地区路径 指标 指标数值 指标单位 "
     "趋势 趋势数值 趋势单位 相关文章: 作者的其他文章: 我要评论: 已有 0条评论 AI 可以针对当前文章继续提问 "
@@ -109,6 +121,26 @@ def test_content_matches_topic_rejects_unrelated_and_accepts_matched():
     assert search_module.content_matches_topic(TEA_TITLE, TEA_SNIPPET, AI_PAPER_CONTENT) is False
     assert search_module.content_matches_topic(TEA_TITLE, TEA_SNIPPET, ENGLISH_PAPER_CONTENT) is False
     assert search_module.content_matches_topic(TEA_TITLE, TEA_SNIPPET, NAV_GARBAGE_CONTENT) is False
+
+
+def test_content_matches_topic_allows_cross_language_english_body_with_shared_facts():
+    # 中文标题/摘要 + 英文正文：数字/关键词重叠足够时不应因语言差异被拒
+    assert search_module.content_matches_topic(TEA_TITLE, TEA_SNIPPET, ENGLISH_MATCHED_CONTENT) is True
+
+
+def test_content_matches_topic_rejects_unrelated_english_paper_without_overlap():
+    assert search_module.content_matches_topic(TEA_TITLE, TEA_SNIPPET, ENGLISH_UNRELATED_PAPER) is False
+
+
+def test_url_identity_key_normalizes_host_and_fragment_but_keeps_path_case():
+    key = search_module._url_identity_key
+    # 不同 path 大小写不合并
+    assert key("https://example.com/ReportA") != key("https://example.com/reporta")
+    # scheme/host 大小写等价，fragment 去除
+    assert key("HTTPS://Example.COM/ReportA#sec-1") == key("https://example.com/ReportA")
+    # query 大小写保留，fragment 仍去除
+    assert key("https://example.com/ReportA?Id=AbC#frag") == key("https://example.com/ReportA?Id=AbC")
+    assert key("https://example.com/ReportA?Id=AbC") != key("https://example.com/ReportA?id=abc")
 
 
 def test_guard_content_with_snippet_falls_back_to_snippet():
@@ -285,6 +317,26 @@ def test_parse_research_to_materials_keeps_matched_content():
 
     assert len(mats) == 1
     assert mats[0]["content"] == matched
+
+
+def test_parse_research_to_materials_does_not_mix_case_different_source_paths():
+    report = (
+        "Source: https://www.sgpjbg.com/ReportA\n"
+        "Title: 报告A\n"
+        "Content: ReportA_UNIQUE_FACT 1058亿元。\n\n"
+        "Source: https://www.sgpjbg.com/reporta\n"
+        "Title: 报告B\n"
+        "Content: reporta_UNIQUE_FACT 2350亿元。\n"
+    )
+    title = "勤策宽口径2025年无糖茶1058亿元，茶饮料总盘约2350亿元，无糖茶占45%"
+    payload = [_gptr_material(title, ENGLISH_PAPER_CONTENT, url="https://www.sgpjbg.com/reporta")]
+    llm = _FakePlanLLM(json.dumps(payload, ensure_ascii=False))
+
+    mats = search_module.parse_research_to_materials(report, llm, "fake-plan-model")
+
+    assert len(mats) == 1
+    assert "reporta_UNIQUE_FACT" in mats[0]["content"]
+    assert "ReportA_UNIQUE_FACT" not in mats[0]["content"]
 
 
 # ─── 6. 无语义转载查询在预留入口拒绝 ────────────────────────────────────

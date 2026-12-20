@@ -99,6 +99,24 @@ class DeepSeekAdapter(SharedProviderAdapter):
         self.log_label = "DeepSeekAdapter"
 
 
+def _url_identity_key(url: str) -> str:
+    """来源 URL 身份键：仅 scheme/host 转小写，保留 path/query 大小写，去 fragment。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw.split("#", 1)[0]
+    if not parts.scheme or not parts.netloc:
+        return raw.split("#", 1)[0]
+    return urlunsplit((
+        parts.scheme.lower(), parts.netloc.lower(),
+        parts.path, parts.query, "",
+    ))
+
+
 # ─── 正文主题一致性守卫 ───────────────────────────────────────────────
 # 抓取正文/LLM 正文写入 content 前，与标题+摘要做轻量相关性检查，拦截
 # 串页、无关论文、导航模板等错配正文；不引入第三方依赖。
@@ -133,8 +151,8 @@ def _cjk_ratio(text: str) -> float:
 def content_matches_topic(title: str, snippet: str, content: str) -> bool:
     """判断候选正文是否与标题/摘要主题一致（保守判定，宁放勿杀）。
 
-    1. 明显语言错配：中文参考 + 纯拉丁正文（或反之）且正文足够长；
-    2. 主题词元重叠：参考文本词元充足时，正文至少命中一定比例。
+    主题词元重叠：参考文本词元充足时，正文至少命中一定比例；不因语言差异
+    本身拒绝跨语言正文，候选为拉丁正文时改用参考中的英文词/数字词元判定。
     参考文本过短/为空、正文为空时不做否定判定。
     """
     candidate = str(content or "").strip()
@@ -143,18 +161,27 @@ def content_matches_topic(title: str, snippet: str, content: str) -> bool:
         return True
     cand_head = candidate[:2000]
     ref_head = reference[:1200]
-    if len(cand_head) >= 200:
-        ref_cjk, cand_cjk = _cjk_ratio(ref_head), _cjk_ratio(cand_head)
-        if (ref_cjk >= 0.3 and cand_cjk < 0.05) or (cand_cjk >= 0.3 and ref_cjk < 0.05):
-            return False
     ref_tokens = _topic_tokens(ref_head)
-    if len(ref_tokens) < _TOPIC_MIN_REF_TOKENS:
+    is_latin_candidate = _cjk_ratio(cand_head) < 0.05
+    if len(ref_tokens) < _TOPIC_MIN_REF_TOKENS and not is_latin_candidate:
         return True
     cand_tokens = _topic_tokens(cand_head)
     if not cand_tokens:
         return False
-    overlap = len(ref_tokens & cand_tokens) / len(ref_tokens)
-    return overlap >= _TOPIC_MIN_OVERLAP
+    if len(ref_tokens) >= _TOPIC_MIN_REF_TOKENS:
+        overlap = len(ref_tokens & cand_tokens) / len(ref_tokens)
+        if overlap >= _TOPIC_MIN_OVERLAP:
+            return True
+    if is_latin_candidate:
+        # 跨语言来源（如中文标题/摘要 + 英文正文）：中文 2-gram 无法与拉丁词元
+        # 互命中，改用参考侧英文词/数字词元判定，避免仅凭语言差异误杀。
+        ref_latin = {t for t in ref_tokens if t.isascii()}
+        if len(ref_latin) < 2:
+            return True
+        cand_latin = {t for t in cand_tokens if t.isascii()}
+        hits = len(ref_latin & cand_latin)
+        return hits >= 2 and hits / len(ref_latin) >= _TOPIC_MIN_OVERLAP
+    return False
 
 
 def guard_content_with_snippet(title: str, snippet: str, content: str) -> str:
@@ -292,7 +319,7 @@ class PlaywrightEnhancer:
 
     @staticmethod
     def _topic_url_key(url: str) -> str:
-        return str(url or "").split("#", 1)[0].strip().lower()
+        return _url_identity_key(url)
 
     def register_topic_context(self, url: str, title: str, snippet: str = "") -> None:
         """登记 URL 对应的标题/摘要，供 extract_article 返回前做主题一致性守卫。"""
@@ -1449,7 +1476,7 @@ def _report_source_contexts(raw_report: str) -> Dict[str, str]:
         if not url.lower().startswith(("http://", "https://")):
             continue
         rest = block[len(url):].lstrip(" |\r\n")[:1500]
-        key = url.split("#", 1)[0].strip().lower()
+        key = _url_identity_key(url)
         if key and len(rest) > len(contexts.get(key, "")):
             contexts[key] = rest
     return contexts
@@ -1584,7 +1611,7 @@ def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str
         content = str(m.get("content", "") or "").strip()
         own_snippet = str(m.get("snippet", "") or "").strip()
         source_snippet = _source_block_snippet(
-            source_contexts.get(url.split("#", 1)[0].strip().lower(), ""))
+            source_contexts.get(_url_identity_key(url), ""))
         fallback = own_snippet or source_snippet or title
         if not content:
             m["content"] = fallback

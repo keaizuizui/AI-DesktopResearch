@@ -6071,9 +6071,13 @@ class FusionResearchBot:
             f"[EditorAgent] {scope}统稿达到 token 上限（max_tokens={max_tokens}），提高预算重试")
         retry_meta: Dict[str, object] = {}
         retry_tokens = min(16000, max(max_tokens * 2, max_tokens + 2000))
-        retried = self._agent_call(
-            "editor", [{"role": "user", "content": self._editor_prompt(text, scope)}],
-            max_tokens=retry_tokens, chunk_index=chunk_index, response_meta=retry_meta)
+        try:
+            retried = self._agent_call(
+                "editor", [{"role": "user", "content": self._editor_prompt(text, scope)}],
+                max_tokens=retry_tokens, chunk_index=chunk_index, response_meta=retry_meta)
+        except Exception as e:
+            logger.warning(f"[EditorAgent] {scope}提高预算重试失败，保留原稿: {e}")
+            return "", "fallback"
         if retry_meta.get("finish_reason") != "length" and (retried or "").strip():
             return retried, "ok"
         words = count_words(text)
@@ -6085,8 +6089,13 @@ class FusionResearchBot:
         merged: List[str] = []
         edited_any = False
         for sub_idx, sub in enumerate(sub_chunks, 1):
-            sub_text, sub_state = self._editor_rewrite_text(
-                sub, f"{scope}-子片{sub_idx}", chunk_index=chunk_index, depth=depth + 1)
+            try:
+                sub_text, sub_state = self._editor_rewrite_text(
+                    sub, f"{scope}-子片{sub_idx}", chunk_index=chunk_index, depth=depth + 1)
+            except Exception as e:
+                logger.warning(
+                    f"[EditorAgent] {scope}-子片{sub_idx}统稿失败，保留子片原文: {e}")
+                sub_text, sub_state = "", "fallback"
             if sub_state == "ok" and sub_text.strip():
                 merged.append(sub_text.strip())
                 edited_any = True
@@ -7200,6 +7209,41 @@ class FusionResearchBot:
 
         return result
 
+    @staticmethod
+    def _cross_chapter_conflict_remains(
+        issue: Dict, before_content: str, content: str
+    ) -> bool:
+        """按 issue 复核旧值/冲突句是否仍原样存在于替换后的章节中。"""
+        detail = " ".join(
+            str(issue.get(key, "") or "")
+            for key in ("detail", "type", "suggestion", "location")
+        )
+        tokens: List[str] = []
+        for m in re.finditer(
+            r"(\d+(?:\.\d+)?)\s*(%|个百分点|亿|万|元|美元|家|个|人次)?", detail
+        ):
+            number, unit = m.group(1), m.group(2) or ""
+            if not unit:
+                # 年份、章节编号等定位信息不是矛盾数值，避免整章句子被误判命中。
+                if detail[m.end():m.end() + 1] in ("章", "节", "页", "年", "月", "日"):
+                    continue
+                if re.fullmatch(r"(?:19|20)\d{2}", number):
+                    continue
+            token = f"{number}{unit}"
+            if token and token not in tokens:
+                tokens.append(token)
+        if not tokens:
+            return True
+        sentences = [
+            s.strip()
+            for s in re.split(r"[。！？!?\n]+", before_content or "")
+            if s.strip()
+        ]
+        relevant = [s for s in sentences if any(t in s for t in tokens)]
+        if not relevant:
+            return True
+        return any(s in (content or "") for s in relevant)
+
     def _fix_cross_chapter_conflicts(self, issues: List[Dict]) -> int:
         """对跨章数据矛盾做一次尽力修正：LLM 给出句子级替换，确定性应用到章节。
 
@@ -7233,6 +7277,7 @@ class FusionResearchBot:
         fixed_total = 0
         for ch_no, ch_issues in by_chapter.items():
             content = self.chapters_md[ch_no - 1]
+            before_content = content
             if len(content) < 80:
                 fix_report["unresolved"].extend(ch_issues)
                 continue
@@ -7268,10 +7313,19 @@ class FusionResearchBot:
                 self.chapters_md[ch_no - 1] = content
                 fixed_total += applied
                 fix_report["chapters"][ch_no] = applied
+                remaining = [
+                    issue for issue in ch_issues
+                    if self._cross_chapter_conflict_remains(
+                        issue, before_content, content)
+                ]
+                if remaining:
+                    fix_report["unresolved"].extend(remaining)
                 if applied:
                     logger.info(f"[跨章修正] 第{ch_no}章处理完成，修正 {applied} 处")
+                    if remaining:
+                        logger.warning(
+                            f"[跨章修正] 第{ch_no}章仍有 {len(remaining)} 处矛盾未能解决")
                 else:
-                    fix_report["unresolved"].extend(ch_issues)
                     logger.warning(f"[跨章修正] 第{ch_no}章未产生可应用的句子级修正")
             except Exception as e:
                 fix_report["unresolved"].extend(ch_issues)
@@ -9348,7 +9402,12 @@ class FusionResearchBot:
         if not tm:
             for material in (getattr(self, "all_materials", None) or [])[:6]:
                 data = material.to_dict() if hasattr(material, "to_dict") else material
-                if isinstance(data, dict) and self._material_has_content(data):
+                if not isinstance(data, dict):
+                    continue
+                # SearchResult.to_dict() 为扁平结构，统一包装成 meta 形状后再校验/返回。
+                if "meta" not in data:
+                    data = {"meta": data}
+                if self._material_has_content(data):
                     tm.append(data)
         return tm[:6]
 
@@ -9408,6 +9467,40 @@ class FusionResearchBot:
             + "\n".join(lines)
         )
 
+    @staticmethod
+    def _chapter_identity_matches(text: str, title: str) -> bool:
+        """校验候选正文标题/编号与大纲目标章节一致。"""
+        expected = str(title or "").strip()
+        if not expected:
+            return True
+        match = re.search(r"^\s{0,3}#{1,6}\s+(.+?)\s*$", text or "", re.MULTILINE)
+        if not match:
+            return False
+        actual = match.group(1).strip()
+
+        cn_digits = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+                     "六": 6, "七": 7, "八": 8, "九": 9}
+
+        def _num_prefix(value: str) -> int:
+            m = re.match(
+                r"^\s*第\s*([0-9一二三四五六七八九十百]+)\s*[章节回部分]", value or "")
+            if not m:
+                return 0
+            raw = m.group(1)
+            if raw.isdigit():
+                return int(raw)
+            if "十" in raw:
+                left, _, right = raw.partition("十")
+                tens = cn_digits.get(left, 1) if left else 1
+                return tens * 10 + (cn_digits.get(right, 0) if right else 0)
+            return cn_digits.get(raw, 0)
+
+        expected_num, actual_num = _num_prefix(expected), _num_prefix(actual)
+        if expected_num and actual_num and expected_num != actual_num:
+            return False
+        from chapter_guard import _title_similarity
+        return _title_similarity(actual, expected) >= 0.55
+
     def _repair_empty_chapters_for_acceptance(self, chapter_validation: Dict) -> List[str]:
         """最终验收前对空正文/占位章节做一次修复，避免单章空稿中止整任务。
 
@@ -9433,6 +9526,10 @@ class FusionResearchBot:
             ch = chapters[outline_idx]
             title = ch.get("title", f"第{outline_idx+1}章")
             candidate = self._regenerate_chapter_for_acceptance(outline_idx, ch)
+            if candidate and not self._chapter_identity_matches(candidate, title):
+                logger.warning(
+                    f"[写作验收] 第{outline_idx+1}章「{title}」重写候选标题不匹配，放弃候选")
+                candidate = ""
             if not candidate:
                 extractor = getattr(self, "_extract_section_from_draft", None)
                 draft_section = ""
@@ -9444,9 +9541,13 @@ class FusionResearchBot:
                     except Exception:
                         draft_section = ""
                 if draft_section and not self._is_placeholder_chapter(draft_section):
-                    if not re.search(r"^\s{0,3}#{1,3}\s+", draft_section, re.MULTILINE):
-                        draft_section = f"### {title}\n\n{draft_section}"
-                    candidate = draft_section
+                    if self._chapter_identity_matches(draft_section, title):
+                        if not re.search(r"^\s{0,3}#{1,3}\s+", draft_section, re.MULTILINE):
+                            draft_section = f"### {title}\n\n{draft_section}"
+                        candidate = draft_section
+                    else:
+                        logger.warning(
+                            f"[写作验收] 第{outline_idx+1}章「{title}」草稿片段标题不匹配，改用素材摘录兜底")
             if not candidate:
                 candidate = self._compose_chapter_from_materials(ch)
             if not candidate:
@@ -9894,9 +9995,11 @@ class FusionResearchBot:
             logger.warning(f"[模式提炼] 跳过: {e}")
             patterns_md = ""
         reference_md = self._generate_reference_list()
+        reference_slot = None
         if patterns_md:
             self.chapters_md.append(patterns_md)
         if reference_md:
+            reference_slot = len(self.chapters_md)
             self.chapters_md.append(reference_md)
 
         # 写作完成前的最后结构契约：元回复、空章、严重截断和引用堆积不得
@@ -9906,6 +10009,13 @@ class FusionResearchBot:
             # 单章空正文先尝试一次重试/已有草稿/素材兜底，避免直接中止整个任务。
             if self._repair_empty_chapters_for_acceptance(chapter_validation):
                 chapter_validation = self._chapter_acceptance_issues()
+                # 修复可能为正文新增素材引用编号，原位重生成参考文献保持编号一致。
+                regenerated = self._generate_reference_list()
+                if regenerated:
+                    if reference_slot is not None and reference_slot < len(self.chapters_md):
+                        self.chapters_md[reference_slot] = regenerated
+                    else:
+                        self.chapters_md.append(regenerated)
         self._chapter_validation = chapter_validation
         if not chapter_validation["valid"]:
             invalid = chapter_validation.get("invalid_indices", [])

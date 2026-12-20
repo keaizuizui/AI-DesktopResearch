@@ -549,6 +549,54 @@ def test_meta_commentary_sentence_numbers_are_not_extracted_as_claims():
         assert claims[0].status == ClaimStatus.SUPPORTED
 
 
+def test_business_negation_clause_does_not_drop_positive_fact_metric():
+    materials = [_material("公司直营门店增至500家。")]
+    cases = (
+        ("公司不再使用加盟模式，直营门店增至500家。", ClaimStatus.UNSUPPORTED),
+        ("公司不再使用加盟模式，直营门店增至500家[1]。", ClaimStatus.SUPPORTED),
+    )
+    for sentence, expected_status in cases:
+        ledger = ClaimLedger()
+        claims = extract_claims_from_llm(
+            sentence,
+            writer="report.chapter_0",
+            ledger=ledger,
+            materials=materials,
+        )
+        assert [claim.value for claim in claims] == ["500家"]
+        assert claims[0].status == expected_status
+
+
+def test_meta_commentary_clause_only_skips_metrics_in_that_clause():
+    materials = [_material("2025年市场规模达368.47亿元，公司直营门店增至500家。")]
+    cases = (
+        (
+            "原稿中“市占率79.36%、与三得利合计87.3%”的说法存在口径疑点，"
+            "本稿已予剔除，2025年市场规模达368.47亿元[1]。",
+            "368.47亿元",
+        ),
+        (
+            "本稿已予剔除市占率79.36%、87.3%等数据，"
+            "2025年市场规模达368.47亿元[1]。",
+            "368.47亿元",
+        ),
+        (
+            "公司不再使用该组数据（79.36%、87.3%），直营门店增至500家[1]。",
+            "500家",
+        ),
+    )
+    for sentence, expected_value in cases:
+        ledger = ClaimLedger()
+        claims = extract_claims_from_llm(
+            sentence,
+            writer="report.chapter_0",
+            ledger=ledger,
+            materials=materials,
+        )
+        assert [claim.value for claim in claims] == [expected_value]
+        assert claims[0].status == ClaimStatus.SUPPORTED
+
+
 def test_gate_statistics_only_count_report_claims():
     ledger = ClaimLedger()
     ledger.register_claim(

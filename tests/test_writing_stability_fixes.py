@@ -156,6 +156,20 @@ def test_step_write_and_polish_continues_after_empty_chapter_repair():
 
 def test_denoise_rewrite_placeholder_keeps_original_chapter():
     original = "### 市场规模\n\n" + VALID_SENTENCE * 10
+    writer_calls = []
+
+    def agent_call(role, messages, **kwargs):
+        if role == "factcheck":
+            return json.dumps([{
+                "claim": "市场规模持续扩张",
+                "missing": "最新市场规模数据",
+                "query": "2025 市场规模 数据",
+            }], ensure_ascii=False)
+        if role == "writer":
+            writer_calls.append(role)
+            return ""
+        return ""
+
     bot = bare_bot(
         cfg={"enable_expand_gap_fill": True},
         state=SimpleNamespace(search_budget=5),
@@ -169,12 +183,13 @@ def test_denoise_rewrite_placeholder_keeps_original_chapter():
         _is_valid_search_query=lambda q: True,
         _search_within_budget=lambda *args, **kwargs: (
             [SimpleNamespace(title="新素材", content="补充事实100亿元", query="q")], ["q"]),
-        _agent_call=lambda role, messages, **kwargs: "",
+        _agent_call=agent_call,
     )
 
     result = bot.chapter_level_denoise(original, "市场规模")
 
     assert result == original
+    assert writer_calls == ["writer"]
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +290,56 @@ def test_editorial_review_splits_retry_when_length_persists():
     assert "被截断的统稿" not in out[0]
 
 
+def test_editorial_review_retry_timeout_falls_back_to_original():
+    source = "### 市场规模\n\n" + "2025 年市场规模为 100 亿元[1]。" * 80
+    calls = []
+
+    def agent_call(role, messages, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            kwargs["response_meta"]["finish_reason"] = "length"
+            return "### 市场规模\n\n被截断的统稿"
+        raise TimeoutError("editor retry timeout")
+
+    bot = bare_bot(
+        cfg={"editor_chunk_words": 100000},
+        _agent_call=agent_call,
+        _coverage_notes=[],
+    )
+
+    out = bot._editorial_review([source])
+
+    assert len(calls) == 2
+    assert out == [source]
+    assert "被截断的统稿" not in out[0]
+    assert any("token 上限" in note for note in bot._coverage_notes)
+
+
+def test_editorial_review_subchunk_timeout_keeps_original_subchunk():
+    source = "### 市场规模\n\n" + "2025 年市场规模为 100 亿元[1]。" * 80
+    prompts = []
+
+    def agent_call(role, messages, **kwargs):
+        prompt = messages[0]["content"]
+        prompts.append(prompt)
+        if "子片" in prompt:
+            raise TimeoutError("subchunk timeout")
+        kwargs["response_meta"]["finish_reason"] = "length"
+        return "### 市场规模\n\n被截断的统稿"
+
+    bot = bare_bot(
+        cfg={"editor_chunk_words": 100000},
+        _agent_call=agent_call,
+        _coverage_notes=[],
+    )
+
+    out = bot._editorial_review([source])
+
+    assert any("子片" in prompt for prompt in prompts)
+    assert out == [source]
+    assert "被截断的统稿" not in out[0]
+
+
 def test_editorial_review_chapters_retries_length_truncated_candidate():
     source = "### 市场规模\n\n" + "2025 年市场规模为 100 亿元[1]。" * 30
     calls = []
@@ -336,6 +401,42 @@ def test_cross_chapter_conflict_fix_is_applied_and_recorded():
     assert "增速范围 10.0% ~ 80.0%" in prompts[0]
     assert bot._last_cross_chapter_fix["fixed"] == 1
     assert bot._last_cross_chapter_fix["unresolved"] == []
+
+
+def test_cross_chapter_conflict_fix_keeps_remaining_issue_unresolved():
+    padding = "公开资料显示行业结构持续调整，企业合规投入稳步增加。"
+    chapters = [
+        "### 第一章\n\n2025 年行业规模增速为 10.0%，头部企业保持领先。"
+        "2024 年营收增速为 90.0%，区域差异明显。" + padding * 3,
+    ]
+    issue_fixed = {
+        "chapter": 1,
+        "type": "增速大幅波动",
+        "detail": "增速范围 10.0% ~ 80.0%，差异70.0个百分点",
+    }
+    issue_remaining = {
+        "chapter": 1,
+        "type": "跨章矛盾",
+        "detail": "营收增速 90.0% 与第2章 20.0% 不一致",
+    }
+
+    def agent_call(role, messages, **kwargs):
+        return json.dumps({"fixes": [{
+            "old": "2025 年行业规模增速为 10.0%，头部企业保持领先。",
+            "new": "2025 年行业规模增速在 10.0%–80.0% 区间，头部企业保持领先。",
+        }]}, ensure_ascii=False)
+
+    bot = bare_bot(
+        chapters_md=list(chapters),
+        llm=SimpleNamespace(available=True),
+        _agent_call=agent_call,
+    )
+
+    fixed = bot._fix_cross_chapter_conflicts([issue_fixed, issue_remaining])
+
+    assert fixed == 1
+    assert "10.0%–80.0%" in bot.chapters_md[0]
+    assert bot._last_cross_chapter_fix["unresolved"] == [issue_remaining]
 
 
 def test_step_quality_check_records_and_annotates_unresolved_conflicts():
@@ -433,3 +534,128 @@ def test_quality_scorer_citation_support_ratio_matches_gate_claim_filter():
 
     assert result["citation_support_ratio"] == 0.67
     assert result["citation_support_ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# 5) 验收兜底：素材回退、参考文献补齐与草稿章节身份校验
+# ---------------------------------------------------------------------------
+
+def test_fallback_materials_for_chapter_uses_flat_search_result_without_memory():
+    from shared.search.models import SearchResult
+
+    material = SearchResult(
+        title="来源A",
+        url="https://example.com/a",
+        content="2025年市场规模为100亿元。",
+    )
+    bot = bare_bot(memory=None, all_materials=[material])
+
+    tm = bot._fallback_materials_for_chapter(
+        {"title": "核心发现", "points": [], "material_idxs": []})
+
+    assert tm
+    assert tm[0]["meta"]["content"] == "2025年市场规模为100亿元。"
+    assert tm[0]["meta"]["material_id"] == material.material_id
+
+
+def test_step_write_and_polish_regenerates_references_after_chapter_repair():
+    materials = [
+        SimpleNamespace(
+            material_id=f"mat_{i}",
+            title=f"来源{i}",
+            url=f"https://example.com/{i}",
+            tier="A",
+            source="web",
+            llm_score=8.0,
+        )
+        for i in range(1, 61)
+    ]
+    meta60 = {
+        "material_id": "mat_60",
+        "title": "来源60",
+        "url": "https://example.com/60",
+        "content": "2025年市场规模为100亿元。",
+    }
+    bot = bare_bot(
+        outline={"chapters": [{
+            "title": "核心发现", "pages": 1, "material_idxs": ["mat_60"],
+        }]},
+        chapters_md=[],
+        zero_draft="",
+        final_draft="",
+        all_materials=materials,
+        memory=SimpleNamespace(get_by_ids=lambda refs: [{"meta": meta60}]),
+        _agent_call=lambda *args, **kwargs: "",
+        _persist_chapter=lambda *args: None,
+    )
+    bot.write_chapters = lambda draft: setattr(bot, "chapters_md", [""])
+    bot._denoise_chapters_parallel = lambda chapters, titles: list(chapters)
+    bot.final_gap_check = lambda: []
+    bot._structure_review = lambda: None
+    bot._ensure_chapter_integrity = lambda: None
+    bot._synthesize_patterns = lambda: ""
+    bot._extract_report_claims = lambda: None
+    bot._persist_chapters = lambda: None
+
+    bot._step_write_and_polish()
+
+    assert bot._chapter_validation["valid"] is True
+    assert "[60]" in bot.chapters_md[0]
+    assert len(bot.chapters_md) == 2
+    assert "[60]" in bot.chapters_md[1]
+    assert "**来源60**" in bot.chapters_md[1]
+
+
+def test_repair_empty_chapter_rejects_mismatched_draft_and_uses_materials():
+    from shared.search.models import SearchResult
+
+    chapter_one = "### 第一章\n\n" + VALID_SENTENCE * 10
+    material = SearchResult(
+        title="来源A",
+        url="https://example.com/a",
+        content="2025年市场规模为100亿元。",
+    )
+    bot = bare_bot(
+        outline={"chapters": [
+            {"title": "第一章", "pages": 1, "material_idxs": []},
+            {"title": "第二章", "pages": 1, "material_idxs": []},
+        ]},
+        chapters_md=[chapter_one, ""],
+        zero_draft=chapter_one,
+        all_materials=[material],
+        memory=None,
+        _agent_call=lambda *args, **kwargs: "",
+        _persist_chapter=lambda *args: None,
+    )
+    validation = bot._chapter_acceptance_issues()
+    assert validation["invalid_indices"] == [1]
+
+    repaired = bot._repair_empty_chapters_for_acceptance(validation)
+
+    assert repaired
+    assert "2025年市场规模为100亿元" in bot.chapters_md[1]
+    assert "公开数据显示市场规模持续扩张" not in bot.chapters_md[1]
+
+
+def test_repair_empty_chapter_uses_matching_draft_section():
+    chapter_one = "### 第一章\n\n" + VALID_SENTENCE * 10
+    chapter_two = "### 第二章\n\n" + "骨架草稿中的第二章事实陈述。" * 10
+    bot = bare_bot(
+        outline={"chapters": [
+            {"title": "第一章", "pages": 1, "material_idxs": []},
+            {"title": "第二章", "pages": 1, "material_idxs": []},
+        ]},
+        chapters_md=[chapter_one, ""],
+        zero_draft=chapter_one + "\n\n" + chapter_two,
+        all_materials=[],
+        memory=None,
+        _agent_call=lambda *args, **kwargs: "",
+        _persist_chapter=lambda *args: None,
+    )
+    validation = bot._chapter_acceptance_issues()
+    assert validation["invalid_indices"] == [1]
+
+    repaired = bot._repair_empty_chapters_for_acceptance(validation)
+
+    assert repaired
+    assert "骨架草稿中的第二章事实陈述" in bot.chapters_md[1]

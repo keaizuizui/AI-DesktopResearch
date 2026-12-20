@@ -998,7 +998,9 @@ def _claim_source_from_citation(
 
 
 _META_COMMENT_STRONG_RE = re.compile(
-    r"不再引用|不再以此|不再使用|不再作为|已剔除|已予剔除|予以剔除|"
+    r"不再引用|不再以此|不再作为(?:引用|口径|依据|参考)|"
+    r"不再使用(?:该组|该数据|该数值|该指标|该口径|上述|此组|该批)|"
+    r"已剔除|已予剔除|予以剔除|"
     r"原稿中|原稿引用|未见原始出处|未见该组数据|存在口径疑点|口径疑点|存疑"
 )
 _META_COMMENT_WEAK_RE = re.compile(
@@ -1007,17 +1009,23 @@ _META_COMMENT_WEAK_RE = re.compile(
 
 
 def _is_meta_commentary_sentence(sentence: str) -> bool:
-    """识别报告中对数据口径/取舍的元评论或否定语境句子。
+    """识别整句层面的元评论说明句。
 
-    强标记（不再引用、已剔除、原稿中、未见原始出处、存疑等）单独命中即跳过；
     弱标记（数学张力、审慎引用、说明性引导语等）需至少两种组合命中，避免
     把仅带“口径不同/引用时须标注”的普通事实句误判为说明句。
     """
     text = sentence or ""
-    if _META_COMMENT_STRONG_RE.search(text):
-        return True
     weak_hits = set(_META_COMMENT_WEAK_RE.findall(text))
     return len(weak_hits) >= 2
+
+
+def _is_meta_commentary_fragment(fragment: str) -> bool:
+    """识别单个分句/片段中的强元评论或数据否定标记。
+
+    强标记（不再引用、已剔除、原稿中、未见原始出处、存疑等）只作用于其所在
+    分句，不能因同一句的另一个分句含评论标记而丢弃肯定事实分句。
+    """
+    return bool(_META_COMMENT_STRONG_RE.search(fragment or ""))
 
 
 def extract_claims_from_llm(
@@ -1200,7 +1208,15 @@ def extract_claims_from_llm(
                     clean_positions[clean_start],
                     clean_positions[clean_end - 1] + 1,
                 )
-                _, clause_start, _ = _claim_clause_bounds(sentence, *anchor_span)
+                _, clause_start, clause_end = _claim_clause_bounds(
+                    sentence, *anchor_span
+                )
+                # 强元评论/否定标记只剔除其所在分句中的指标，避免同一句里
+                # 肯定事实分句的数字被连带跳过。
+                if _is_meta_commentary_fragment(
+                    sentence[clause_start:clause_end]
+                ):
+                    continue
                 fact_anchor = sentence[clause_start:anchor_span[0]]
                 indices = _citation_indices_for_claim(
                     sentence, value, anchor_span=anchor_span
