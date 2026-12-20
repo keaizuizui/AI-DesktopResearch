@@ -42,6 +42,47 @@ def test_default_config_phase6_switches_are_off():
     assert desktop_config.DEFAULT_CONFIG["gptr_brief_max_chars"] == 1500
 
 
+def test_default_config_gptr_report_and_research_params():
+    assert desktop_config.DEFAULT_CONFIG["report_type"] == "research_report"
+    assert desktop_config.DEFAULT_CONFIG["report_tone"] == "Objective"
+    assert desktop_config.DEFAULT_CONFIG["gptr_report_format"] == "markdown"
+    assert desktop_config.DEFAULT_CONFIG["gptr_report_source"] == "web"
+    assert desktop_config.DEFAULT_CONFIG["gptr_max_iterations"] == 3
+    assert desktop_config.DEFAULT_CONFIG["gptr_max_subtopics"] == 3
+    assert desktop_config.DEFAULT_CONFIG["gptr_deep_research_breadth"] == 3
+    assert desktop_config.DEFAULT_CONFIG["gptr_deep_research_depth"] == 2
+    assert desktop_config.DEFAULT_CONFIG["gptr_deep_research_concurrency"] == 4
+    assert desktop_config.DEFAULT_CONFIG["gptr_temperature"] == 0.4
+    assert desktop_config.DEFAULT_CONFIG["gptr_reasoning_effort"] == "medium"
+
+
+def test_gptr_request_config_carries_research_params():
+    adapter = desktop_search.GPTRResearcherAdapter(
+        _adapter_cfg(
+            gptr_report_format="apa",
+            gptr_report_source="web",
+            gptr_max_iterations=5,
+            gptr_max_subtopics=4,
+            gptr_deep_research_breadth=6,
+            gptr_deep_research_depth=3,
+            gptr_deep_research_concurrency=2,
+            gptr_temperature=0.2,
+            gptr_reasoning_effort="high",
+        ),
+        SimpleNamespace(),
+    )
+    cfg = adapter._gptr_request_config()
+    assert cfg["report_format"] == "apa"
+    assert cfg["report_source"] == "web"
+    assert cfg["max_iterations"] == 5
+    assert cfg["max_subtopics"] == 4
+    assert cfg["deep_research_breadth"] == 6
+    assert cfg["deep_research_depth"] == 3
+    assert cfg["deep_research_concurrency"] == 2
+    assert cfg["temperature"] == 0.2
+    assert cfg["reasoning_effort"] == "high"
+
+
 def test_build_enriched_query_preserves_research_brief_prefix():
     brief = GPTR_BRIEF_PREFIX + "\n" + "研究目标：了解无糖茶市场。\n" + "必须回答的问题：\n" + "问题" * 900
     out = desktop_search._build_enriched_query(brief, "")

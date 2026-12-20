@@ -884,6 +884,16 @@ class GPTRResearcherAdapter:
             "language": self.cfg.get("language", "chinese"),
             "max_search_results": self.cfg.get("max_search_results", 10),
             "search_provider": self.gptr_retriever,
+            # GPTR 报告/研究参数（服务端 worker 按任务实例覆盖 researcher.cfg）
+            "report_format": self.cfg.get("gptr_report_format", "markdown"),
+            "report_source": self.cfg.get("gptr_report_source", "web"),
+            "max_iterations": self.cfg.get("gptr_max_iterations", 3),
+            "max_subtopics": self.cfg.get("gptr_max_subtopics", 3),
+            "deep_research_breadth": self.cfg.get("gptr_deep_research_breadth", 3),
+            "deep_research_depth": self.cfg.get("gptr_deep_research_depth", 2),
+            "deep_research_concurrency": self.cfg.get("gptr_deep_research_concurrency", 4),
+            "temperature": self.cfg.get("gptr_temperature", 0.4),
+            "reasoning_effort": self.cfg.get("gptr_reasoning_effort", "medium"),
         }
         if self.gptr_retriever == "bocha":
             search_key = (self.cfg.get("bocha_api_key", "")

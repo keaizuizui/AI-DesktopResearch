@@ -86,8 +86,13 @@ router = APIRouter(dependencies=[Depends(require_api_token)])
 class ResearchRequest(BaseModel):
     """研究任务请求"""
     query: str = Field(..., min_length=1, max_length=1500, description="研究查询")
-    report_type: str = Field(default="research_report", description="报告类型")
-    tone: str = Field(default="Objective", description="语气")
+    report_type: str = Field(
+        default="research_report",
+        description="报告类型: research_report/resource_report/outline_report/custom_report/detailed_report/subtopic_report/deep",
+    )
+    report_format: str = Field(default="markdown", max_length=32, description="报告格式（GPTR report_format）")
+    report_source: str = Field(default="web", max_length=32, description="数据源（GPTR report_source）")
+    tone: str = Field(default="Objective", description="语气（Objective/Formal/Analytical 等）")
     config: dict = Field(default_factory=dict, description="任务级配置覆盖")
     priority: int = Field(default=2, ge=1, le=4, description="优先级 1-4")
     timeout: int = Field(default=600, ge=60, le=3600, description="获得执行锁后的研究超时秒数")
@@ -163,6 +168,8 @@ async def submit_research(request: ResearchRequest, background_tasks: Background
             query=request.query,
             report_type=request.report_type,
             tone=request.tone,
+            report_format=request.report_format,
+            report_source=request.report_source,
             config=request.config,
             priority=priority,
             timeout=request.timeout,
@@ -221,6 +228,8 @@ async def submit_batch_research(request: BatchResearchRequest):
                 query=task_req.query,
                 report_type=task_req.report_type,
                 tone=task_req.tone,
+                report_format=task_req.report_format,
+                report_source=task_req.report_source,
                 config=task_req.config,
                 priority=priority,
                 timeout=task_req.timeout,

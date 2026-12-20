@@ -449,7 +449,7 @@ DEFAULT_CONFIG = {
     "output_dir": "",
     "llm_provider": "openai",
     "language": "chinese",
-    "report_type": "deep_report",
+    "report_type": "research_report",
     "max_pages": 25,
     "report_tone": "Objective",
     "max_search_results": 10,
@@ -510,6 +510,16 @@ DEFAULT_CONFIG = {
     "gptr_brief_translation_enabled": False,
     "gptr_tail_governance_enabled": False,
     "gptr_brief_max_chars": 1500,
+    # GPTR 报告/研究参数（默认值与 GPTR 内置默认一致；任务 config 传给服务端按实例覆盖）
+    "gptr_report_format": "markdown",
+    "gptr_report_source": "web",
+    "gptr_max_iterations": 3,
+    "gptr_max_subtopics": 3,
+    "gptr_deep_research_breadth": 3,
+    "gptr_deep_research_depth": 2,
+    "gptr_deep_research_concurrency": 4,
+    "gptr_temperature": 0.4,
+    "gptr_reasoning_effort": "medium",
     
     # ===== 搜索缓存配置 =====
     "enable_search_cache": True,           # 启用搜索缓存

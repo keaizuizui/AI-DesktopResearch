@@ -75,7 +75,7 @@ def test_gptr_override_pure_function_ignores_invalid_and_maps_valid_g():
     assert set(f(3).keys()) == {"max_iterations"}
 
 
-def test_gptr_override_request_config_merge_is_zero_diff_by_default():
+def test_gptr_request_config_defaults_and_layer_override():
     cfg = {
         "plan_model": "plan-m",
         "write_model": "write-m",
@@ -88,20 +88,28 @@ def test_gptr_override_request_config_merge_is_zero_diff_by_default():
     }
     adapter = desktop_search.GPTRResearcherAdapter(cfg, SimpleNamespace())
 
-    # 默认（None）与无参调用逐键一致，且不含 max_iterations。
+    # 默认请求配置包含 GPTR 报告/研究参数（与 GPTR 内置默认一致）。
     base = adapter._gptr_request_config()
-    assert "max_iterations" not in base
+    assert base["max_iterations"] == 3
+    assert base["max_subtopics"] == 3
+    assert base["deep_research_breadth"] == 3
+    assert base["deep_research_depth"] == 2
+    assert base["deep_research_concurrency"] == 4
+    assert base["report_format"] == "markdown"
+    assert base["report_source"] == "web"
+    assert base["temperature"] == 0.4
+    assert base["reasoning_effort"] == "medium"
     assert adapter._gptr_request_config() == base
 
-    # 显式合法 G 才加法 merge；既有键（含独立搜索 Key 路由）不被覆盖/删除。
-    merged = adapter._gptr_request_config(3)
-    assert merged["max_iterations"] == 3
+    # 显式合法 G 才覆盖 max_iterations；既有键（含独立搜索 Key 路由）不被覆盖/删除。
+    merged = adapter._gptr_request_config(5)
+    assert merged["max_iterations"] == 5
     assert merged["strategic_model"] == "plan-m"
     assert merged["fast_model"] == "write-m"
     assert merged["search_api_key"] == "synthetic-search-key"
     assert merged["search_provider"] == "deepseek"
 
-    # 非法 G 不新增键，结果与 base 完全相同（请求快照零 diff）。
+    # 非法 G 不覆盖默认值，结果与 base 完全相同。
     assert adapter._gptr_request_config(0) == base
     assert adapter._gptr_request_config({"gptr_iterations": "bad"}) == base
     assert adapter._gptr_request_config(True) == base
@@ -797,14 +805,14 @@ def test_engine_default_ultra_plan_records_gptr_iterations_none(tmp_path):
     plan = _read_json(artifacts / "ultra_depth_plan.json")
     assert plan["matrix_defaults"]["gptr_iterations"] is None
     assert all(lr["matrix"]["gptr_iterations"] is None for lr in plan["layers"])
-    # 请求侧同样不含 max_iterations（adapter 默认无参调用）。
+    # ultra plan 的层 G 仍为 None；请求侧使用桌面默认研究参数（不再随层 G 变化）。
     adapter = desktop_search.GPTRResearcherAdapter(
         {"plan_model": "m", "write_model": "m", "llm_api_key": "k",
          "llm_base_url": "http://stub.invalid/v1", "language": "chinese",
          "max_search_results": 5, "search_provider": "deepseek",
          "search_api_key": "s"},
         SimpleNamespace())
-    assert "max_iterations" not in adapter._gptr_request_config()
+    assert adapter._gptr_request_config()["max_iterations"] == 3
 
 
 def test_confirm_spend_not_persisted_into_task_state_snapshot(tmp_path):

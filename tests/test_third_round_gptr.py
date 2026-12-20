@@ -287,6 +287,8 @@ def test_worker_applies_task_research_params_to_instance_cfg(monkeypatch):
                 deep_research_breadth=3,
                 deep_research_depth=2,
                 deep_research_concurrency=4,
+                temperature=0.4,
+                reasoning_effort="medium",
             )
             self.max_subtopics = 5
             self.deep_researcher = types.SimpleNamespace(
@@ -299,6 +301,8 @@ def test_worker_applies_task_research_params_to_instance_cfg(monkeypatch):
                 self.cfg.deep_research_breadth,
                 self.cfg.deep_research_depth,
                 self.cfg.deep_research_concurrency,
+                self.cfg.temperature,
+                self.cfg.reasoning_effort,
             )
             captured["max_subtopics"] = self.max_subtopics
             captured["deep"] = (
@@ -321,6 +325,8 @@ def test_worker_applies_task_research_params_to_instance_cfg(monkeypatch):
             "deep_research_breadth": 6,
             "deep_research_depth": 3,
             "deep_research_concurrency": 2,
+            "temperature": 0.2,
+            "reasoning_effort": "high",
         },
         timeout=5,
     )
@@ -328,7 +334,7 @@ def test_worker_applies_task_research_params_to_instance_cfg(monkeypatch):
     asyncio.run(GPTRWorker().execute(task))
 
     assert captured == {
-        "cfg": (5, 4, 6, 3, 2),
+        "cfg": (5, 4, 6, 3, 2, 0.2, "high"),
         "max_subtopics": 4,
         "deep": (6, 3, 2),
     }
@@ -351,6 +357,8 @@ def test_worker_ignores_invalid_task_research_params(monkeypatch):
                 deep_research_breadth=3,
                 deep_research_depth=2,
                 deep_research_concurrency=4,
+                temperature=0.4,
+                reasoning_effort="medium",
             )
             self.max_subtopics = 5
             self.deep_researcher = types.SimpleNamespace(
@@ -363,6 +371,8 @@ def test_worker_ignores_invalid_task_research_params(monkeypatch):
                 self.cfg.deep_research_breadth,
                 self.cfg.deep_research_depth,
                 self.cfg.deep_research_concurrency,
+                self.cfg.temperature,
+                self.cfg.reasoning_effort,
             )
             captured["max_subtopics"] = self.max_subtopics
             captured["deep"] = (
@@ -385,6 +395,8 @@ def test_worker_ignores_invalid_task_research_params(monkeypatch):
             "deep_research_breadth": 999,
             "deep_research_depth": True,
             "deep_research_concurrency": -1,
+            "temperature": 9.9,
+            "reasoning_effort": "extreme",
         },
         timeout=5,
     )
@@ -392,10 +404,82 @@ def test_worker_ignores_invalid_task_research_params(monkeypatch):
     asyncio.run(GPTRWorker().execute(task))
 
     assert captured == {
-        "cfg": (3, 3, 3, 2, 4),
+        "cfg": (3, 3, 3, 2, 4, 0.4, "medium"),
         "max_subtopics": 5,
         "deep": (3, 2, 4),
     }
+
+
+def test_normalize_report_type_and_tone_aliases():
+    from gptr_service.core.worker import normalize_report_type, normalize_tone
+
+    assert normalize_report_type("research_report") == "research_report"
+    assert normalize_report_type("resource_report") == "resource_report"
+    assert normalize_report_type("深度报告") == "deep"
+    assert normalize_report_type("deep_research") == "deep"
+    assert normalize_report_type("deep_report") == "deep"
+    assert normalize_report_type("信源报告") == "resource_report"
+    assert normalize_report_type("详细报告") == "detailed_report"
+    assert normalize_report_type("unknown") == "research_report"
+    assert normalize_report_type(None) == "research_report"
+
+    for value, expected in (
+        ("理性", "Analytical"),
+        ("客观", "Objective"),
+        ("Formal", "Formal"),
+        ("analytical", "Analytical"),
+        ("unknown", "Objective"),
+    ):
+        tone = normalize_tone(value)
+        assert getattr(tone, "name", tone) == expected
+
+
+def test_worker_passes_report_params_and_normalizes_tone(monkeypatch):
+    monkeypatch.setattr(config.service, "min_report_chars", 1)
+    captured = {}
+
+    class FakeResearcher:
+        def __init__(self, query, report_type="research_report",
+                     report_format="markdown", report_source="web",
+                     tone="Objective", **kwargs):
+            captured["report_type"] = report_type
+            captured["report_format"] = report_format
+            captured["report_source"] = report_source
+            captured["tone"] = tone
+
+        async def conduct_research(self):
+            return "报告" * 100
+
+    fake_module = types.ModuleType("gpt_researcher")
+    fake_module.GPTResearcher = FakeResearcher
+    monkeypatch.setitem(sys.modules, "gpt_researcher", fake_module)
+
+    task = ResearchTask(
+        task_id="report-params",
+        query="q",
+        report_type="深度报告",
+        report_format="apa",
+        report_source="web",
+        tone="理性",
+        config={},
+        timeout=5,
+    )
+
+    asyncio.run(GPTRWorker().execute(task))
+
+    assert captured["report_type"] == "deep"
+    assert captured["report_format"] == "apa"
+    assert captured["report_source"] == "web"
+    assert getattr(captured["tone"], "name", captured["tone"]) == "Analytical"
+
+
+def test_research_task_report_format_source_defaults():
+    task = ResearchTask(task_id="t", query="q")
+    assert task.report_format == "markdown"
+    assert task.report_source == "web"
+    data = task.to_dict()
+    assert data["report_format"] == "markdown"
+    assert data["report_source"] == "web"
 
 
 def test_worker_does_not_replace_search_key_with_task_llm_key(monkeypatch):

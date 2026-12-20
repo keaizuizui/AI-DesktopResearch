@@ -48,6 +48,8 @@ class ResearchTask:
     task_id: str
     query: str
     report_type: str = "research_report"
+    report_format: str = "markdown"
+    report_source: str = "web"
     tone: str = "Objective"
     config: Dict[str, Any] = field(default_factory=dict)
     priority: TaskPriority = TaskPriority.NORMAL
@@ -72,6 +74,8 @@ class ResearchTask:
             "task_id": self.task_id,
             "query": self.query,
             "report_type": self.report_type,
+            "report_format": self.report_format,
+            "report_source": self.report_source,
             "tone": self.tone,
             "priority": self.priority.value,
             "timeout": self.timeout,
@@ -144,6 +148,8 @@ class TaskQueue:
                      query: str,
                      report_type: str = "research_report",
                      tone: str = "Objective",
+                     report_format: str = "markdown",
+                     report_source: str = "web",
                      config: Optional[Dict[str, Any]] = None,
                      priority: TaskPriority = TaskPriority.NORMAL,
                      timeout: int = 600,
@@ -172,6 +178,8 @@ class TaskQueue:
             task_id=task_id,
             query=query,
             report_type=report_type,
+            report_format=report_format,
+            report_source=report_source,
             tone=tone,
             config=config or {},
             priority=priority,
@@ -195,6 +203,8 @@ class TaskQueue:
                 query=task_data["query"],
                 report_type=task_data.get("report_type", "research_report"),
                 tone=task_data.get("tone", "Objective"),
+                report_format=task_data.get("report_format", "markdown"),
+                report_source=task_data.get("report_source", "web"),
                 config=task_data.get("config"),
                 priority=TaskPriority(task_data.get("priority", 2)),
                 timeout=task_data.get("timeout", 600),

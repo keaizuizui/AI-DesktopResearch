@@ -86,7 +86,7 @@ AI 不可以：
 
 GPT Researcher 负责完成主要素材的抓取工作。素材抓取完成后，进行去重、分级、评估、聚类，随后生成扩写骨架。
 
-GPTR 的召回质量直接决定素材量：长 query 会被当成整句处理而不拆子查询，所以系统只传「任务主体 + 最多 3 个方向标题」的精简查询；GPTR 内部研究参数（`MAX_ITERATIONS`/`MAX_SUBTOPICS`/`DEEP_RESEARCH_BREADTH|DEPTH|CONCURRENCY`）由 GPTR `Config` 从环境变量读取；服务端 worker 按任务 `config` 中的同名键覆盖该任务实例的 `researcher.cfg` 属性（不写全局 env，不同任务互不影响），未传时沿用服务端启动 env 或 GPTR 默认值；`report_type` 是任务级单值构造参数；PDF 抓取保留，使用 MIT 的 pdfplumber 替代 AGPL 的 PyMuPDFLoader；返回的原始报告按 3000 字分片解析（最多 30000 字，上限 60 条），解析调用关闭推理预算避免 `reasoning_tokens` 挤占输出配额；若 JSON 仍被截断，会从残缺数组中恢复已完整闭合的素材条目；同一来源页面的多条事实会用唯一 URL 片段（`#gptr-N`）保留，避免入库时按 URL 去重被吞掉。
+GPTR 的召回质量直接决定素材量：长 query 会被当成整句处理而不拆子查询，所以系统只传「任务主体 + 最多 3 个方向标题」的精简查询；GPTR 参数已在桌面配置中补齐：`report_type`（默认 `research_report`；可选 `research_report/resource_report/outline_report/custom_report/detailed_report/subtopic_report/deep`，支持 `深度报告`/`信源报告` 等别名）、`report_tone`（默认 `Objective`，支持 `客观`/`理性` 等中文别名，服务端转成 GPTR `Tone` 枚举）、`gptr_report_format`、`gptr_report_source`、`gptr_max_iterations`、`gptr_max_subtopics`、`gptr_deep_research_breadth/depth/concurrency`、`gptr_temperature`、`gptr_reasoning_effort`；服务端 worker 按任务 `config` 覆盖该任务实例的 `researcher.cfg` 属性（不写全局 env，不同任务互不影响），未传时沿用服务端启动 env 或 GPTR 默认值；`report_type` 是任务级单值构造参数；PDF 抓取保留，使用 MIT 的 pdfplumber 替代 AGPL 的 PyMuPDFLoader；返回的原始报告按 3000 字分片解析（最多 30000 字，上限 60 条），解析调用关闭推理预算避免 `reasoning_tokens` 挤占输出配额；若 JSON 仍被截断，会从残缺数组中恢复已完整闭合的素材条目；同一来源页面的多条事实会用唯一 URL 片段（`#gptr-N`）保留，避免入库时按 URL 去重被吞掉。
 
 TTD-DR 框架基于骨架分层注入素材，扩写当前章节；最终所有章节按大纲顺序，注入前层认知串行完成。同时设定写作者、项目经理、审稿者三视角审查产出物，以保证跨章上下文一致。
 

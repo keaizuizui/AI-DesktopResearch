@@ -58,13 +58,95 @@ RESEARCH_PARAM_LIMITS = (
     ("deep_research_depth", 1, 10),
     ("deep_research_concurrency", 1, 20),
 )
+RESEARCH_FLOAT_PARAM_LIMITS = (("temperature", 0.0, 2.0),)
+RESEARCH_ENUM_PARAMS = {"reasoning_effort": ("low", "medium", "high")}
+
+# GPTR ReportType 合法值（gpt_researcher/utils/enum.py）
+REPORT_TYPE_VALUES = (
+    "research_report", "resource_report", "outline_report", "custom_report",
+    "detailed_report", "subtopic_report", "deep",
+)
+REPORT_TYPE_ALIASES = {
+    "research": "research_report",
+    "研究报告": "research_report",
+    "resource": "resource_report",
+    "资源报告": "resource_report",
+    "信源报告": "resource_report",
+    "outline": "outline_report",
+    "大纲报告": "outline_report",
+    "custom": "custom_report",
+    "detailed": "detailed_report",
+    "详细报告": "detailed_report",
+    "subtopic": "subtopic_report",
+    "deep_report": "deep",
+    "deep_research": "deep",
+    "深度报告": "deep",
+    "深度研究": "deep",
+}
+
+# GPTR Tone 枚举名（gpt_researcher/utils/enum.py）
+TONE_NAMES = (
+    "Objective", "Formal", "Analytical", "Persuasive", "Informative",
+    "Explanatory", "Descriptive", "Critical", "Comparative", "Speculative",
+    "Reflective", "Narrative", "Humorous", "Optimistic", "Pessimistic",
+    "Simple", "Casual",
+)
+TONE_ALIASES = {
+    "客观": "Objective", "中立": "Objective",
+    "理性": "Analytical", "分析": "Analytical", "分析型": "Analytical",
+    "正式": "Formal", "学术": "Formal",
+    "说服": "Persuasive", "劝服": "Persuasive",
+    "信息": "Informative", "信息型": "Informative",
+    "解释": "Explanatory", "说明": "Explanatory",
+    "描述": "Descriptive", "描述性": "Descriptive",
+    "批判": "Critical", "批评": "Critical",
+    "比较": "Comparative", "对比": "Comparative",
+    "推测": "Speculative", "思辨": "Speculative",
+    "反思": "Reflective",
+    "叙事": "Narrative", "故事": "Narrative",
+    "幽默": "Humorous", "轻松": "Humorous",
+    "乐观": "Optimistic",
+    "悲观": "Pessimistic",
+    "简单": "Simple", "通俗": "Simple",
+    "随意": "Casual", "口语": "Casual",
+}
+
+
+def normalize_report_type(value) -> str:
+    """把任务报告类型归一化为 GPTR ReportType 合法值；未知值回退 research_report。"""
+    raw = str(value or "").strip()
+    lowered = raw.lower()
+    if lowered in REPORT_TYPE_VALUES:
+        return lowered
+    mapped = REPORT_TYPE_ALIASES.get(raw) or REPORT_TYPE_ALIASES.get(lowered)
+    return mapped or "research_report"
+
+
+def normalize_tone(value):
+    """把任务语气归一化为 GPTR Tone 枚举；枚举不可导入时返回规范名称字符串。"""
+    if value is not None and value.__class__.__name__ == "Tone":
+        return value
+    raw = str(value or "").strip()
+    name = TONE_ALIASES.get(raw, raw)
+    for candidate in TONE_NAMES:
+        if name.lower() == candidate.lower() or name.lower().startswith(candidate.lower() + " ("):
+            name = candidate
+            break
+    else:
+        name = "Objective"
+    try:
+        from gpt_researcher.utils.enum import Tone
+        return Tone[name]
+    except Exception:
+        return name
 
 
 def research_param_overrides(task_config: dict) -> dict:
     """从任务 config 提取合法的 GPTR 研究参数（实例级覆盖，非法值忽略）。"""
     overrides = {}
+    task_config = task_config or {}
     for attr, low, high in RESEARCH_PARAM_LIMITS:
-        value = (task_config or {}).get(attr)
+        value = task_config.get(attr)
         if value is None or isinstance(value, bool):
             continue
         try:
@@ -73,6 +155,23 @@ def research_param_overrides(task_config: dict) -> dict:
             continue
         if low <= ivalue <= high:
             overrides[attr] = ivalue
+    for attr, low, high in RESEARCH_FLOAT_PARAM_LIMITS:
+        value = task_config.get(attr)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            fvalue = float(value)
+        except (TypeError, ValueError):
+            continue
+        if low <= fvalue <= high:
+            overrides[attr] = fvalue
+    for attr, allowed in RESEARCH_ENUM_PARAMS.items():
+        value = task_config.get(attr)
+        if value is None:
+            continue
+        text = str(value).strip().lower()
+        if text in allowed:
+            overrides[attr] = text
     return overrides
 
 
@@ -294,8 +393,10 @@ class GPTRWorker:
 
             researcher = GPTResearcher(
                 query=task.query,
-                report_type=task.report_type,
-                tone=task.tone,
+                report_type=normalize_report_type(task.report_type),
+                report_format=str(getattr(task, "report_format", "") or "markdown"),
+                report_source=str(getattr(task, "report_source", "") or "web"),
+                tone=normalize_tone(task.tone),
             )
 
             if hasattr(researcher, 'cfg') and researcher.cfg is not None:
