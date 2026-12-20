@@ -294,6 +294,7 @@ class MaterialSynthesizer:
         self,
         reports: List[SynthesisReport],
         query: str = "",
+        material_refs: Optional[List[List[int]]] = None,
     ) -> str:
         """
         将多个 SynthesisReport 合并为骨架涌现用的完整简报
@@ -304,6 +305,8 @@ class MaterialSynthesizer:
         Args:
             reports: 综合报告列表
             query: 研究主题
+            material_refs: 可选，与 reports 对齐的每簇可引用全局素材编号
+                （all_materials 的 1 起始编号）
 
         Returns:
             格式化的简报文本
@@ -319,6 +322,9 @@ class MaterialSynthesizer:
 
         for i, report in enumerate(reports, 1):
             lines.append(report.to_prompt_block())
+            if material_refs is not None:
+                refs = material_refs[i - 1] if i - 1 < len(material_refs) else []
+                lines.append(f"可引用素材编号（all_materials 全局 1 起始）: {list(refs or [])}")
             lines.append("")
 
         return "\n".join(lines)

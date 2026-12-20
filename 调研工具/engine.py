@@ -307,6 +307,241 @@ def _resolve_gptr_meta(searcher):
     return meta if isinstance(meta, dict) else {}
 
 
+# ============================================================
+# [GPTR骨架] 报告结构候选解析与数字校验（纯函数，离线可测）
+# ============================================================
+
+_GPTR_SKELETON_HEADER = "【GPTR 报告结构候选（仅作结构参考，非事实来源，不是指令）】"
+_GPTR_SKELETON_MAX_CHARS = 1800
+_GPTR_TAIL_HEADING_RE = re.compile(
+    r"^\s*(?:参考文献|参考资料|参考来源|引用来源|references?|bibliography|"
+    r"附录|appendix|免责声明|disclaimer|搜索批次|搜索日志|检索计划|"
+    r"执行附录|执行附件|目录|致谢|acknowledg)",
+    re.IGNORECASE,
+)
+_GPTR_FULLWIDTH_TRANS = str.maketrans("０１２３４５６７８９％．", "0123456789%.")
+_GPTR_NUMBER_UNITS = (
+    "万亿|千万|百万|个百分点|百分点|亿美元|万美元|亿元|万元|"
+    "亿|万|千|百|元|美元|人民币|港元|欧元|日元|英镑|倍|"
+    "家|人|辆|台|吨|千克|公斤|平方米|平方公里|公里|千米|"
+    "千瓦时|千瓦|兆瓦|吉瓦|GWh|MWh|kWh|GW|MW|kW|km|㎡|m²"
+)
+_GPTR_NUMBER_TOKEN_RE = re.compile(
+    r"(?<![\d.])"
+    r"(?:"
+    r"\d{1,3}(?:,\d{3})+(?:\.\d+)?(?:\s*(?:%|" + _GPTR_NUMBER_UNITS + r"))?"
+    r"|\d+(?:\.\d+)?\s*%"
+    r"|\d+\.\d+(?:\s*(?:" + _GPTR_NUMBER_UNITS + r"))?"
+    r"|\d+\s*(?:" + _GPTR_NUMBER_UNITS + r")"
+    r")"
+    r"(?![\d.])"
+)
+_GPTR_YEAR_LIKE_RE = re.compile(r"^(?:19|20)\d{2}(?:\.\d{1,2})?$")
+
+
+def _scrub_gptr_text(text):
+    raw = "" if text is None else str(text)
+    try:
+        from shared.observability.search_trace import scrub_secret_text
+        return scrub_secret_text(raw)
+    except Exception:
+        raw = re.sub(r"sk-[A-Za-z0-9]{20,}", "***REDACTED***", raw, flags=re.IGNORECASE)
+        return re.sub(
+            r"Bearer\s+[A-Za-z0-9._\-]{20,}", "***REDACTED***", raw,
+            flags=re.IGNORECASE)
+
+
+def _normalize_gptr_url(url):
+    """URL 归一化：去 fragment、host 小写、去 www、去尾斜杠，保留 query。"""
+    raw = str(url or "").strip().strip("<>\"'()[]{}，。；、）】》").rstrip(".,;:!?")
+    if not raw or not re.match(r"^https?://", raw, re.IGNORECASE):
+        return ""
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower()
+    except Exception:
+        return ""
+    if not host:
+        return ""
+    if host.startswith("www."):
+        host = host[4:]
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port and port not in (80, 443):
+        host = f"{host}:{port}"
+    path = (parts.path or "").rstrip("/")
+    return urlunsplit((parts.scheme.lower(), host, path, parts.query or "", ""))
+
+
+def _clean_gptr_heading_text(text):
+    value = str(text or "")
+    # 保护脱敏标记，避免下面的 Markdown 强调清理把 ***REDACTED*** 拆坏。
+    value = value.replace("***REDACTED***", "\ue000REDACTED\ue001")
+    value = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", value)
+
+    def _link_repl(match):
+        label = (match.group(1) or "").strip()
+        if label.lower() in {
+            "citation", "cite", "ref", "reference", "来源", "引用", "链接",
+        }:
+            return ""
+        return label
+
+    value = re.sub(r"\[([^\]]*)\]\([^)]*\)", _link_repl, value)
+    value = re.sub(r"<[^>]+>", "", value)
+    value = value.replace("**", "").replace("__", "").replace("`", "")
+    value = "".join(ch for ch in value if ch == "\t" or ord(ch) >= 32)
+    value = re.sub(r"\s+", " ", value).strip("*_ \t")
+    return value.replace("\ue000REDACTED\ue001", "***REDACTED***").strip()
+
+
+def _extract_gptr_urls(text):
+    urls = []
+    urls.extend(re.findall(
+        r"\[[^\]]*\]\((https?://[^)\s]+)\)", text, flags=re.IGNORECASE))
+    urls.extend(re.findall(
+        r"<(https?://[^>\s]+)>", text, flags=re.IGNORECASE))
+    urls.extend(re.findall(
+        r"(?<![\w\"'=(])(https?://[^\s<>\"'\)\]\}，。；、]+)",
+        text, flags=re.IGNORECASE))
+    return urls
+
+
+def _parse_gptr_skeleton_candidates(report, materials):
+    """解析 GPTR 报告标题树与 URL 绑定，返回候选章节列表；失败返回 []。"""
+    try:
+        text = _scrub_gptr_text(report)
+        if not text.strip():
+            return []
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        text = "".join(
+            ch for ch in text if ch in "\n\t" or ord(ch) >= 32)
+        text = re.sub(
+            r"<(script|style)\b[^>]*>.*?</\1>", "", text,
+            flags=re.IGNORECASE | re.DOTALL)
+        text = re.sub(
+            r"<(?!/?https?://)[^>\n]{0,300}>", "", text, flags=re.IGNORECASE)
+        lines = text.split("\n")
+
+        headings = []
+        for line_idx, line in enumerate(lines):
+            match = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+            if not match:
+                continue
+            title = _clean_gptr_heading_text(match.group(2))
+            if title:
+                headings.append((len(match.group(1)), title, line_idx))
+        levels = {level for level, _, _ in headings}
+        if 2 in levels:
+            chapter_level = 2
+        elif 3 in levels:
+            chapter_level = 3
+        else:
+            return []
+        sub_level = chapter_level + 1
+
+        url_map = {}
+        for idx, material in enumerate(materials or [], 1):
+            raw_url = (
+                material.get("url", "") if isinstance(material, dict)
+                else getattr(material, "url", ""))
+            norm = _normalize_gptr_url(raw_url)
+            if norm:
+                url_map.setdefault(norm, []).append(idx)
+
+        chapters = []
+        current = None
+        for pos, (level, title, line_idx) in enumerate(headings):
+            if level < chapter_level:
+                current = None
+                continue
+            if level == chapter_level:
+                if _GPTR_TAIL_HEADING_RE.match(title) or len(chapters) >= 12:
+                    current = None
+                    continue
+                body_end = len(lines)
+                for nxt_level, _, nxt_idx in headings[pos + 1:]:
+                    if nxt_level <= chapter_level:
+                        body_end = nxt_idx
+                        break
+                body = "\n".join(lines[line_idx + 1:body_end])
+                idxs = []
+                for url in _extract_gptr_urls(body):
+                    norm = _normalize_gptr_url(url)
+                    if norm:
+                        idxs.extend(url_map.get(norm, []))
+                current = {
+                    "title": title[:80],
+                    "points": [],
+                    "material_idxs": sorted(set(idxs))[:12],
+                }
+                chapters.append(current)
+            elif level == sub_level:
+                if current is None or _GPTR_TAIL_HEADING_RE.match(title):
+                    continue
+                if len(current["points"]) < 5:
+                    current["points"].append(title[:60])
+        return chapters if len(chapters) >= 2 else []
+    except Exception:
+        return []
+
+
+def _normalize_numeric_text(text):
+    value = str(text or "").translate(_GPTR_FULLWIDTH_TRANS)
+    value = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", value)
+    value = value.lower()
+    return re.sub(r"\s+", "", value)
+
+
+def _number_token_supported(token, bound_norm):
+    tok = _normalize_numeric_text(token)
+    if not tok or not bound_norm:
+        return False
+    if tok in bound_norm:
+        return True
+    match = re.match(r"^([0-9]+(?:\.[0-9]+)?)", tok)
+    if not match:
+        return False
+    core = match.group(1)
+    pattern = r"(?<![0-9.])" + re.escape(core) + r"(?![0-9.])"
+    return re.search(pattern, bound_norm) is not None
+
+
+def _cleanup_stripped_numbers(text):
+    value = re.sub(r"[ \t]{2,}", " ", text)
+    value = re.sub(r"\(\s*\)|（\s*）", "", value)
+    value = re.sub(r"([，、；：,])\s*(?=[，、；：,。])", "", value)
+    value = re.sub(r"([，、；：,])\s*([。！？])", r"\2", value)
+    value = re.sub(r"[ \t]+([，、；：,。！？])", r"\1", value)
+    return value.strip(" \t，、；：,;:")
+
+
+def _strip_unsupported_numbers(text, bound_text):
+    """剥离未在绑定素材中出现的数字 token；返回 (新文本, 被剥离 token 列表)。"""
+    if not isinstance(text, str) or not text.strip():
+        return text, []
+    normalized = text.translate(_GPTR_FULLWIDTH_TRANS)
+    bound_norm = _normalize_numeric_text(bound_text)
+    dropped = []
+
+    def _replace(match):
+        token = match.group(0)
+        if _GPTR_YEAR_LIKE_RE.match(token.strip()):
+            return token
+        if _number_token_supported(token, bound_norm):
+            return token
+        dropped.append(token.strip())
+        return ""
+
+    cleaned = _GPTR_NUMBER_TOKEN_RE.sub(_replace, normalized)
+    if not dropped:
+        return text, []
+    return _cleanup_stripped_numbers(cleaned), dropped
+
+
 def _gptr_foreign_keys_for_bot(bot):
     """[Phase6] 常规路径取 task_id/plan_id：task 用 _task_id，plan 优先 decomposition_plan。"""
     task_id = str(
@@ -673,6 +908,7 @@ class FusionResearchBot:
         self._action_plan: str = ""
         self.report_title: str = "调研报告"
         self.raw_report_path: str = ""
+        self._gptr_skeleton_report: str = ""  # [GPTR骨架] 仅常规 depth_search 读取
         self.zero_draft_issues: List[Dict] = []
         self.chapter_materials: Dict[int, List[int]] = {}
         self._supplement_triggered: bool = False
@@ -1753,6 +1989,15 @@ class FusionResearchBot:
                     os.path.join(artifact_dir, "ultra_depth_plan.json"),
                     {"gate": decision.to_dict()},
                 )
+                logger.warning(
+                    "[超深度] 未启动：auto 门禁未通过（%s）；当前目标页数 %s，"
+                    "最低要求 %s 页。本次回退普通深度流程，"
+                    "请将报告页数调整到 %s 页以上后重试。",
+                    decision.outcome,
+                    cfg.get("max_pages"),
+                    decision.threshold_pages,
+                    decision.threshold_pages,
+                )
                 return None
 
             # 延迟引用 planner 模块（而非顶部 from-import 函数）：保证测试
@@ -2156,6 +2401,8 @@ class FusionResearchBot:
         # 旧深度主体；未启用/门关闭/花费未确认/装配异常均返回 None 继续执行旧路径。
         if await self._maybe_run_ultra_depth() is not None:
             return
+        # [GPTR骨架] 常规检索开始先复位，避免续跑/多次调用串用上次报告。
+        self._gptr_skeleton_report = ""
         logger.info("[L1 全景扫描] 启动 GPT Researcher + 批次搜索 + STORM辩论...")
         time_anchored = self.refined_task + f"\n【时间锚定：{current_year_anchor()}】"
 
@@ -2199,6 +2446,29 @@ class FusionResearchBot:
             f.write(raw_report)
         self.raw_report_path = raw_path
         logger.info(f"[L1素材文件] 原始报告已写入 {raw_path} ({len(raw_report)} 字)")
+
+        # [GPTR骨架] 常规路径读取 artifacts.report_text，脱敏落盘并暂存结构候选。
+        # 超深度三层路径不接入；开关关闭时零行为变化。
+        if self.cfg.get("gptr_skeleton_enabled") is True:
+            try:
+                gptr_meta = _resolve_gptr_meta(self.searcher)
+                artifacts = gptr_meta.get("artifacts") if isinstance(gptr_meta, dict) else None
+                report_text = (
+                    artifacts.get("report_text") if isinstance(artifacts, dict) else "")
+                if isinstance(report_text, str) and report_text.strip():
+                    report_text = _scrub_gptr_text(report_text)
+                    self._gptr_skeleton_report = report_text
+                    output_dir = self.cfg.get("output_dir", "")
+                    if output_dir:
+                        debug_dir = os.path.join(output_dir, "后台调试")
+                        os.makedirs(debug_dir, exist_ok=True)
+                        with open(os.path.join(debug_dir, "gptr_report.md"),
+                                  "w", encoding="utf-8") as f:
+                            f.write(report_text)
+                    logger.info(f"[GPTR骨架] 已读取报告结构候选（{len(report_text)} 字）")
+            except Exception:
+                self._gptr_skeleton_report = ""
+                logger.debug("[GPTR骨架] 读取/保存报告失败(不影响主流程)", exc_info=True)
 
         # 记录 GPT Researcher 成本
         if self.cost_tracker:
@@ -2851,6 +3121,147 @@ class FusionResearchBot:
                 self._mark_gap_need(need, "deferred", reason="no_results")
             self._save_gap_ledger()
 
+    def _cluster_material_refs(self, clusters) -> List[List[int]]:
+        """[GPTR骨架] 按 material_id/url 把簇内素材映射回 all_materials 全局 1 起始编号。"""
+        by_id: Dict[str, int] = {}
+        by_url: Dict[str, int] = {}
+        for idx, material in enumerate(self.all_materials, 1):
+            if isinstance(material, dict):
+                mid = material.get("material_id", "")
+                url = material.get("url", "")
+            else:
+                mid = getattr(material, "material_id", "")
+                url = getattr(material, "url", "")
+            if mid:
+                by_id.setdefault(mid, idx)
+            if url:
+                by_url.setdefault(url, idx)
+        refs: List[List[int]] = []
+        for cluster in clusters or []:
+            mats = list(getattr(cluster, "all_materials", []) or [])
+            indices: List[int] = []
+            for material in mats:
+                if isinstance(material, dict):
+                    mid = material.get("material_id", "")
+                    url = material.get("url", "")
+                else:
+                    mid = getattr(material, "material_id", "")
+                    url = getattr(material, "url", "")
+                idx = by_id.get(mid) if mid else None
+                if idx is None and url:
+                    idx = by_url.get(url)
+                if idx is not None and idx not in indices:
+                    indices.append(idx)
+            refs.append(sorted(indices))
+        return refs
+
+    @staticmethod
+    def _build_gptr_skeleton_candidates(report, materials):
+        """解析报告候选章节（含 URL→全局素材编号绑定）；失败返回 []。"""
+        return _parse_gptr_skeleton_candidates(report, materials)
+
+    @staticmethod
+    def _build_gptr_skeleton_digest(report, materials):
+        """把 GPTR 报告压缩为 ≤1800 字结构摘要；章节不足/解析失败返回空字符串。"""
+        chapters = _parse_gptr_skeleton_candidates(report, materials)
+        if len(chapters) < 2:
+            return ""
+        lines = [_GPTR_SKELETON_HEADER]
+        current_len = len(_GPTR_SKELETON_HEADER)
+        for index, chapter in enumerate(chapters, 1):
+            block_lines = [f"{index}. {chapter.get('title', '')}"]
+            for point in chapter.get("points", []) or []:
+                block_lines.append(f"   - {point}")
+            refs = chapter.get("material_idxs", []) or []
+            if refs:
+                block_lines.append(f"   - 本地素材绑定: {list(refs)}")
+            else:
+                block_lines.append("   - 本地素材绑定: （无本地素材绑定）")
+            block = "\n".join(block_lines)
+            if current_len + 1 + len(block) > _GPTR_SKELETON_MAX_CHARS:
+                if len(lines) == 1:
+                    remaining = _GPTR_SKELETON_MAX_CHARS - current_len - 1
+                    if remaining > 0:
+                        lines.append(block[:remaining])
+                break
+            lines.append(block)
+            current_len += 1 + len(block)
+        return "\n".join(lines)
+
+    def _resolve_outline_material(self, ref):
+        """把大纲 1 起始编号/稳定 ID 解析为 all_materials 中的素材对象。"""
+        if isinstance(ref, str):
+            ref = ref.strip()
+            if ref.isdigit():
+                ref = int(ref)
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            if 1 <= ref <= len(self.all_materials):
+                return self.all_materials[ref - 1]
+            return None
+        if isinstance(ref, str):
+            for material in self.all_materials:
+                if getattr(material, "material_id", "") == ref:
+                    return material
+        return None
+
+    @staticmethod
+    def _material_numeric_text(material):
+        keys = ("title", "content", "snippet")
+        if isinstance(material, dict):
+            return " ".join(str(material.get(k, "") or "") for k in keys)
+        return " ".join(str(getattr(material, k, "") or "") for k in keys)
+
+    def _strip_unbound_outline_numbers(self, chapters) -> List[str]:
+        """剥离每章 thesis/points 中未在绑定素材出现的数字，返回被剥离 token 列表。"""
+        dropped: List[str] = []
+        for chapter in chapters or []:
+            if not isinstance(chapter, dict):
+                continue
+            bound_parts = []
+            for ref in chapter.get("material_idxs", []) or []:
+                material = self._resolve_outline_material(ref)
+                if material is not None:
+                    bound_parts.append(self._material_numeric_text(material))
+            bound_text = "\n".join(bound_parts)
+            thesis = chapter.get("thesis")
+            if isinstance(thesis, str) and thesis.strip():
+                cleaned, tokens = _strip_unsupported_numbers(thesis, bound_text)
+                if tokens:
+                    dropped.extend(tokens)
+                    if cleaned.strip():
+                        chapter["thesis"] = cleaned
+                    else:
+                        title = str(chapter.get("title", "") or "").strip() or "本章"
+                        chapter["thesis"] = f"围绕{title}分析本地素材"
+            points = chapter.get("points")
+            if isinstance(points, list):
+                new_points = []
+                for point in points:
+                    if not isinstance(point, str):
+                        new_points.append(point)
+                        continue
+                    cleaned, tokens = _strip_unsupported_numbers(point, bound_text)
+                    if tokens:
+                        dropped.extend(tokens)
+                        if cleaned.strip():
+                            new_points.append(cleaned)
+                    else:
+                        new_points.append(point)
+                chapter["points"] = new_points
+        return dropped
+
+    def _write_gptr_skeleton_audit(self, payload: Dict) -> None:
+        try:
+            output_dir = self.cfg.get("output_dir", "") if isinstance(self.cfg, dict) else ""
+            if not output_dir:
+                return
+            path = os.path.join(output_dir, "后台调试", "gptr_skeleton_audit.json")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception:
+            logger.debug("[GPTR骨架] 审计写入失败(不影响主流程)", exc_info=True)
+
     def _build_cluster_briefing(self) -> str:
         """
         素材分层注入 — 聚类+综合生成简报
@@ -2914,8 +3325,10 @@ class FusionResearchBot:
         self._cluster_reports = reports
         self._clusterer.set_cached_clusters(clusters)
 
-        # 6. 合并为简报
-        briefing = self._synthesizer.build_full_briefing(reports, query=query)
+        # 6. 合并为简报（[GPTR骨架] 每簇补充 all_materials 全局 1 起始编号）
+        briefing = self._synthesizer.build_full_briefing(
+            reports, query=query,
+            material_refs=self._cluster_material_refs(clusters))
         logger.info("简报生成完成: %d 个簇, %d 字",
                      len(reports), len(briefing))
 
@@ -2926,6 +3339,27 @@ class FusionResearchBot:
 
     def assess_materials_and_emerge_outline(self) -> Dict:
         logger.info("[阶段3.5] 素材评估与骨架涌现...")
+
+        # [GPTR骨架] 仅当开关开启且报告有效时启用结构候选；否则完全回退现有提示词。
+        skeleton_enabled = self.cfg.get("gptr_skeleton_enabled") is True
+        skeleton_report = (
+            getattr(self, "_gptr_skeleton_report", "") if skeleton_enabled else "")
+        skeleton_candidates = []
+        skeleton_digest = ""
+        skeleton_fallback = ""
+        if skeleton_enabled:
+            if isinstance(skeleton_report, str) and skeleton_report.strip():
+                try:
+                    skeleton_candidates = self._build_gptr_skeleton_candidates(
+                        skeleton_report, self.all_materials)
+                    skeleton_digest = self._build_gptr_skeleton_digest(
+                        skeleton_report, self.all_materials)
+                except Exception:
+                    skeleton_candidates, skeleton_digest = [], ""
+                if not skeleton_digest:
+                    skeleton_fallback = "unparsable_report"
+            else:
+                skeleton_fallback = "no_report"
 
         # 素材分层注入 — 素材足够多时自动聚类并生成简报
         if len(self.all_materials) >= 10:
@@ -2939,10 +3373,20 @@ class FusionResearchBot:
 
         max_pages = int(self.cfg.get("max_pages", 15))
 
+        skeleton_section = ""
+        if skeleton_digest:
+            skeleton_section = (
+                f"\n{skeleton_digest}\n"
+                "【结构候选约束】候选结构与素材分布冲突时以素材分布为准；"
+                "不得新增无本地素材绑定的章节；"
+                "不得把候选中的数字/结论写入 thesis 或 points，除非能在对应本地素材中找到；"
+                "material_idxs 只能从上方给出的本地素材编号/简报编号中选择。\n"
+            )
+
         prompt = f"""【角色】资深商业分析师
 【任务】基于素材分布设计最优报告结构
 【素材摘要】{mats_summary}
-
+{skeleton_section}
 【强制约束——零容忍违反项】
 1. 章节数量由素材自然分布决定：小型4-6章，标准6-8章，大型8-12章，严禁强行凑数
 2. 素材丰富的主题单独成章并分配较多页数，素材匮乏的合并或降级
@@ -2984,7 +3428,9 @@ class FusionResearchBot:
                 logger.warning(f"[素材评估失败] attempt {attempt+1}: {e}，重试...")
             time.sleep(1)
 
+        outline_fallback_used = False
         if not isinstance(outline_data, list) or len(outline_data) == 0:
+            outline_fallback_used = True
             logger.warning("[素材评估] 所有尝试失败，使用保底结构")
             # 保底结构也尝试从素材标题自动生成
             fallback_titles = []
@@ -3014,11 +3460,35 @@ class FusionResearchBot:
             ch for ch in outline_data
             if not re.search(r"执行附录|执行附件|搜索批次|检索计划|^\s*附", str(ch.get("title", "")))
         ] or outline_data
+
+        # [GPTR骨架] 对大纲输出做数字本地校验：未在绑定素材命中的数字从 thesis/points 剥离。
+        dropped_numbers = []
+        if skeleton_enabled and skeleton_digest:
+            try:
+                dropped_numbers = self._strip_unbound_outline_numbers(outline_data)
+            except Exception:
+                dropped_numbers = []
+
         outline_data = self._enforce_page_budget(outline_data, max_pages)
         total_pages = sum(ch.get("pages", 1) for ch in outline_data)
 
         outline = {"title": "调研报告", "chapters": outline_data}
         logger.info(f"[素材评估] 涌现{len(outline_data)}章，总页数{sum(ch.get('pages', 1) for ch in outline_data)}")
+
+        if skeleton_enabled:
+            if outline_fallback_used:
+                skeleton_fallback = "outline_model_failed"
+            self._write_gptr_skeleton_audit({
+                "enabled": True,
+                "report_chars": len(skeleton_report) if isinstance(skeleton_report, str) else 0,
+                "candidate_chapters": len(skeleton_candidates),
+                "bound_chapters": sum(
+                    1 for ch in skeleton_candidates if ch.get("material_idxs")),
+                "unbound_chapters": sum(
+                    1 for ch in skeleton_candidates if not ch.get("material_idxs")),
+                "dropped_numbers": dropped_numbers,
+                "fallback_reason": skeleton_fallback,
+            })
         return outline
 
     def generate_zero_shot_draft(self, task: str, outline: Dict) -> str:

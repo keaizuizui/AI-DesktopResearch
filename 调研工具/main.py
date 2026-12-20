@@ -66,6 +66,22 @@ def build_mode_ultra_config(mode, entities=None):
     return cfg
 
 
+def ensure_ultra_pages(mode, pages, threshold=ULTRA_MIN_PAGES_DEFAULT):
+    """超深度模式页数下限保护：低于阈值时抬升到阈值。
+
+    返回 ``(effective_pages, bumped)``；非超深度模式原样返回，不改变普通模式页数行为。
+    """
+    if mode != "deep":
+        return pages, False
+    try:
+        value = int(pages)
+    except (TypeError, ValueError):
+        value = 0
+    if value < threshold:
+        return threshold, True
+    return value, False
+
+
 # ============================================================
 # 主 GUI（基于 Queue 的跨线程通信）
 # ============================================================
@@ -717,6 +733,21 @@ class ResearchGUI:
             self.config["auto_supplement"] = True
             self.regular_batches_var.set(str(self.config["search_batches"]))
             self.regular_auto_supplement_var.set(True)
+        if self.mode_var.get() == "deep":
+            pages, bumped = ensure_ultra_pages("deep", self.pages_var.get())
+            if bumped:
+                self.pages_var.set(str(pages))
+                self.config["max_pages"] = pages
+                if notify:
+                    messagebox.showinfo(
+                        "超深度页数已调整",
+                        f"超深度至少需要 {ULTRA_MIN_PAGES_DEFAULT} 页，"
+                        f"报告页数已自动调整为 {pages} 页。",
+                        parent=self.root)
+                    self.set_status(
+                        f"超深度最低要求 {ULTRA_MIN_PAGES_DEFAULT} 页，"
+                        f"报告页数已自动调整为 {pages} 页")
+                    return
         label = {"quick": "常规", "deep": "超深度", "industry": "行业搜索"}.get(
             self.mode_var.get(), "常规")
         if notify:
@@ -800,6 +831,15 @@ class ResearchGUI:
             pages = int(self.config.get("max_pages", 25) or 25)
         self.task_text = task
         mode = self.mode_var.get()
+        pages, pages_bumped = ensure_ultra_pages(mode, pages)
+        if pages_bumped:
+            self.pages_var.set(str(pages))
+            self.config["max_pages"] = pages
+            messagebox.showinfo(
+                "超深度页数已调整",
+                f"超深度至少需要 {ULTRA_MIN_PAGES_DEFAULT} 页，"
+                f"报告页数已自动调整为 {pages} 页。",
+                parent=self.root)
         self.waiting_state = None
         self._apply_active_strategy()
         # [Phase5] 前端三模式接线：常规=原样；超深度=三层 pano（40 页软门）；
@@ -823,22 +863,14 @@ class ResearchGUI:
             self.config["ultra_entities"] = list(mode_cfg["ultra_entities"])
         self.config.pop("confirm_ultra_spend", None)
         if mode == "deep":
-            if pages >= ULTRA_MIN_PAGES_DEFAULT:
-                if not messagebox.askyesno(
-                        "超深度确认",
-                        "超深度将按宏观/中观/微观各执行 1 次 GPTR 子研究"
-                        "（共 3 个 GPTR run）并叠加本地批次搜索，会产生 API 费用。\n\n"
-                        "确认开始？",
-                        parent=self.root):
-                    return
-                self.config["confirm_ultra_spend"] = True
-            else:
-                messagebox.showinfo(
-                    "超深度提示",
-                    f"当前目标页数 {pages} 页，低于超深度建议阈值 "
-                    f"{ULTRA_MIN_PAGES_DEFAULT} 页；本次将按 40 页软门自动回退为"
-                    "普通深度流程。\n如需三层超深度，请将报告页数调到 40 页以上。",
-                    parent=self.root)
+            if not messagebox.askyesno(
+                    "超深度确认",
+                    "超深度将按宏观/中观/微观各执行 1 次 GPTR 子研究"
+                    "（共 3 个 GPTR run）并叠加本地批次搜索，会产生 API 费用。\n\n"
+                    "确认开始？",
+                    parent=self.root):
+                return
+            self.config["confirm_ultra_spend"] = True
         elif mode == "industry":
             if mode_cfg.get("ultra_entities"):
                 if not messagebox.askyesno(

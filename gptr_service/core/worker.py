@@ -57,6 +57,7 @@ RESEARCH_PARAM_LIMITS = (
     ("deep_research_breadth", 1, 20),
     ("deep_research_depth", 1, 10),
     ("deep_research_concurrency", 1, 20),
+    ("total_words", 500, 6000),
 )
 RESEARCH_FLOAT_PARAM_LIMITS = (("temperature", 0.0, 2.0),)
 RESEARCH_ENUM_PARAMS = {"reasoning_effort": ("low", "medium", "high")}
@@ -394,8 +395,16 @@ class GPTRWorker:
             researcher = GPTResearcher(
                 query=task.query,
                 report_type=normalize_report_type(task.report_type),
-                report_format=str(getattr(task, "report_format", "") or "markdown"),
-                report_source=str(getattr(task, "report_source", "") or "web"),
+                report_format=str(
+                    task.config.get("report_format")
+                    or getattr(task, "report_format", "")
+                    or "markdown"
+                ),
+                report_source=str(
+                    task.config.get("report_source")
+                    or getattr(task, "report_source", "")
+                    or "web"
+                ),
                 tone=normalize_tone(task.tone),
             )
 
@@ -447,10 +456,68 @@ class GPTRWorker:
                 text = report if isinstance(report, str) else (
                     json.dumps(report, ensure_ascii=False) if report else ""
                 )
+                generated_report = False
+                # [GPTR骨架] 仅严格 is True 生效：报告进 artifacts 时 result 保持上下文。
+                report_in_artifacts = task.config.get("report_in_artifacts") is True
+                artifact_report_text = ""
+                report_chars = 0
+                report_error = None
+                if task.config.get("write_report") is True:
+                    writer = getattr(researcher, "write_report", None)
+                    if callable(writer):
+                        timeout_sec = task.config.get("report_timeout_sec")
+                        if (
+                            isinstance(timeout_sec, bool)
+                            or not isinstance(timeout_sec, int)
+                            or not (1 <= timeout_sec <= 600)
+                        ):
+                            timeout_sec = None
+                        try:
+                            if timeout_sec:
+                                written = await asyncio.wait_for(
+                                    writer(), timeout=float(timeout_sec))
+                            else:
+                                written = await writer()
+                            written_text = written if isinstance(written, str) else ""
+                            if written_text.strip():
+                                scrubbed = scrub_secret_text(written_text)
+                                if report_in_artifacts:
+                                    # 骨架模式：报告过短按 empty 处理，result 保持上下文。
+                                    if len(scrubbed.strip()) >= 300:
+                                        artifact_report_text = scrubbed
+                                        report_chars = len(scrubbed)
+                                        generated_report = True
+                                    else:
+                                        report_error = "empty"
+                                        self.logger.warning(
+                                            f"[Task {task.task_id}] write_report 报告过短，回退研究上下文")
+                                else:
+                                    text = written_text
+                                    report_chars = len(written_text)
+                                    generated_report = True
+                            else:
+                                report_error = "empty"
+                                self.logger.warning(
+                                    f"[Task {task.task_id}] write_report 返回空文本，回退研究上下文")
+                        except asyncio.TimeoutError:
+                            report_error = "timeout"
+                            self.logger.warning(
+                                f"[Task {task.task_id}] write_report 超时，回退研究上下文")
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            report_error = "error"
+                            self.logger.warning(
+                                f"[Task {task.task_id}] write_report 失败，回退研究上下文",
+                                exc_info=True)
+                    else:
+                        report_error = "error"
+                        self.logger.warning(
+                            f"[Task {task.task_id}] 当前 researcher 不支持 write_report，回退研究上下文")
                 min_chars = int(getattr(config.service, "min_report_chars", 200) or 200)
                 if len(text.strip()) < min_chars:
                     raise RuntimeError(f"GPTR 返回空上下文（{len(text.strip())} 字符），按失败处理")
-                if task.config.get("return_artifacts") is True:
+                if task.config.get("return_artifacts") is True or report_in_artifacts:
                     try:
                         visited_urls = []
                         raw_visited = getattr(researcher, "visited_urls", None)
@@ -482,18 +549,24 @@ class GPTRWorker:
                             "agent": str(getattr(researcher, "agent", "") or ""),
                             "role": str(getattr(researcher, "role", "") or ""),
                             "elapsed_seconds": round(time.monotonic() - started_at, 3),
-                            "report_generated": False,
+                            "report_generated": generated_report,
+                            "report_chars": report_chars,
                         }
+                        if report_error:
+                            meta["report_error"] = report_error
                         sub_queries = getattr(researcher, "sub_queries", None)
                         if isinstance(sub_queries, (list, tuple)):
                             meta["sub_queries"] = [
                                 str(q) for q in sub_queries if str(q).strip()]
-                        task.artifacts = {
+                        artifacts = {
                             "schema": "gptr_tail.v1",
                             "visited_urls": visited_urls,
                             "usage": usage,
                             "meta": meta,
                         }
+                        if artifact_report_text:
+                            artifacts["report_text"] = artifact_report_text
+                        task.artifacts = artifacts
                     except Exception:
                         # 只读收集失败不得影响研究主流程。
                         task.artifacts = None

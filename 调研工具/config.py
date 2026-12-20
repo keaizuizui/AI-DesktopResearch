@@ -520,6 +520,10 @@ DEFAULT_CONFIG = {
     "gptr_deep_research_concurrency": 4,
     "gptr_temperature": 0.4,
     "gptr_reasoning_effort": "medium",
+    "gptr_write_report_enabled": False,
+    "gptr_total_words": 3000,
+    "gptr_skeleton_enabled": True,
+    "gptr_skeleton_timeout": 1200,
     
     # ===== 搜索缓存配置 =====
     "enable_search_cache": True,           # 启用搜索缓存

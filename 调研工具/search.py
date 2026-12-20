@@ -869,6 +869,21 @@ class GPTRResearcherAdapter:
         self._trip_circuit()
         return False
 
+    def _gptr_task_timeout(self) -> int:
+        """骨架开启时提升 GPTR 任务超时，避免检索+写报告超过默认 600s。"""
+        try:
+            timeout = int(self.cfg.get("gptr_task_timeout", 600) or 600)
+        except (TypeError, ValueError):
+            timeout = 600
+        if self.cfg.get("gptr_skeleton_enabled") is True:
+            try:
+                skeleton_timeout = int(
+                    self.cfg.get("gptr_skeleton_timeout", 1200) or 1200)
+            except (TypeError, ValueError):
+                skeleton_timeout = 1200
+            timeout = max(timeout, skeleton_timeout)
+        return timeout
+
     def _gptr_request_config(self, layer_or_matrix=None) -> dict:
         """构造任务配置；独立搜索 Key 只在显式配置时覆盖服务端凭据。
 
@@ -894,6 +909,8 @@ class GPTRResearcherAdapter:
             "deep_research_concurrency": self.cfg.get("gptr_deep_research_concurrency", 4),
             "temperature": self.cfg.get("gptr_temperature", 0.4),
             "reasoning_effort": self.cfg.get("gptr_reasoning_effort", "medium"),
+            "write_report": self.cfg.get("gptr_write_report_enabled") is True,
+            "total_words": self.cfg.get("gptr_total_words", 3000),
         }
         if self.gptr_retriever == "bocha":
             search_key = (self.cfg.get("bocha_api_key", "")
@@ -909,6 +926,12 @@ class GPTRResearcherAdapter:
         # [Phase6] 尾巴治理开关开启时才请求结构化 artifacts；默认关闭不改请求键。
         if self.cfg.get("gptr_tail_governance_enabled"):
             config["return_artifacts"] = True
+        # [GPTR骨架] 仅严格 is True 时联动报告进 artifacts；关闭时零新增键。
+        if self.cfg.get("gptr_skeleton_enabled") is True:
+            config["write_report"] = True
+            config["report_in_artifacts"] = True
+            config["return_artifacts"] = True
+            config["report_timeout_sec"] = 120
         return config
 
     def _prepare_gptr_query(self, query: str) -> str:
@@ -964,7 +987,7 @@ class GPTRResearcherAdapter:
                     report_type=self.cfg.get("report_type", "research_report"),
                     tone=self.cfg.get("report_tone", "Objective"),
                     config=gptr_config,
-                    timeout=int(self.cfg.get("gptr_task_timeout", 600)),
+                    timeout=self._gptr_task_timeout(),
                 )
                 self.last_meta = dict(gptr_meta or {})
             else:
@@ -973,7 +996,7 @@ class GPTRResearcherAdapter:
                     report_type=self.cfg.get("report_type", "research_report"),
                     tone=self.cfg.get("report_tone", "Objective"),
                     config=gptr_config,
-                    timeout=int(self.cfg.get("gptr_task_timeout", 600)),
+                    timeout=self._gptr_task_timeout(),
                 )
                 self.last_meta = {}
             return _repair_mojibake(report)
@@ -1177,7 +1200,7 @@ class GPTRResearcherAdapter:
             return await self.conduct_research(plan_text, refined_task)
 
         # 阶段1: 异步提交所有任务（只提交不等待）
-        task_timeout = int(self.cfg.get("gptr_task_timeout", 600))
+        task_timeout = self._gptr_task_timeout()
         task_ids = []
         try:
             for q in sub_queries:

@@ -58,7 +58,7 @@
     "memory/embeddings.py": "4b1e22c1f26fac6b24cd64b7a6fc7aede285534f63b5f6c8b4121a46f6bf9f5c",
     "patches/__init__.py": "141c1ca9d2c5ac7a2ad51619aa6b9310f8105d35bc6d9ecd046dbbe3c3010ee2",
     "patches/pdfplumber_loader.py": "28daced74411b34098f6e5d26de86aa18a2e6084658b056b24275601997a95d7",
-    "prompts.py": "49098ba55dfa1617df2c23515932bd3fc20380a8d40befcf3de240271c344496",
+    "prompts.py": "afe92147ebe495668840c031b8a0813cac7c6c28ac844db34b19d3444ee2a3f0",
     "retrievers/__init__.py": "05269864e46307f16b38af4a4f338909c1b395a8dd017bc344263629300352f5",
     "retrievers/arxiv/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "retrievers/arxiv/arxiv.py": "4d1640404dd4ce7d4ba887e51256b3e46729fbabae81ff7c34d702a5035bd79c",
