@@ -1364,6 +1364,7 @@ def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str
         all_mats.extend(_parse_chunk(report[start:start + GPTR_PARSE_CHUNK_SIZE]))
 
     seen = set()
+    url_counts: Dict[str, int] = {}
     cleaned = []
     for m in all_mats:
         if not isinstance(m, dict):
@@ -1372,6 +1373,18 @@ def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str
         if key in seen:
             continue
         seen.add(key)
+        url = str(m.get("url", "") or "").strip()
+        if url:
+            count = url_counts.get(url, 0) + 1
+            url_counts[url] = count
+            if count > 1:
+                # 同一来源页可产出多条独立事实；给后续条目加唯一片段，
+                # 避免入库时被 _material_keys 的 url 键去重吞掉。
+                if "#" in url:
+                    base, frag = url.split("#", 1)
+                    m["url"] = f"{base}#{frag}-gptr-{count}"
+                else:
+                    m["url"] = f"{url}#gptr-{count}"
         nature = str(m.get("claim_nature", "")).strip()
         m["claim_nature"] = nature if nature in CLAIM_NATURES else CLAIM_UNKNOWN
         cleaned.append(m)

@@ -175,6 +175,29 @@ def test_parse_dedup_and_normalize_claim_nature():
     assert mats[1]["claim_nature"] == "未知"
 
 
+def test_parse_uniquifies_urls_for_same_source_page():
+    payload = [
+        _mat("同页事实A", "内容A"),
+        _mat("同页事实B", "内容B"),
+        _mat("同页事实C", "内容C"),
+        _mat("另一页事实", "内容D"),
+    ]
+    payload[1]["url"] = "https://example.com/a"
+    payload[2]["url"] = "https://example.com/a"
+    payload[3]["url"] = "https://example.com/b#1"
+    llm = FakeLLM([json.dumps(payload, ensure_ascii=False)])
+
+    mats = desktop_search.parse_research_to_materials("报告正文", llm, "fake-plan-model")
+
+    urls = [m["url"] for m in mats]
+    assert urls[0] == "https://example.com/a"
+    assert urls[1] == "https://example.com/a#gptr-2"
+    assert urls[2] == "https://example.com/a#gptr-3"
+    assert urls[3] == "https://example.com/b#1"
+    # 每条素材 URL 唯一，入库时不会被 url 键去重吞掉
+    assert len(set(urls)) == len(urls)
+
+
 def test_parse_keeps_more_than_30_materials():
     payload = [_mat(f"素材{i}", f"内容{i}") for i in range(40)]
     llm = FakeLLM([json.dumps(payload, ensure_ascii=False)])
