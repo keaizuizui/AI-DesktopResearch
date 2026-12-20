@@ -1012,3 +1012,65 @@ def test_regular_depth_search_still_writes_and_reads_report(monkeypatch, tmp_pat
     bot._gptr_skeleton_report = "旧报告"
     asyncio.run(bot.depth_search())
     assert bot._gptr_skeleton_report == _SKELETON_REPORT
+
+
+@pytest.mark.parametrize("unit", ["GWh", "MWh", "kWh", "GW", "MW", "kW"])
+def test_number_token_supported_energy_units_case_insensitive(unit):
+    for bound_text in (f"发电量10{unit}", f"发电量10{unit.lower()}"):
+        bound = engine_module._normalize_numeric_text(bound_text)
+        assert engine_module._number_token_supported(f"10{unit}", bound) is True
+        assert engine_module._number_token_supported(f"10{unit.lower()}", bound) is True
+        assert engine_module._number_token_supported(f"10{unit.upper()}", bound) is True
+
+
+def test_strip_unsupported_numbers_energy_units_case_insensitive():
+    cleaned, dropped = engine_module._strip_unsupported_numbers(
+        "发电量10GWh，储能10MWh，功率10MW", "发电量10GWh")
+    assert "10GWh" in cleaned
+    assert "10MWh" not in cleaned and "10MWh" in dropped
+    assert "10MW" not in cleaned and "10MW" in dropped
+
+    cleaned_lower, dropped_lower = engine_module._strip_unsupported_numbers(
+        "发电量10GWh", "发电量10gwh")
+    assert "10GWh" in cleaned_lower
+    assert dropped_lower == []
+
+
+def test_restore_gptr_report_snapshot_key_authoritative_over_debug_file(tmp_path):
+    from task_state import TaskStateStore
+
+    # 1) 快照显式空串 + 存在旧 gptr_report.md：以快照为准，不读旧文件。
+    out_empty = tmp_path / "empty_out"
+    debug_empty = out_empty / "后台调试"
+    debug_empty.mkdir(parents=True)
+    (debug_empty / "gptr_report.md").write_text("# 旧报告\n", encoding="utf-8")
+    store_empty = TaskStateStore(str(tmp_path / "state_empty"), "t-gptr-empty-snap")
+    store_empty.save_artifact("pipeline", {"gptr_skeleton_report": ""})
+    bot_empty = _state_bot(tmp_path, store_empty)
+    bot_empty.cfg["output_dir"] = str(out_empty)
+    bot_empty._gptr_skeleton_report = "旧内存报告"
+    bot_empty._restore_from_state()
+    assert bot_empty._gptr_skeleton_report == ""
+
+    # 2) 快照缺键：回退读取 后台调试/gptr_report.md。
+    out_legacy = tmp_path / "legacy_out"
+    debug_legacy = out_legacy / "后台调试"
+    debug_legacy.mkdir(parents=True)
+    (debug_legacy / "gptr_report.md").write_text(
+        "# 旧报告\n## 章一\n正文\n", encoding="utf-8")
+    store_legacy = TaskStateStore(str(tmp_path / "state_legacy"), "t-gptr-legacy")
+    store_legacy.save_artifact("pipeline", {"raw_task": "原题"})
+    bot_legacy = _state_bot(tmp_path, store_legacy)
+    bot_legacy.cfg["output_dir"] = str(out_legacy)
+    bot_legacy._restore_from_state()
+    assert "旧报告" in bot_legacy._gptr_skeleton_report
+
+    # 3) 快照有内容：以快照为准，不被旧文件覆盖。
+    store_content = TaskStateStore(str(tmp_path / "state_content"), "t-gptr-content")
+    store_content.save_artifact("pipeline", {
+        "gptr_skeleton_report": "# 快照报告\n## 章一\n正文\n"})
+    bot_content = _state_bot(tmp_path, store_content)
+    bot_content.cfg["output_dir"] = str(out_empty)
+    bot_content._restore_from_state()
+    assert "快照报告" in bot_content._gptr_skeleton_report
+    assert "旧报告" not in bot_content._gptr_skeleton_report

@@ -336,7 +336,8 @@ _GPTR_NUMBER_TOKEN_RE = re.compile(
     # 裸整数仅匹配 2 位及以上，避免误伤「第3章」「3大品牌」等单数字表达。
     r"|\d{2,}"
     r")"
-    r"(?![\d.])"
+    r"(?![\d.])",
+    re.IGNORECASE,
 )
 _GPTR_YEAR_LIKE_RE = re.compile(r"^(?:19|20)\d{2}(?:\.\d{1,2})?$")
 
@@ -503,7 +504,7 @@ def _split_number_token(token):
     match = re.match(r"^([0-9]+(?:\.[0-9]+)?)(.*)$", token)
     if not match:
         return None
-    return match.group(1), match.group(2)
+    return match.group(1), match.group(2).lower()
 
 
 def _units_compatible(left, right):
@@ -9003,8 +9004,11 @@ class FusionResearchBot:
             if getattr(self, "searcher", None) is not None:
                 self.searcher.searched_queries.update(restored_queries)
         self._report_claim_count = int(snap.get("report_claim_count", 0) or 0)
-        restored_gptr_report = snap.get("gptr_skeleton_report")
-        if not isinstance(restored_gptr_report, str) or not restored_gptr_report.strip():
+        if "gptr_skeleton_report" in snap:
+            # 快照显式携带该字段时以其为准（空串也权威，不回退旧文件）。
+            restored_gptr_report = snap.get("gptr_skeleton_report")
+        else:
+            restored_gptr_report = ""
             output_dir = str((getattr(self, "cfg", None) or {}).get("output_dir", "") or "")
             report_path = (
                 os.path.join(output_dir, "后台调试", "gptr_report.md")
