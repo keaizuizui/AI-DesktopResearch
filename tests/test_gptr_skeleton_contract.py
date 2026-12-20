@@ -1036,6 +1036,25 @@ def test_strip_unsupported_numbers_energy_units_case_insensitive():
     assert dropped_lower == []
 
 
+def test_units_compatible_latin_requires_exact_equality():
+    assert engine_module._number_token_supported(
+        "10GWh", engine_module._normalize_numeric_text("发电量10GWh")) is True
+    assert engine_module._number_token_supported(
+        "10GW", engine_module._normalize_numeric_text("发电量10GWh")) is False
+    assert engine_module._number_token_supported(
+        "10GWh", engine_module._normalize_numeric_text("功率10GW")) is False
+    assert engine_module._number_token_supported(
+        "10MW", engine_module._normalize_numeric_text("发电量10MWh")) is False
+    assert engine_module._number_token_supported(
+        "10MWh", engine_module._normalize_numeric_text("功率10MW")) is False
+    assert engine_module._number_token_supported(
+        "10kW", engine_module._normalize_numeric_text("发电量10kWh")) is False
+    assert engine_module._number_token_supported(
+        "10kWh", engine_module._normalize_numeric_text("功率10kW")) is False
+    assert engine_module._number_token_supported(
+        "5亿", engine_module._normalize_numeric_text("收入5亿元")) is True
+
+
 def test_restore_gptr_report_snapshot_key_authoritative_over_debug_file(tmp_path):
     from task_state import TaskStateStore
 

@@ -508,10 +508,12 @@ def _split_number_token(token):
 
 
 def _units_compatible(left, right):
-    """单位兼容：相等或互为前缀（如 亿/亿元）；空单位与非空单位不兼容。"""
+    """单位兼容：相等；中文单位允许互为前缀（如 亿/亿元）；拉丁单位必须精确相等。"""
     if left == right:
         return True
     if not left or not right:
+        return False
+    if left.isascii() or right.isascii():
         return False
     return left.startswith(right) or right.startswith(left)
 
