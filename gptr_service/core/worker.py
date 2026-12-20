@@ -48,22 +48,23 @@ def search_key_env_name(provider: Optional[str]) -> Optional[str]:
     return SEARCH_KEY_ENV_BY_PROVIDER.get(str(provider or "").strip().lower())
 
 
-# GPTR 内部研究参数由环境变量生效（Config._set_attributes 读取 os.getenv）。
-# 任务 config 中的同名键在执行期间映射为这些 env，退出后由 _task_environment 恢复。
-RESEARCH_ENV_OVERRIDES = (
-    ("max_iterations", "MAX_ITERATIONS", 1, 100),
-    ("max_subtopics", "MAX_SUBTOPICS", 1, 20),
-    ("deep_research_breadth", "DEEP_RESEARCH_BREADTH", 1, 20),
-    ("deep_research_depth", "DEEP_RESEARCH_DEPTH", 1, 10),
-    ("deep_research_concurrency", "DEEP_RESEARCH_CONCURRENCY", 1, 20),
+# GPTR 的 Config 是每个 GPTResearcher 实例独立构造的；不同任务需要不同研究
+# 参数时，直接覆盖实例 researcher.cfg 属性，避免改全局 env 造成任务间串号。
+# 服务端启动 env（MAX_ITERATIONS 等）仍作为未传任务参数时的默认值。
+RESEARCH_PARAM_LIMITS = (
+    ("max_iterations", 1, 100),
+    ("max_subtopics", 1, 20),
+    ("deep_research_breadth", 1, 20),
+    ("deep_research_depth", 1, 10),
+    ("deep_research_concurrency", 1, 20),
 )
 
 
-def research_env_overrides(task_config: dict) -> dict:
-    """把任务级研究参数映射为 GPTR 读取的环境变量（非法值忽略）。"""
+def research_param_overrides(task_config: dict) -> dict:
+    """从任务 config 提取合法的 GPTR 研究参数（实例级覆盖，非法值忽略）。"""
     overrides = {}
-    for cfg_key, env_key, low, high in RESEARCH_ENV_OVERRIDES:
-        value = (task_config or {}).get(cfg_key)
+    for attr, low, high in RESEARCH_PARAM_LIMITS:
+        value = (task_config or {}).get(attr)
         if value is None or isinstance(value, bool):
             continue
         try:
@@ -71,7 +72,7 @@ def research_env_overrides(task_config: dict) -> dict:
         except (TypeError, ValueError):
             continue
         if low <= ivalue <= high:
-            overrides[env_key] = str(ivalue)
+            overrides[attr] = ivalue
     return overrides
 
 
@@ -186,8 +187,6 @@ class GPTRWorker:
             if language:
                 overrides["LANGUAGE"] = str(language)
 
-            overrides.update(research_env_overrides(task_config))
-
             os.environ.update(overrides)
             yield
         finally:
@@ -217,7 +216,6 @@ class GPTRWorker:
         if task_config.get("max_search_results") is not None:
             value = max(1, int(task_config["max_search_results"]))
             os.environ["MAX_SEARCH_RESULTS_PER_QUERY"] = str(value)
-        os.environ.update(research_env_overrides(task_config))
 
     async def execute_unlocked(self, task: ResearchTask) -> str:
         """调用方持有 _execution_lock，且已完成 started/执行超时计时。"""
@@ -321,6 +319,23 @@ class GPTRWorker:
                 max_results = task.config.get("max_search_results")
                 if max_results is not None:
                     cfg.max_search_results_per_query = max(1, int(max_results))
+
+            # 任务级研究参数：覆盖实例 cfg，避免不同任务互相污染全局 env。
+            params = research_param_overrides(task.config)
+            if params:
+                if hasattr(researcher, 'cfg') and researcher.cfg is not None:
+                    for attr, value in params.items():
+                        setattr(researcher.cfg, attr, value)
+                if "max_subtopics" in params and hasattr(researcher, "max_subtopics"):
+                    researcher.max_subtopics = params["max_subtopics"]
+                deep_researcher = getattr(researcher, "deep_researcher", None)
+                if deep_researcher is not None:
+                    if "deep_research_breadth" in params:
+                        deep_researcher.breadth = params["deep_research_breadth"]
+                    if "deep_research_depth" in params:
+                        deep_researcher.depth = params["deep_research_depth"]
+                    if "deep_research_concurrency" in params:
+                        deep_researcher.concurrency_limit = params["deep_research_concurrency"]
 
             task.stage = "researching"
             task.progress = 10

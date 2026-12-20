@@ -148,3 +148,36 @@ print('lazy-imports-ok')
     )
     assert proc.returncode == 0, proc.stdout + "\n" + proc.stderr
     assert "lazy-imports-ok" in proc.stdout
+
+
+def test_vendored_pdf_parser_uses_mit_pdfplumber_not_agpl_pymupdf():
+    """PDF 功能保留，但必须走 MIT 的 pdfplumber，不得回退到 AGPL 的 PyMuPDF/fitz。"""
+    import ast
+
+    loader_path = GPTR_PKG / "patches" / "pdfplumber_loader.py"
+    scraper_path = GPTR_PKG / "scraper" / "pdfplumber" / "pdfplumber.py"
+    loader_src = loader_path.read_text(encoding="utf-8")
+    scraper_src = scraper_path.read_text(encoding="utf-8")
+
+    tree = ast.parse(loader_src)
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert "fitz" not in imported
+    assert "pymupdf" not in imported
+    assert "pdfplumber" in imported
+    assert "pdfplumber" in scraper_src
+    assert "fitz" not in scraper_src
+
+    project_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8").lower()
+    assert "pdfplumber" in project_text
+    assert "pymupdf" not in project_text
+    req_text = (ROOT / "gptr_service" / "requirements.txt").read_text(encoding="utf-8").lower()
+    assert "pymupdf" not in req_text
+
+    manifest = json.loads((GPTR_PKG / "vendor_manifest.json").read_text(encoding="utf-8"))
+    assert "patches/pdfplumber_loader.py" in manifest["files"]
+    assert "scraper/pdfplumber/pdfplumber.py" in manifest["files"]
