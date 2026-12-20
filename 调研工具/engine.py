@@ -333,6 +333,8 @@ _GPTR_NUMBER_TOKEN_RE = re.compile(
     r"|\d+(?:\.\d+)?\s*%"
     r"|\d+\.\d+(?:\s*(?:" + _GPTR_NUMBER_UNITS + r"))?"
     r"|\d+\s*(?:" + _GPTR_NUMBER_UNITS + r")"
+    # 裸整数仅匹配 2 位及以上，避免误伤「第3章」「3大品牌」等单数字表达。
+    r"|\d{2,}"
     r")"
     r"(?![\d.])"
 )
@@ -496,18 +498,43 @@ def _normalize_numeric_text(text):
     return re.sub(r"\s+", "", value)
 
 
+def _split_number_token(token):
+    """把归一化数字 token 拆成（数值核心, 单位）。"""
+    match = re.match(r"^([0-9]+(?:\.[0-9]+)?)(.*)$", token)
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def _units_compatible(left, right):
+    """单位兼容：相等或互为前缀（如 亿/亿元）；空单位与非空单位不兼容。"""
+    if left == right:
+        return True
+    if not left or not right:
+        return False
+    return left.startswith(right) or right.startswith(left)
+
+
 def _number_token_supported(token, bound_norm):
     tok = _normalize_numeric_text(token)
     if not tok or not bound_norm:
         return False
-    if tok in bound_norm:
-        return True
-    match = re.match(r"^([0-9]+(?:\.[0-9]+)?)", tok)
-    if not match:
+    parsed = _split_number_token(tok)
+    if parsed is None:
         return False
-    core = match.group(1)
-    pattern = r"(?<![0-9.])" + re.escape(core) + r"(?![0-9.])"
-    return re.search(pattern, bound_norm) is not None
+    core, unit = parsed
+    if not unit:
+        # 裸整数/裸小数：只要求同数值核心在绑定素材中完整边界命中。
+        pattern = r"(?<![0-9.])" + re.escape(core) + r"(?![0-9.])"
+        return re.search(pattern, bound_norm) is not None
+    for match in _GPTR_NUMBER_TOKEN_RE.finditer(bound_norm):
+        bound_parsed = _split_number_token(match.group(0))
+        if bound_parsed is None:
+            continue
+        bound_core, bound_unit = bound_parsed
+        if bound_core == core and _units_compatible(unit, bound_unit):
+            return True
+    return False
 
 
 def _cleanup_stripped_numbers(text):
@@ -1954,6 +1981,8 @@ class FusionResearchBot:
     # 任何异常都被捕获并脱敏留痕后回退，绝不阻断旧深度路径（防御不阻断）。
     # ========================================================================
     async def _maybe_run_ultra_depth(self):
+        # [GPTR骨架] 超深度路径不接入常规报告，进入 guard 即清空上次残留。
+        self._gptr_skeleton_report = ""
         cfg = getattr(self, "cfg", None) or {}
         mode = str(cfg.get("ultra_depth_mode", "off") or "off").strip().lower()
         # 硬门：off/缺省/非法模式必须在创建任何目录之前返回（默认零行为变化）。
@@ -8477,6 +8506,9 @@ class FusionResearchBot:
             "search_spent": getattr(self.state, "search_spent", 0),
             "report_claim_count": getattr(self, "_report_claim_count", 0),
             "outline_hash": self._outline_version(),
+            # [GPTR骨架] 断点恢复保留常规路径报告（脱敏后入 pipeline 快照）。
+            "gptr_skeleton_report": _scrub_gptr_text(
+                getattr(self, "_gptr_skeleton_report", "") or ""),
         })
         # [Phase2] Stage B：pipeline 快照后累计落盘全部搜索调用记录；失败不影响快照。
         self._flush_search_tracer()
@@ -8971,6 +9003,22 @@ class FusionResearchBot:
             if getattr(self, "searcher", None) is not None:
                 self.searcher.searched_queries.update(restored_queries)
         self._report_claim_count = int(snap.get("report_claim_count", 0) or 0)
+        restored_gptr_report = snap.get("gptr_skeleton_report")
+        if not isinstance(restored_gptr_report, str) or not restored_gptr_report.strip():
+            output_dir = str((getattr(self, "cfg", None) or {}).get("output_dir", "") or "")
+            report_path = (
+                os.path.join(output_dir, "后台调试", "gptr_report.md")
+                if output_dir else "")
+            try:
+                if report_path and os.path.isfile(report_path):
+                    with open(report_path, "r", encoding="utf-8") as f:
+                        restored_gptr_report = f.read()
+            except Exception:
+                restored_gptr_report = ""
+        if isinstance(restored_gptr_report, str) and restored_gptr_report.strip():
+            self._gptr_skeleton_report = _scrub_gptr_text(restored_gptr_report)
+        else:
+            self._gptr_skeleton_report = ""
         citation_audit_state = store.load_artifact("citation_audit_state")
         if isinstance(citation_audit_state, dict):
             self._last_self_check = citation_audit_state

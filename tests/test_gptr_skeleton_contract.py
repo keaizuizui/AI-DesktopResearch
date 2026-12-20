@@ -825,3 +825,190 @@ def test_depth_search_ignores_report_when_disabled(monkeypatch, tmp_path):
     asyncio.run(bot.depth_search())
     assert bot._gptr_skeleton_report == ""
     assert not (tmp_path / "后台调试" / "gptr_report.md").exists()
+
+
+# ---------------------------------------------------------------------------
+# 8. CodeRabbit 833ff4e minor findings 回归
+# ---------------------------------------------------------------------------
+
+def test_worker_write_report_short_non_artifact_keeps_context(monkeypatch):
+    _install_fake(monkeypatch, "Done")
+    monkeypatch.setattr(service_config.service, "min_report_chars", 200)
+
+    async def _long_context(self):
+        return (
+            "Source: https://a.example/x\nTitle: A\nContent: 上下文素材"
+            + "背景信息" * 100
+        )
+
+    monkeypatch.setattr(_FakeResearcher, "conduct_research", _long_context)
+    task = ResearchTask(
+        task_id="sk-short",
+        query="q",
+        config={"write_report": True, "return_artifacts": True},
+    )
+    text = asyncio.run(GPTRWorker().execute_unlocked(task))
+    assert "上下文素材" in text
+    assert text != "Done"
+    assert task.artifacts["meta"]["report_generated"] is False
+    assert task.artifacts["meta"]["report_error"] == "short"
+    assert task.artifacts["meta"]["report_chars"] == 0
+
+
+def test_worker_write_report_non_artifact_replaces_when_long_enough(monkeypatch):
+    _install_fake(monkeypatch, _LONG_REPORT)
+    monkeypatch.setattr(service_config.service, "min_report_chars", 200)
+    task = ResearchTask(
+        task_id="sk-long",
+        query="q",
+        config={"write_report": True, "return_artifacts": True},
+    )
+    text = asyncio.run(GPTRWorker().execute_unlocked(task))
+    assert text == _LONG_REPORT
+    assert task.artifacts["meta"]["report_generated"] is True
+    assert task.artifacts["meta"]["report_chars"] == len(_LONG_REPORT)
+    assert "report_error" not in task.artifacts["meta"]
+
+
+def test_number_token_supported_full_token_and_unit_compat():
+    bound = engine_module._normalize_numeric_text(
+        "市场份额15%，收入5亿元，销量12345台")
+    assert engine_module._number_token_supported("15%", bound) is True
+    assert engine_module._number_token_supported("5%", bound) is False
+    assert engine_module._number_token_supported("5亿元", bound) is True
+    assert engine_module._number_token_supported("5亿", bound) is True
+    assert engine_module._number_token_supported("5万元", bound) is False
+    assert engine_module._number_token_supported("5", bound) is True
+    assert engine_module._number_token_supported("1", bound) is False
+    assert engine_module._number_token_supported("12345", bound) is True
+    assert engine_module._number_token_supported("1234", bound) is False
+
+
+def test_strip_unsupported_numbers_bare_integer_and_units():
+    bound = "份额15%，收入5亿元，2025年"
+    text = "销量达到12345，份额5%，收入5亿元，估算5万元，2025年增长，第3章"
+    cleaned, dropped = engine_module._strip_unsupported_numbers(text, bound)
+    assert "12345" in dropped
+    assert "5%" in dropped
+    assert "5万元" in dropped
+    assert "5亿元" in cleaned
+    assert "2025年" in cleaned
+    assert "第3章" in cleaned
+    assert "12345" not in cleaned
+    assert "5%" not in cleaned
+    assert "5万元" not in cleaned
+
+
+def _state_bot(tmp_path, store):
+    bot = _bare_bot(
+        cfg={"output_dir": str(tmp_path)},
+        raw_task="原题", refined_task="原题", plan_text="",
+        plan_directions=[], plan_core_questions=[], plan_coverage={},
+        search_batches=[], outline={}, zero_draft="", chapters_md=[],
+        _material_assessment={}, _action_plan="", report_title="",
+        all_materials=[], _state_store=store,
+        state=ResearchState(search_budget=10),
+        memory=SimpleNamespace(clear=lambda: None, add_fast=lambda items: None),
+        _report_claim_count=0,
+    )
+    bot._restore_budget_state = lambda snap: None
+    bot._load_persisted_chapters = lambda: []
+    bot._outline_version = lambda: ""
+    return bot
+
+
+def test_snapshot_and_restore_preserves_gptr_skeleton_report(tmp_path):
+    from task_state import TaskStateStore
+
+    secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
+    store = TaskStateStore(str(tmp_path / "state"), "t-gptr-restore")
+    bot = _state_bot(tmp_path, store)
+    bot._gptr_skeleton_report = f"# 报告\n## 章一\n{secret}\n"
+    bot._snapshot_pipeline()
+    assert secret not in store.load_artifact("pipeline")["gptr_skeleton_report"]
+
+    restored = _state_bot(tmp_path, store)
+    restored._gptr_skeleton_report = ""
+    restored._restore_from_state()
+    assert restored._gptr_skeleton_report
+    assert secret not in restored._gptr_skeleton_report
+    assert "***REDACTED***" in restored._gptr_skeleton_report
+
+
+def test_restore_gptr_report_falls_back_to_debug_file_or_empty(tmp_path):
+    from task_state import TaskStateStore
+
+    store = TaskStateStore(str(tmp_path / "state"), "t-gptr-empty")
+    bot = _state_bot(tmp_path, store)
+    bot._gptr_skeleton_report = "旧报告"
+    bot._restore_from_state()
+    assert bot._gptr_skeleton_report == ""
+
+    secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
+    debug_dir = tmp_path / "后台调试"
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    (debug_dir / "gptr_report.md").write_text(
+        f"# 报告\n## 章一\n{secret}\n", encoding="utf-8")
+    restored = _state_bot(tmp_path, store)
+    restored._restore_from_state()
+    assert "***REDACTED***" in restored._gptr_skeleton_report
+    assert secret not in restored._gptr_skeleton_report
+
+
+def test_ultra_depth_takeover_clears_stale_skeleton_report(tmp_path):
+    from shared.orchestration.runner import LayerGptrResult
+    from shared.planning.model import DecompositionPlan, PlanBatch, PlanQuery
+
+    class _UltraGptrPort:
+        collected_reports = ["# 层报告\n正文"]
+        collected_briefs = []
+        collected_tail_materials = []
+
+        async def submit(self, layer_run, ctx):
+            return LayerGptrResult(
+                report="# 层报告\n正文", gptr_task_id="gt_test",
+                gptr_session_id="gs_test", result_count=1)
+
+    class _UltraLocalPort:
+        collected_materials = []
+
+        async def run(self, batches, rounds, ctx):
+            return {"result_count": 0, "bytes": 0}
+
+    bot = _depth_bot(tmp_path, {"artifacts": {"report_text": _SKELETON_REPORT}})
+    bot.cfg.update({
+        "ultra_depth_mode": "on",
+        "ultra_template": "pano_three_layer",
+        "ultra_gptr_granularity": "layer",
+        "ultra_fail_policy": "continue_isolated",
+        "ultra_resume": "skip_completed",
+    })
+    bot._ultra_artifact_dir = str(tmp_path / "ultra")
+    bot._ultra_decomp_plan = DecompositionPlan(
+        plan_id="plan_ultra_test",
+        task_id="task_ultra_test",
+        batches=[
+            PlanBatch(index=1, title="宏观", layer="macro",
+                      queries=[PlanQuery(text="宏观查询", ordinal=1)],
+                      batch_id="pb_0001"),
+            PlanBatch(index=2, title="微观", layer="micro",
+                      queries=[PlanQuery(text="微观查询", ordinal=1)],
+                      batch_id="pb_0002"),
+        ],
+        local_query_rounds=1,
+        substudy_ids=["ss_main_ultra"],
+    )
+    bot._ultra_ports_override = {
+        "gptr_port": _UltraGptrPort(), "local_port": _UltraLocalPort()}
+    bot._gptr_skeleton_report = "旧报告"
+    asyncio.run(bot.depth_search())
+    assert getattr(bot, "_ultra_last_result", None) is not None
+    assert bot._gptr_skeleton_report == ""
+
+
+def test_regular_depth_search_still_writes_and_reads_report(monkeypatch, tmp_path):
+    monkeypatch.setattr(engine_module, "parse_research_to_materials", lambda *a, **k: [])
+    bot = _depth_bot(tmp_path, {"artifacts": {"report_text": _SKELETON_REPORT}})
+    bot._gptr_skeleton_report = "旧报告"
+    asyncio.run(bot.depth_search())
+    assert bot._gptr_skeleton_report == _SKELETON_REPORT

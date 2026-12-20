@@ -462,6 +462,7 @@ class GPTRWorker:
                 artifact_report_text = ""
                 report_chars = 0
                 report_error = None
+                min_chars = int(getattr(config.service, "min_report_chars", 200) or 200)
                 if task.config.get("write_report") is True:
                     writer = getattr(researcher, "write_report", None)
                     if callable(writer):
@@ -492,9 +493,16 @@ class GPTRWorker:
                                         self.logger.warning(
                                             f"[Task {task.task_id}] write_report 报告过短，回退研究上下文")
                                 else:
-                                    text = written_text
-                                    report_chars = len(written_text)
-                                    generated_report = True
+                                    if len(written_text.strip()) >= min_chars:
+                                        text = written_text
+                                        report_chars = len(written_text)
+                                        generated_report = True
+                                    else:
+                                        report_error = "short"
+                                        self.logger.warning(
+                                            f"[Task {task.task_id}] write_report 报告过短"
+                                            f"（{len(written_text.strip())} < {min_chars} 字符），"
+                                            "回退研究上下文")
                             else:
                                 report_error = "empty"
                                 self.logger.warning(
@@ -514,7 +522,6 @@ class GPTRWorker:
                         report_error = "error"
                         self.logger.warning(
                             f"[Task {task.task_id}] 当前 researcher 不支持 write_report，回退研究上下文")
-                min_chars = int(getattr(config.service, "min_report_chars", 200) or 200)
                 if len(text.strip()) < min_chars:
                     raise RuntimeError(f"GPTR 返回空上下文（{len(text.strip())} 字符），按失败处理")
                 if task.config.get("return_artifacts") is True or report_in_artifacts:
