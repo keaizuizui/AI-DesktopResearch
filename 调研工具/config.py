@@ -351,7 +351,6 @@ PAGE_CONFIG = {
 # ===== 内容截取长度常量（单位：字符）=====
 CONTENT_TRUNCATE = {
     "knowledge_extract": 8000,     # 知识提取时报告截取
-    "gptr_report": 15000,          # GPT Researcher报告截取
     "review_chapter": 6000,        # 审稿时章节截取
     "denoise_chapter": 3000,       # 去噪时章节截取
     "material_preview": 250,       # 素材预览截取

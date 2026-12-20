@@ -99,6 +99,109 @@ class DeepSeekAdapter(SharedProviderAdapter):
         self.log_label = "DeepSeekAdapter"
 
 
+# ─── 正文主题一致性守卫 ───────────────────────────────────────────────
+# 抓取正文/LLM 正文写入 content 前，与标题+摘要做轻量相关性检查，拦截
+# 串页、无关论文、导航模板等错配正文；不引入第三方依赖。
+_TOPIC_STOP_CHARS = set("的了是在和与及为将中上下年月日等对把被由从向到以于而之其这那也就都还又或但并很更最")
+_TOPIC_MIN_REF_TOKENS = 20
+_TOPIC_MIN_OVERLAP = 0.15
+
+
+def _topic_tokens(text: str) -> set:
+    """提取轻量主题词元：英文/数字词 + 中文 2-gram（过滤含虚词 bigram）。"""
+    normalized = unicodedata.normalize("NFKC", str(text or "")).lower()
+    tokens = set()
+    for word in re.findall(r"[a-z0-9]{2,}", normalized):
+        tokens.add(word)
+    for segment in re.findall(r"[\u4e00-\u9fff]+", normalized):
+        for i in range(len(segment) - 1):
+            bigram = segment[i:i + 2]
+            if bigram[0] in _TOPIC_STOP_CHARS or bigram[1] in _TOPIC_STOP_CHARS:
+                continue
+            tokens.add(bigram)
+    return tokens
+
+
+def _cjk_ratio(text: str) -> float:
+    letters = [c for c in unicodedata.normalize("NFKC", str(text or "")) if c.isalpha()]
+    if not letters:
+        return 0.0
+    cjk = sum(1 for c in letters if "\u4e00" <= c <= "\u9fff")
+    return cjk / len(letters)
+
+
+def content_matches_topic(title: str, snippet: str, content: str) -> bool:
+    """判断候选正文是否与标题/摘要主题一致（保守判定，宁放勿杀）。
+
+    1. 明显语言错配：中文参考 + 纯拉丁正文（或反之）且正文足够长；
+    2. 主题词元重叠：参考文本词元充足时，正文至少命中一定比例。
+    参考文本过短/为空、正文为空时不做否定判定。
+    """
+    candidate = str(content or "").strip()
+    reference = f"{title or ''} {snippet or ''}".strip()
+    if not candidate or not reference:
+        return True
+    cand_head = candidate[:2000]
+    ref_head = reference[:1200]
+    if len(cand_head) >= 200:
+        ref_cjk, cand_cjk = _cjk_ratio(ref_head), _cjk_ratio(cand_head)
+        if (ref_cjk >= 0.3 and cand_cjk < 0.05) or (cand_cjk >= 0.3 and ref_cjk < 0.05):
+            return False
+    ref_tokens = _topic_tokens(ref_head)
+    if len(ref_tokens) < _TOPIC_MIN_REF_TOKENS:
+        return True
+    cand_tokens = _topic_tokens(cand_head)
+    if not cand_tokens:
+        return False
+    overlap = len(ref_tokens & cand_tokens) / len(ref_tokens)
+    return overlap >= _TOPIC_MIN_OVERLAP
+
+
+def guard_content_with_snippet(title: str, snippet: str, content: str) -> str:
+    """正文为空或与标题/摘要明显不匹配时，回退为正确的摘要 snippet。"""
+    content_text = str(content or "").strip()
+    snippet_text = str(snippet or "").strip()
+    if not content_text:
+        return snippet_text
+    if snippet_text and not content_matches_topic(title, snippet_text, content_text):
+        return snippet_text
+    return content_text
+
+
+# DeepScraper 从无标题 URL（纯数字/通用 slug 路径）拼出的“转载/引用”搜索查询
+# 没有主题语义，搜索结果会漂移到无关论文；在预留入口直接拒绝。
+_REPOST_QUERY_TAIL_RE = re.compile(
+    r'^(?:20\d{2}年\s*)?["“”\'「」]?(?P<kw>.+?)["“”\'「」]?\s+'
+    r'(?:转载\s+引用\s+摘要|数据\s+要点)$'
+)
+_GENERIC_URL_SLUG_WORDS = {
+    "searchtag", "search", "tag", "tags", "article", "articles", "news", "post",
+    "posts", "detail", "details", "html", "htm", "shtml", "pdf", "content",
+    "index", "view", "doc", "docs", "page", "report", "reports", "baogao",
+    "newsinfo", "info", "show", "list", "ch", "reader", "create_pdf", "asp",
+    "a", "p", "id", "hant", "cn", "www", "com",
+}
+
+
+def is_meaningless_repost_query(query: str) -> bool:
+    """识别无主题语义的转载搜索查询（如 `"searchtag 27331814" 转载 引用 摘要`）。"""
+    match = _REPOST_QUERY_TAIL_RE.match(str(query or "").strip())
+    if not match:
+        return False
+    keywords = re.findall(r"[A-Za-z]+|[\u4e00-\u9fff]+|\d+", match.group("kw"))
+    if not keywords:
+        return True
+    for kw in keywords:
+        low = kw.lower()
+        if low.isdigit() or low in _GENERIC_URL_SLUG_WORDS:
+            continue
+        # 带数字的混合 ID（如 1007389440_122014422）
+        if re.fullmatch(r"[a-z0-9_]+", low) and any(c.isdigit() for c in low) and len(low) >= 6:
+            continue
+        return False
+    return True
+
+
 def _shared_to_search_result(r) -> SearchResult:
     """
     转换 shared.search.SearchResult 为调研工具的 SearchResult
@@ -108,10 +211,15 @@ def _shared_to_search_result(r) -> SearchResult:
     """
     from shared.search.models import SourceGrade
     grade_val = r.tier or (r.grade.value if hasattr(r, 'grade') and hasattr(r.grade, 'value') else 'B')
+    snippet = getattr(r, 'snippet', '') or ''
+    content = r.content or snippet or ""
+    if content and snippet and not content_matches_topic(r.title, snippet, content):
+        logger.info(f"[主题守卫] 搜索正文与标题/摘要不匹配，回退摘要: {(r.title or '')[:40]}")
+        content = snippet
     return SearchResult(
         title=r.title,
         url=r.url,
-        content=r.content or r.snippet or "",
+        content=content,
         source=r.source,
         source_type=r.source_type,
         tier=grade_val,
@@ -179,6 +287,35 @@ class PlaywrightEnhancer:
         self._consecutive_failures = 0
         self._max_failures = max(1, int(self.cfg.get("playwright_max_failures", 3)))
         self._fallback = self._build_fallback()
+        self._topic_contexts: Dict[str, tuple] = {}
+        self._topic_lock = threading.Lock()
+
+    @staticmethod
+    def _topic_url_key(url: str) -> str:
+        return str(url or "").split("#", 1)[0].strip().lower()
+
+    def register_topic_context(self, url: str, title: str, snippet: str = "") -> None:
+        """登记 URL 对应的标题/摘要，供 extract_article 返回前做主题一致性守卫。"""
+        key = self._topic_url_key(url)
+        if not key:
+            return
+        with self._topic_lock:
+            self._topic_contexts[key] = (title or "", snippet or "")
+
+    def _lookup_topic_context(self, url: str):
+        key = self._topic_url_key(url)
+        with self._topic_lock:
+            return self._topic_contexts.get(key)
+
+    def _finalize_article(self, url: str, text: str) -> str:
+        """抓取正文返回前做主题守卫：与已登记标题/摘要明显不匹配时丢弃。"""
+        if not text:
+            return text
+        context = self._lookup_topic_context(url)
+        if context and not content_matches_topic(context[0], context[1], text):
+            logger.info(f"[主题守卫] 抓取正文与标题/摘要不匹配，丢弃: {str(url or '')[:80]}")
+            return ""
+        return text
 
     def _build_fallback(self):
         """Playwright 连续失败后的 DeepSeek Fetch 兜底。"""
@@ -258,10 +395,10 @@ class PlaywrightEnhancer:
             logger.info(f"[Playwright] URL 被安全策略拒绝: {reason}")
             return ""
         if not self.enabled:
-            return self._deepseek_fetch(url)
+            return self._finalize_article(url, self._deepseek_fetch(url))
         self._init_browser()
         if not self._browser:
-            return self._deepseek_fetch(url)
+            return self._finalize_article(url, self._deepseek_fetch(url))
         page = None
         blocked_hops: List[str] = []
         try:
@@ -313,15 +450,15 @@ class PlaywrightEnhancer:
             
             if text and len(text) >= 200:
                 self._consecutive_failures = 0
-                return text
+                return self._finalize_article(url, text)
             self._record_failure("正文少于200字")
-            return self._deepseek_fetch(url)
+            return self._finalize_article(url, self._deepseek_fetch(url))
         except Exception as e:
             self._record_failure(str(e))
             if blocked_hops:
                 logger.info("[Playwright] 请求已被 URL 守卫中止，不走外部 Fetch 兜底")
                 return ""
-            return self._deepseek_fetch(url)
+            return self._finalize_article(url, self._deepseek_fetch(url))
         finally:
             if page:
                 try:
@@ -1303,6 +1440,28 @@ GPTR_PARSE_MAX_CHARS = 30000
 MAX_GPTR_MATERIALS = 60
 
 
+def _report_source_contexts(raw_report: str) -> Dict[str, str]:
+    """从 GPTR 报告文本按 URL 提取 Source 块（Title/Content），作为摘要回退来源。"""
+    contexts: Dict[str, str] = {}
+    for block in re.split(r"(?im)^\s*source\s*[:：]\s*", raw_report or "")[1:]:
+        first_line = block.splitlines()[0] if block.splitlines() else ""
+        url = first_line.split("|", 1)[0].strip()
+        if not url.lower().startswith(("http://", "https://")):
+            continue
+        rest = block[len(url):].lstrip(" |\r\n")[:1500]
+        key = url.split("#", 1)[0].strip().lower()
+        if key and len(rest) > len(contexts.get(key, "")):
+            contexts[key] = rest
+    return contexts
+
+
+def _source_block_snippet(block: str) -> str:
+    """从 Source 块提取 Content 摘要（无 Content 标记时取整块）并清理。"""
+    match = re.search(r"(?is)content\s*[:：]\s*(.+)$", block or "")
+    text = match.group(1) if match else (block or "")
+    return re.sub(r"\s+", " ", text).strip()[:500]
+
+
 def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str,
                                  plan_directions: Optional[List[str]] = None) -> List[Dict]:
     """解析GPT Researcher报告时，利用Plan的调研方向标注素材维度。"""
@@ -1392,6 +1551,7 @@ def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str
 
     # 分片解析：单片过大时 LLM 输出会被 max_tokens 截断，导致 JSON 解析失败
     report = raw_report or ""
+    source_contexts = _report_source_contexts(report)
     all_mats: List[Dict] = []
     for start in range(0, min(len(report), GPTR_PARSE_MAX_CHARS), GPTR_PARSE_CHUNK_SIZE):
         all_mats.extend(_parse_chunk(report[start:start + GPTR_PARSE_CHUNK_SIZE]))
@@ -1418,6 +1578,21 @@ def parse_research_to_materials(raw_report: str, llm: LLMClient, plan_model: str
                     m["url"] = f"{base}#{frag}-gptr-{count}"
                 else:
                     m["url"] = f"{url}#gptr-{count}"
+        # 主题一致性守卫：正文为空或与标题/来源摘要明显不匹配时，回退为
+        # 报告 Source 块中的正确摘要（避免把无关论文正文作为素材）。
+        title = str(m.get("title", "") or "").strip()
+        content = str(m.get("content", "") or "").strip()
+        own_snippet = str(m.get("snippet", "") or "").strip()
+        source_snippet = _source_block_snippet(
+            source_contexts.get(url.split("#", 1)[0].strip().lower(), ""))
+        fallback = own_snippet or source_snippet or title
+        if not content:
+            m["content"] = fallback
+            if fallback:
+                logger.info(f"[素材守卫] 素材正文为空，回退来源摘要: {title[:40]}")
+        elif not content_matches_topic(title, own_snippet, content):
+            logger.info(f"[素材守卫] GPTR素材正文与标题/摘要不匹配，回退摘要: {title[:40]}")
+            m["content"] = fallback
         nature = str(m.get("claim_nature", "")).strip()
         m["claim_nature"] = nature if nature in CLAIM_NATURES else CLAIM_UNKNOWN
         cleaned.append(m)
@@ -1849,6 +2024,10 @@ class SearchManager:
         或自行保证只执行一次外部请求。查询同时进入 ``searched_queries``，
         因此崩溃/异常/空结果均不会通过重试再次执行或退费。
         """
+        if is_meaningless_repost_query(query):
+            logger.info("[查询守卫拒绝] 预留拒绝 reason=meaningless_repost_keywords query=%r",
+                        str(query or "")[:160])
+            return False
         result = self.sanitize_query(query)
         if self._invalid_query(result, prefix="预留拒绝"):
             return False
@@ -2091,6 +2270,10 @@ class SearchManager:
                           if len(query) <= 50 else None)
         if cached_results is not None:
             results = [SearchResult.from_dict(r) for r in cached_results][:max_results]
+            register_topic = getattr(self.enhancer, "register_topic_context", None)
+            if callable(register_topic):
+                for r in results:
+                    register_topic(r.url, r.title, r.snippet)
             logger.info(f"[缓存命中] {query[:50]}... ({len(results)}条结果)")
             self._trace_search(query, outcome="cache_hit", started=_trace_started,
                                ts_started=_trace_ts0, results=results,
@@ -2169,13 +2352,26 @@ class SearchManager:
         if score_results and self.llm.available:
             deduped = self.scorer.score_batch(deduped, query)
 
+        # 登记 URL → 标题/摘要，供 enhancer 在后续抓取（含引擎深度增强）时做主题守卫
+        register_topic = getattr(self.enhancer, "register_topic_context", None)
+        if callable(register_topic):
+            for r in deduped:
+                register_topic(r.url, r.title, r.snippet)
+
         if enhance_top > 0 and self.enhancer.enabled:
             for r in deduped[:enhance_top]:
                 if r.reliability == "high" and len(r.content) < 1000:
                     extra = self.enhancer.extract_article(r.url)
                     if extra:
-                        r.raw_html = extra
-                        r.content = smart_truncate(extra, 2500)
+                        if content_matches_topic(r.title, r.snippet, extra):
+                            r.raw_html = extra
+                            r.content = smart_truncate(extra, 2500)
+                        else:
+                            logger.info(
+                                f"[主题守卫] 抓取正文与标题/摘要不匹配，不覆盖: {(r.title or '')[:40]}"
+                            )
+                            if not (r.content or "").strip():
+                                r.content = r.snippet or ""
 
         if aggressive:
             top_k = self.cfg.get("aggressive_filter_top_k", 3)

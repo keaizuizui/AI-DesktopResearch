@@ -507,3 +507,112 @@ def test_nonzero_report_extraction_passes_with_search_claims():
     assert result.passed is True
     assert result.missing_claims is False
     assert result.extracted_claim_count == 1
+
+
+def test_sentence_end_single_group_covers_parallel_metrics_with_enumeration_comma():
+    sentence = (
+        "据Euromonitor数据，2025年国内无糖茶市场规模达368.47亿元、"
+        "同比增长31.49%、2019—2025年复合增速高达28.77%[49]。"
+    )
+
+    assert _citation_indices_for_claim(sentence, "368.47亿元") == [49]
+    assert _citation_indices_for_claim(sentence, "31.49%") == [49]
+    assert _citation_indices_for_claim(sentence, "28.77%") == [49]
+
+
+def test_multiple_citation_groups_still_bind_nearest_group():
+    sentence = "甲为100亿元，乙为20亿元[2]，丙为30亿元[3]。"
+
+    assert _citation_indices_for_claim(sentence, "100亿元") == []
+    assert _citation_indices_for_claim(sentence, "20亿元") == [2]
+    assert _citation_indices_for_claim(sentence, "30亿元") == [3]
+
+
+def test_meta_commentary_sentence_numbers_are_not_extracted_as_claims():
+    meta_sentences = (
+        "需要说明的是，原稿中“农夫山泉市占率79.36%、与三得利合计87.3%”的表述"
+        "存在口径疑点，公开素材中未见该组数据的原始出处，故本稿不再引用该组数值。",
+        "原稿引用的市占率数据（79.36%、87.3%、12.7%）在公开素材中未见原始出处与"
+        "口径说明，本稿已予剔除。",
+        "需特别提示，1058亿元口径存在数学张力，该组数据内部一致性存疑，"
+        "建议以368.47亿元口径为主。",
+    )
+    for meta_sentence in meta_sentences:
+        ledger = ClaimLedger()
+        claims = extract_claims_from_llm(
+            meta_sentence + "2025年市场规模达368.47亿元[1]。",
+            writer="report.chapter_0",
+            ledger=ledger,
+            materials=[_material("2025年市场规模达368.47亿元。")],
+        )
+        assert [claim.value for claim in claims] == ["368.47亿元"]
+        assert claims[0].status == ClaimStatus.SUPPORTED
+
+
+def test_gate_statistics_only_count_report_claims():
+    ledger = ClaimLedger()
+    ledger.register_claim(
+        "素材合成摘要:无糖茶", "推断摘要", status=ClaimStatus.INFERRED,
+        writer="material_synthesizer",
+    )
+    ledger.register_claim(
+        "搜索结果标题_0", "行业报告", source="https://example.com",
+        writer="search_engine",
+    )
+    ledger.register_claim(
+        "report_metric:report.chapter_0:0", "368.47亿元",
+        status=ClaimStatus.UNSUPPORTED, writer="report.chapter_0",
+    )
+    ledger.register_claim(
+        "report_metric:report.chapter_0:1", "31.49%",
+        source="https://example.com/2", writer="report.chapter_0",
+    )
+    ledger.register_claim(
+        "report_metric:report.chapter_0:2", "100亿元",
+        status=ClaimStatus.INFERRED, writer="report.chapter_0",
+        meta={"number_miss": True},
+    )
+    ledger.register_claim(
+        "report_metric:report.chapter_0:3", "推断结论",
+        status=ClaimStatus.INFERRED, writer="report.chapter_0",
+    )
+
+    result = QualityGate(ledger).run_gate()
+
+    assert result.claim_count == 4
+    assert len(result.number_miss_claims) == 1
+    assert len(result.unsupported_claims) == 2
+    assert {claim.writer for claim in result.unsupported_claims} == {"report.chapter_0"}
+    assert result.unsupported_reason_counts == {
+        "no_citation": 1,
+        "invalid_citation": 0,
+        "other_inferred": 1,
+    }
+
+
+def test_gate_keeps_legacy_claim_without_writer_in_statistics():
+    ledger = ClaimLedger()
+    claim = ledger.register_claim(
+        "legacy_metric", "100亿元", status=ClaimStatus.UNSUPPORTED
+    )
+
+    result = QualityGate(ledger).run_gate()
+
+    assert result.claim_count == 1
+    assert result.unsupported_claims == [claim]
+    assert result.unsupported_reason_counts["no_citation"] == 1
+
+
+def test_gate_treats_non_report_only_ledger_as_no_report_claims():
+    ledger = ClaimLedger()
+    ledger.register_claim(
+        "素材合成摘要:无糖茶", "推断摘要", status=ClaimStatus.INFERRED,
+        writer="material_synthesizer",
+    )
+
+    result = QualityGate(ledger).run_gate(require_claims=True)
+
+    assert result.claim_count == 0
+    assert result.no_claims is True
+    assert result.missing_claims is True
+    assert result.passed is False

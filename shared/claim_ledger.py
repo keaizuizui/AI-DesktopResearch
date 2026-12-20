@@ -291,6 +291,18 @@ class ClaimLedger:
 # Quality Gate
 # ============================================================
 
+# 搜索阶段与素材合成阶段写入的非正文声明，保留在账本但不进入正文门禁统计。
+_NON_REPORT_WRITER_PREFIXES = ("search_engine", "material_synthesizer")
+
+
+def _is_report_claim(claim: Claim) -> bool:
+    """门禁统计只纳入正文声明；无 writer 的旧声明视为正文兼容保留。"""
+    writer = str(getattr(claim, "writer", "") or "").strip()
+    if not writer or writer.startswith("report."):
+        return True
+    return not writer.startswith(_NON_REPORT_WRITER_PREFIXES)
+
+
 class QualityGate:
     """质量门控：确定性检查声明质量
 
@@ -343,11 +355,14 @@ class QualityGate:
         等价于 require_claims=True，False/None 不改变旧的空账本默认行为。
         extracted_claim_count 可传入本轮正文提取数；为 0 时即使账本中已有
         搜索结果声明，也按“正文未提取到声明”处理。
+        门禁统计只纳入正文声明（writer 以 report. 开头或无 writer 的旧声明），
+        search_engine/material_synthesizer 等非正文声明保留在账本但不计数。
         """
         if expected_content_present is True:
             require_claims = True
         all_claims = self.ledger.get_all_claims()
-        no_claims = not all_claims
+        report_claims = [c for c in all_claims if _is_report_claim(c)]
+        no_claims = not report_claims
         if extracted_claim_count is None:
             extraction_empty = no_claims
         else:
@@ -356,15 +371,15 @@ class QualityGate:
             except (TypeError, ValueError):
                 extraction_empty = no_claims
         missing_claims = bool(require_claims and extraction_empty)
-        no_source = [c for c in all_claims if c.status == ClaimStatus.UNSUPPORTED]
-        number_miss = [c for c in all_claims
+        no_source = [c for c in report_claims if c.status == ClaimStatus.UNSUPPORTED]
+        number_miss = [c for c in report_claims
                        if c.status == ClaimStatus.INFERRED and c.meta.get("number_miss")]
-        other_inferred = [c for c in all_claims
+        other_inferred = [c for c in report_claims
                           if c.status == ClaimStatus.INFERRED and not c.meta.get("number_miss")]
-        stale = self.find_stale(max_age_days)
-        disputed = self.find_disputed()
+        stale = [c for c in self.find_stale(max_age_days) if _is_report_claim(c)]
+        disputed = [c for c in self.find_disputed() if _is_report_claim(c)]
         invalid_citation_claims = [
-            c for c in all_claims if c.meta.get("invalid_citation_indices")
+            c for c in report_claims if c.meta.get("invalid_citation_indices")
         ]
         invalid_citation_indices = []
         for claim in invalid_citation_claims:
@@ -431,7 +446,7 @@ class QualityGate:
             invalid_citation_indices=invalid_citation_indices,
             unsupported_reason_counts=unsupported_reason_counts,
             summary=summary,
-            claim_count=len(all_claims),
+            claim_count=len(report_claims),
             extracted_claim_count=extracted_claim_count,
             claims_required=bool(require_claims),
             no_claims=no_claims,
@@ -811,9 +826,13 @@ def _claim_anchor_span(sentence: str, claim_value: str):
 
 
 def _citation_path_crosses_fact_boundary(text: str) -> bool:
-    """锚点到末尾引用之间是否存在不得跨越的事实/嵌套结构。"""
+    """锚点到末尾引用之间是否存在不得跨越的句子/嵌套结构边界。
+
+    逗号与顿号（，、,）只是同句并列指标的分隔，不视为边界；句末标点、
+    分号、换行、表格列、括号与引号仍视为不得跨越的边界。
+    """
     if re.search(
-        r"[。！？!?；;、\r\n|（）()【】\[\]〔〕〖〗〘〙〚〛「」『』{}｛｝]",
+        r"[。！？!?；;\r\n|（）()【】\[\]〔〕〖〗〘〙〚〛「」『』{}｛｝]",
         text,
     ):
         return True
@@ -978,6 +997,29 @@ def _claim_source_from_citation(
     return _citation_source_at_index(indices[0], materials or [])
 
 
+_META_COMMENT_STRONG_RE = re.compile(
+    r"不再引用|不再以此|不再使用|不再作为|已剔除|已予剔除|予以剔除|"
+    r"原稿中|原稿引用|未见原始出处|未见该组数据|存在口径疑点|口径疑点|存疑"
+)
+_META_COMMENT_WEAK_RE = re.compile(
+    r"数学张力|逻辑冲突|审慎引用|方向性参考|建议以|需特别提示|需要说明的是|需说明的是"
+)
+
+
+def _is_meta_commentary_sentence(sentence: str) -> bool:
+    """识别报告中对数据口径/取舍的元评论或否定语境句子。
+
+    强标记（不再引用、已剔除、原稿中、未见原始出处、存疑等）单独命中即跳过；
+    弱标记（数学张力、审慎引用、说明性引导语等）需至少两种组合命中，避免
+    把仅带“口径不同/引用时须标注”的普通事实句误判为说明句。
+    """
+    text = sentence or ""
+    if _META_COMMENT_STRONG_RE.search(text):
+        return True
+    weak_hits = set(_META_COMMENT_WEAK_RE.findall(text))
+    return len(weak_hits) >= 2
+
+
 def extract_claims_from_llm(
     text: str,
     writer: str,
@@ -1108,6 +1150,9 @@ def extract_claims_from_llm(
         if len(claims) >= max_claims:
             break
         if not sentence.strip():
+            continue
+        # 口径说明/否定语境中的数字不是事实声明，避免计为无来源指标。
+        if _is_meta_commentary_sentence(sentence):
             continue
         # 记录清理后字符在原句中的位置，确保同值的不同出现位置不会都
         # 定位到第一个数字，也能分别取得各自相邻的引用组。
