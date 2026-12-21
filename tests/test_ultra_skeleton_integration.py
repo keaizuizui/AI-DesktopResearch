@@ -186,8 +186,8 @@ def test_adopt_merges_three_layers_writes_report_and_audit(tmp_path):
     assert "正文-macro" in report
     assert "正文-meso" in report
     assert "正文-micro" in report
-    assert report.index("## [宏观层]") < report.index("## [中观层]")
-    assert report.index("## [中观层]") < report.index("## [微观层]")
+    assert report.index("【宏观层】") < report.index("【中观层】")
+    assert report.index("【中观层】") < report.index("【微观层】")
     assert len(report) <= desktop_engine._GPTR_ULTRA_SKELETON_MAX_CHARS
     assert "旧报告" not in report
 
@@ -304,8 +304,8 @@ def test_restore_from_state_rebuilds_skeleton_report_from_layer_cache(tmp_path):
     bot._restore_from_state()
     assert "正文-macro" in bot._gptr_skeleton_report
     assert "正文-micro" in bot._gptr_skeleton_report
-    assert "## [宏观层]" in bot._gptr_skeleton_report
-    assert "## [微观层]" in bot._gptr_skeleton_report
+    assert "【宏观层】" in bot._gptr_skeleton_report
+    assert "【微观层】" in bot._gptr_skeleton_report
 
 
 def test_restore_keeps_snapshot_report_and_falls_back_empty(tmp_path):
@@ -382,9 +382,21 @@ def test_merge_ultra_skeleton_reports_respects_total_limit_and_order():
     ]
     merged = desktop_engine._merge_ultra_skeleton_reports(entries)
     assert len(merged) <= desktop_engine._GPTR_ULTRA_SKELETON_MAX_CHARS
-    assert merged.index("## [宏观层]") < merged.index("## [中观层]")
-    assert merged.index("## [中观层]") < merged.index("## [微观层]")
+    assert merged.index("【宏观层】") < merged.index("【中观层】")
+    assert merged.index("【中观层】") < merged.index("【微观层】")
     assert "宏" in merged and "中" in merged and "微" in merged
     assert desktop_engine._merge_ultra_skeleton_reports([]) == ""
     assert desktop_engine._merge_ultra_skeleton_reports(
         [{"layer": "macro", "report_text": "   "}]) == ""
+
+
+def test_merged_layer_labels_do_not_replace_real_three_level_chapters():
+    entries = [
+        {"layer": "macro", "report_text": "# 宏观报告\n### 宏观章一\n正文A\n### 宏观章二\n正文B"},
+        {"layer": "micro", "report_text": "# 微观报告\n### 微观章一\n正文C"},
+    ]
+    merged = desktop_engine._merge_ultra_skeleton_reports(entries)
+    chapters = desktop_engine._parse_gptr_skeleton_candidates(merged, [])
+    titles = [ch["title"] for ch in chapters]
+    assert titles == ["宏观章一", "宏观章二", "微观章一"]
+    assert "宏观层" not in titles and "微观层" not in titles

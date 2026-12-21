@@ -1103,8 +1103,8 @@ class GPTRResearcherAdapter:
         custom_prompt = self.cfg.get("gptr_custom_prompt", "")
         if isinstance(custom_prompt, str):
             custom_prompt = custom_prompt.strip()[:2000]
-        if custom_prompt:
-            config["custom_prompt"] = custom_prompt
+            if custom_prompt:
+                config["custom_prompt"] = custom_prompt
         # [Phase6] 尾巴治理开关开启时才请求结构化 artifacts；默认关闭不改请求键。
         if self.cfg.get("gptr_tail_governance_enabled"):
             config["return_artifacts"] = True

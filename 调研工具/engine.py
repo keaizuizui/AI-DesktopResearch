@@ -672,7 +672,7 @@ def _clip_gptr_report_text(text, limit=_GPTR_LAYER_REPORT_MAX_CHARS):
 
 def _merge_ultra_skeleton_reports(entries, max_chars=_GPTR_ULTRA_SKELETON_MAX_CHARS,
                                   per_layer_max=_GPTR_LAYER_REPORT_MAX_CHARS):
-    """[GPTR骨架] 按宏观/中观/微观顺序合并三层报告，带层标题并限总长。"""
+    """[GPTR骨架] 按宏观/中观/微观顺序合并三层报告，带非标题层标签并限总长。"""
     normalized = []
     for index, entry in enumerate(entries or []):
         if not isinstance(entry, dict):
@@ -685,7 +685,8 @@ def _merge_ultra_skeleton_reports(entries, max_chars=_GPTR_ULTRA_SKELETON_MAX_CH
         order = (
             _GPTR_LAYER_ORDER.index(layer)
             if layer in _GPTR_LAYER_ORDER else len(_GPTR_LAYER_ORDER))
-        normalized.append((order, index, f"## [{label}]", text))
+        # 层标签使用非 Markdown 标题，避免报告解析器把层标题当章节而降低真实章节级别。
+        normalized.append((order, index, f"【{label}】", text))
     if not normalized:
         return ""
     normalized.sort(key=lambda item: (item[0], item[1]))
