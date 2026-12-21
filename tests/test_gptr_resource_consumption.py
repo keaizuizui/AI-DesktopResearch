@@ -174,6 +174,25 @@ def test_match_resource_source_by_url_and_title():
     assert desktop_engine._match_gptr_resource_source(sources, url="https://unrelated.example/x") is None
 
 
+def test_match_resource_source_prefers_exact_url_and_respects_query():
+    sources = [
+        {"index": 1, "title": "文档一", "url": "https://example.com/article?id=1",
+         "urls": [], "rating_stars": 5.0},
+        {"index": 2, "title": "文档二", "url": "https://example.com/article?id=2",
+         "urls": [], "rating_stars": 3.0},
+    ]
+    exact = desktop_engine._match_gptr_resource_source(
+        sources, url="https://example.com/article?id=2")
+    assert exact is not None and exact["title"] == "文档二"
+    # 不同 query 是不同文档，宽松指纹不得误配。
+    assert desktop_engine._match_gptr_resource_source(
+        sources, url="https://example.com/article?id=3") is None
+    # scheme/www 差异且 query 相同（或一方为空）时允许宽松匹配。
+    loose = desktop_engine._match_gptr_resource_source(
+        sources, url="http://www.example.com/article?id=2")
+    assert loose is not None and loose["title"] == "文档二"
+
+
 # ---------------------------------------------------------------------------
 # 2. 服务端 worker 同会话额外生成 resource_report
 # ---------------------------------------------------------------------------
@@ -196,6 +215,7 @@ class _ResourceFakeResearcher:
         self.report_generator = SimpleNamespace(
             research_params={"report_type": self.report_type})
         self.calls = []
+        self.report_type_history = []
         self.__class__.instances.append(self)
 
     async def conduct_research(self):
@@ -204,6 +224,7 @@ class _ResourceFakeResearcher:
     async def write_report(self, **kwargs):
         rtype = self.report_generator.research_params.get("report_type")
         self.calls.append((rtype, self.cfg.total_words))
+        self.report_type_history.append(self.report_type)
         self.__class__.calls.append((rtype, self.cfg.total_words))
         result = self.__class__.write_plan.get(rtype, "")
         if isinstance(result, Exception):
@@ -255,6 +276,8 @@ def test_worker_extra_resource_report_keeps_main_report_and_restores_state(monke
     assert "resource_report_error" not in artifacts["meta"]
     # 临时切换的 report_type / total_words 必须恢复，避免污染后续调用。
     assert researcher.report_generator.research_params["report_type"] == "research_report"
+    assert researcher.report_type == "research_report"
+    assert researcher.report_type_history == ["research_report", "resource_report"]
     assert researcher.cfg.total_words == 3000
     assert researcher.calls == [("research_report", 3000), ("resource_report", 900)]
 
@@ -306,6 +329,53 @@ def test_worker_extra_resource_report_timeout_does_not_break_main(monkeypatch):
     assert "上下文素材" in text
     assert task.artifacts["meta"]["resource_report_error"] == "timeout"
     assert "resource_report_text" not in task.artifacts
+
+
+def test_worker_resource_report_type_without_main_write_generates_once(monkeypatch):
+    _install_resource_fake(monkeypatch, {"resource_report": _RESOURCE_LONG})
+    task = ResearchTask(
+        task_id="res-main-nowrite",
+        query="q",
+        report_type="resource_report",
+        config={
+            "return_artifacts": True,
+            "resource_report_enabled": True,
+            "resource_report_total_words": 800,
+        },
+    )
+    text = asyncio.run(GPTRWorker().execute_unlocked(task))
+    researcher = _ResourceFakeResearcher.instances[-1]
+    assert "上下文素材" in text
+    assert researcher.calls == [("resource_report", 800)]
+    assert task.artifacts["resource_report_text"] == _RESOURCE_LONG
+    assert "report_text" not in task.artifacts
+    assert task.artifacts["meta"]["report_generated"] is False
+    assert task.artifacts["meta"]["resource_report_generated"] is True
+
+
+def test_worker_resource_report_skips_when_task_budget_low(monkeypatch):
+    _install_resource_fake(monkeypatch, {
+        "research_report": _MAIN_REPORT,
+        "resource_report": _RESOURCE_LONG,
+    })
+    task = ResearchTask(
+        task_id="res-budget",
+        query="q",
+        timeout=1,
+        config={
+            "write_report": True,
+            "report_in_artifacts": True,
+            "return_artifacts": True,
+            "resource_report_enabled": True,
+        },
+    )
+    text = asyncio.run(GPTRWorker().execute_unlocked(task))
+    researcher = _ResourceFakeResearcher.instances[-1]
+    assert "上下文素材" in text
+    assert task.artifacts["report_text"] == _MAIN_REPORT
+    assert "resource_report_text" not in task.artifacts
+    assert task.artifacts["meta"]["resource_report_error"] == "budget"
+    assert researcher.calls == [("research_report", 3000)]
 
 
 def test_worker_resource_report_type_reuses_main_without_second_call(monkeypatch):
@@ -680,6 +750,101 @@ def test_merge_ultra_resource_reports_orders_layers_and_bounds():
     assert merged.index("【中观层·信源评估】") < merged.index("【微观层·信源评估】")
     assert len(merged) <= desktop_engine._GPTR_RESOURCE_ULTRA_MAX_CHARS
     assert desktop_engine._merge_ultra_resource_reports([]) == ""
+
+
+class _FakeStateStore:
+    def __init__(self, snap=None, mats=None):
+        self.task_id = "t1"
+        self.artifacts = {"pipeline": snap or {}, "materials": mats or []}
+        self.data = {"clarification": {}, "config": {}}
+        self.saved = {}
+
+    def save_artifact(self, name, payload):
+        self.saved[name] = payload
+
+    def load_artifact(self, name):
+        if name in self.saved:
+            return self.saved[name]
+        return self.artifacts.get(name)
+
+    def is_stage_done(self, stage):
+        return False
+
+    def was_stage_started(self, stage):
+        return False
+
+    def read_text(self, name):
+        return ""
+
+
+def test_snapshot_and_restore_persist_resource_absence(tmp_path):
+    debug_dir = tmp_path / "后台调试"
+    debug_dir.mkdir(parents=True)
+    # 旧运行残留的资源评估文件。
+    (debug_dir / "gptr_resource_report.md").write_text(_RESOURCE_REPORT, encoding="utf-8")
+    store = _FakeStateStore(snap={
+        "gptr_resource_report": "", "gptr_resource_checked": True})
+    bot = _bare_bot(
+        cfg={"output_dir": str(tmp_path), "gptr_resource_report_enabled": True},
+        _state_store=store,
+        raw_task="t", refined_task="t", plan_text="", plan_directions=[],
+        plan_core_questions=[], plan_coverage={}, search_batches=[],
+        outline={}, zero_draft="", report_title="r", _material_assessment={},
+        chapters_md=[],
+        state=SimpleNamespace(search_budget=1, search_spent=0),
+        all_materials=[], memory=None,
+        _gptr_resource_report="", _gptr_resource_payload={},
+        _gptr_resource_sources=[], _gptr_resource_weighted_count=0,
+        _gptr_resource_checked=True,
+        _outline_version=lambda: "h",
+        _flush_search_tracer=lambda: None,
+        _save_gap_ledger=lambda: None,
+        _save_usage_ledger=lambda: None,
+    )
+    bot._snapshot_pipeline()
+    snap = store.saved["pipeline"]
+    assert snap["gptr_resource_checked"] is True
+    assert snap["gptr_resource_report"] == ""
+
+    bot2 = _bare_bot(
+        cfg={"output_dir": str(tmp_path), "gptr_resource_report_enabled": True},
+        _state_store=store,
+        state=SimpleNamespace(searched_queries=set(), search_budget=1, search_spent=0),
+        all_materials=[], memory=None, searcher=None,
+        raw_task="t", refined_task="t",
+        outline={}, zero_draft="", chapters_md=[], report_title="r",
+        _material_assessment={},
+        _gptr_resource_report="", _gptr_resource_payload={},
+        _gptr_resource_sources=[], _gptr_resource_weighted_count=0,
+        _gptr_resource_checked=False,
+    )
+    bot2._restore_from_state()
+    assert bot2._gptr_resource_checked is True
+    # 空结果权威：懒加载不得把旧磁盘文件重新加载回来。
+    bot2._ensure_gptr_resource_sources()
+    assert bot2._gptr_resource_sources == []
+
+
+def test_snapshot_and_restore_rebuild_resource_sources(tmp_path):
+    store = _FakeStateStore(snap={
+        "gptr_resource_report": _RESOURCE_REPORT,
+        "gptr_resource_checked": True,
+    })
+    bot = _bare_bot(
+        cfg={"output_dir": str(tmp_path), "gptr_resource_report_enabled": True},
+        _state_store=store,
+        state=SimpleNamespace(searched_queries=set(), search_budget=1, search_spent=0),
+        all_materials=[], memory=None, searcher=None,
+        raw_task="t", refined_task="t",
+        outline={}, zero_draft="", chapters_md=[], report_title="r",
+        _material_assessment={},
+        _gptr_resource_report="", _gptr_resource_payload={},
+        _gptr_resource_sources=[], _gptr_resource_weighted_count=0,
+        _gptr_resource_checked=False,
+    )
+    bot._restore_from_state()
+    assert bot._gptr_resource_checked is True
+    assert len(bot._gptr_resource_sources) == 3
 
 
 def test_ultra_adopt_merges_resource_reports_and_writes_files(tmp_path):

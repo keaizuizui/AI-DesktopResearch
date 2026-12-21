@@ -1095,21 +1095,40 @@ def _gptr_url_host_path(url):
         return ""
 
 
+def _gptr_url_query(url):
+    try:
+        from urllib.parse import urlsplit
+        return urlsplit(str(url or "").strip()).query
+    except Exception:
+        return ""
+
+
 def _match_gptr_resource_source(sources, url="", title=""):
-    """按归一化 URL（优先，含忽略 scheme/query 的宽松指纹）或标题包含匹配信源条目。"""
+    """按归一化 URL（精确优先，其次宽松指纹）或标题包含匹配信源条目。
+
+    宽松指纹忽略 scheme/www/尾斜杠，但仅在两 URL 的 query 相同或一方为空时
+    才视为同一文档，避免把 `/article?id=1` 与 `/article?id=2` 误配。
+    """
     norm_url = _normalize_gptr_url(url)
+    if norm_url:
+        for src in sources or []:
+            if not isinstance(src, dict):
+                continue
+            candidates = [src.get("url")] + list(src.get("urls") or [])
+            if any(_normalize_gptr_url(c) == norm_url for c in candidates if c):
+                return src
     loose_url = _gptr_url_host_path(url)
-    if norm_url or loose_url:
+    query = _gptr_url_query(url)
+    if loose_url:
         for src in sources or []:
             if not isinstance(src, dict):
                 continue
             candidates = [src.get("url")] + list(src.get("urls") or [])
             for candidate in candidates:
-                if not candidate:
+                if not candidate or _gptr_url_host_path(candidate) != loose_url:
                     continue
-                if norm_url and _normalize_gptr_url(candidate) == norm_url:
-                    return src
-                if loose_url and _gptr_url_host_path(candidate) == loose_url:
+                candidate_query = _gptr_url_query(candidate)
+                if not query or not candidate_query or query == candidate_query:
                     return src
     norm_title = _normalize_gptr_title_for_match(title)
     if norm_title and len(norm_title) >= 6:
@@ -9640,6 +9659,11 @@ class FusionResearchBot:
             # [GPTR骨架] 断点恢复保留常规路径报告（脱敏后入 pipeline 快照）。
             "gptr_skeleton_report": _scrub_gptr_text(
                 getattr(self, "_gptr_skeleton_report", "") or ""),
+            # [GPTR信源评估] 断点恢复保留资源评估（空结果也权威，避免恢复旧文件）。
+            "gptr_resource_report": _scrub_gptr_text(
+                getattr(self, "_gptr_resource_report", "") or ""),
+            "gptr_resource_checked": bool(
+                getattr(self, "_gptr_resource_checked", False)),
         })
         # [Phase2] Stage B：pipeline 快照后累计落盘全部搜索调用记录；失败不影响快照。
         self._flush_search_tracer()
@@ -10178,6 +10202,24 @@ class FusionResearchBot:
             self._gptr_skeleton_report = _scrub_gptr_text(restored_gptr_report)
         else:
             self._gptr_skeleton_report = ""
+        if "gptr_resource_report" in snap or "gptr_resource_checked" in snap:
+            # 快照显式携带时以其为准（空报告也权威，不回退旧磁盘文件）。
+            restored_resource = snap.get("gptr_resource_report")
+            restored_resource = (
+                _scrub_gptr_text(restored_resource)
+                if isinstance(restored_resource, str) else "")
+            if restored_resource.strip():
+                self._adopt_gptr_resource_report(restored_resource)
+            else:
+                self._gptr_resource_report = ""
+                self._gptr_resource_payload = {}
+                self._gptr_resource_sources = []
+                self._gptr_resource_weighted_count = 0
+            self._gptr_resource_checked = bool(
+                snap.get("gptr_resource_checked", True))
+        else:
+            # 旧快照无该字段：保持懒加载磁盘产物（恢复可用）。
+            self._gptr_resource_checked = False
         citation_audit_state = store.load_artifact("citation_audit_state")
         if isinstance(citation_audit_state, dict):
             self._last_self_check = citation_audit_state
@@ -10279,6 +10321,11 @@ class FusionResearchBot:
             if not store.is_stage_done("writing"):
                 self.memory.clear()
                 self.memory.add_fast(self.all_materials)
+        if getattr(self, "_gptr_resource_sources", None):
+            try:
+                self._apply_resource_weights_to_all_materials()
+            except Exception:
+                pass
 
         # [Phase3 F4 修复] 一次性花费确认不得经 resume 跨进程复活。
         saved_cfg = _strip_runtime_only_cfg(store.data.get("config") or {})
@@ -10459,8 +10506,18 @@ class FusionResearchBot:
         except Exception as exc:
             logger.warning(f"[写作验收] 第{idx+1}章重试写作失败: {exc}")
             return ""
-        if not draft or self._is_placeholder_chapter(draft):
+        # 先移除空表再判断占位，避免“可用正文+空表”被提前丢弃。
+        raw_draft = draft
+        stripped_draft = self._strip_empty_markdown_tables(draft) if draft else draft
+        if not stripped_draft or self._is_placeholder_chapter(stripped_draft):
             return ""
+        if stripped_draft != raw_draft:
+            # 空表候选被剥离后，仅当正文仍带素材依据（数字或 [n] 引用）才接受，
+            # 避免用一句空泛概述替换已有带数据的正文。
+            if not (re.search(r"\[\d+\]", stripped_draft)
+                    or re.search(r"\d", stripped_draft)):
+                return ""
+        draft = stripped_draft
         if not re.search(r"^\s{0,3}#{1,3}\s+", draft, re.MULTILINE):
             draft = f"### {title}\n\n{draft}"
         return draft
@@ -10629,6 +10686,8 @@ class FusionResearchBot:
                         )
                     except Exception:
                         draft_section = ""
+                if draft_section:
+                    draft_section = self._strip_empty_markdown_tables(draft_section)
                 if draft_section and not self._is_placeholder_chapter(draft_section):
                     if self._chapter_identity_matches(draft_section, title):
                         if not re.search(r"^\s{0,3}#{1,3}\s+", draft_section, re.MULTILINE):

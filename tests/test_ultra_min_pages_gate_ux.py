@@ -286,12 +286,21 @@ def test_pages_change_deep_low_pages_bumps_to_40_once_and_syncs_status(
 
     gui.pages_var.set("15")
 
+    # 输入过程只给非模态提示，不改正在编辑的值、不弹模态框。
+    assert gui.pages_var.get() == "15"
+    assert gui.config["max_pages"] == 25
+    assert calls["info"] == []
+    assert len(statuses) == 1
+    assert "40" in statuses[-1]
+
+    # 回车/失焦提交时才强制抬升并提示一次。
+    gui._on_pages_commit(SimpleNamespace())
     assert gui.pages_var.get() == "40"
     assert gui.config["max_pages"] == 40
     assert len(calls["info"]) == 1
     assert calls["info"][0][0] == "超深度页数已调整"
     assert "40" in calls["info"][0][1]
-    assert len(statuses) == 1
+    assert len(statuses) == 2
     assert "40" in statuses[-1]
 
     # 程序 set / 失焦重复结算不会递归或重复弹窗。
@@ -299,7 +308,7 @@ def test_pages_change_deep_low_pages_bumps_to_40_once_and_syncs_status(
     gui._on_pages_commit(SimpleNamespace())
     assert gui.pages_var.get() == "40"
     assert len(calls["info"]) == 1
-    assert len(statuses) == 1
+    assert len(statuses) == 2
 
 
 def test_pages_change_quick_low_pages_unchanged(monkeypatch):
@@ -343,11 +352,45 @@ def test_pages_change_debounced_with_root_after(monkeypatch):
 
     next(iter(root.jobs.values()))()
 
+    # 防抖结算只做非模态提示，不覆盖正在编辑的值。
+    assert gui.pages_var.get() == "15"
+    assert gui.config["max_pages"] == 25
+    assert calls["info"] == []
+    assert len(statuses) == 1
+    assert "40" in statuses[-1]
+    assert root.jobs == {}
+
+    # 提交后才强制抬升。
+    gui._on_pages_commit()
     assert gui.pages_var.get() == "40"
     assert gui.config["max_pages"] == 40
     assert len(calls["info"]) == 1
+    assert len(statuses) == 2
+
+
+def test_pages_partial_edit_not_rewritten_by_debounce(monkeypatch):
+    root = _FakeRoot()
+    gui, calls, statuses = _make_pages_gui(
+        monkeypatch, mode="deep", pages=40, root=root)
+
+    # 把 40 改成 60 的中途停顿（输入 "6" 后停顿超过防抖窗口）不应被改回 40。
+    gui.pages_var.set("6")
+    next(iter(root.jobs.values()))()
+    assert gui.pages_var.get() == "6"
+    assert calls["info"] == []
     assert len(statuses) == 1
-    assert root.jobs == {}
+    assert "40" in statuses[-1]
+
+    gui.pages_var.set("60")
+    next(iter(root.jobs.values()))()
+    assert gui.pages_var.get() == "60"
+    assert calls["info"] == []
+    assert len(statuses) == 1
+
+    gui._on_pages_commit()
+    assert gui.pages_var.get() == "60"
+    assert calls["info"] == []
+    assert len(statuses) == 1
 
 
 def test_mode_change_to_deep_with_trace_notifies_once(monkeypatch):

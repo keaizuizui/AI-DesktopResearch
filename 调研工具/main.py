@@ -771,8 +771,21 @@ class ResearchGUI:
             self._on_pages_edit_settled()
 
     def _on_pages_edit_settled(self):
+        """防抖结算：仅非模态提示，不修改正在编辑的输入框、不弹模态框。
+
+        低于下限的强制抬升只发生在回车/失焦/切换模式/开始调研时，
+        避免把用户输入中的“60 → 6”误判为最终值。
+        """
         self._pages_edit_job = None
-        self._enforce_ultra_pages(notify=True)
+        if getattr(self, "_ultra_pages_syncing", False):
+            return
+        if self.mode_var.get() != "deep":
+            return
+        pages, bumped = ensure_ultra_pages(self.mode_var.get(), self.pages_var.get())
+        if bumped:
+            self.set_status(
+                f"超深度至少需要 {ULTRA_MIN_PAGES_DEFAULT} 页，"
+                f"当前输入 {self.pages_var.get()} 页，完成输入后将自动调整为 {pages} 页")
 
     def _on_pages_commit(self, event=None):
         """输入框失焦/回车时立即结算，无需等待防抖。"""

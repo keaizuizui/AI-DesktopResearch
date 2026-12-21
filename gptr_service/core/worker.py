@@ -142,6 +142,17 @@ def normalize_tone(value):
         return name
 
 
+def remaining_task_budget(task, started_at: float) -> Optional[float]:
+    """返回外层任务剩余执行预算（秒）；无超时限制返回 None。"""
+    try:
+        timeout = float(getattr(task, "timeout", None) or config.service.task_timeout or 600)
+    except (TypeError, ValueError):
+        timeout = 600.0
+    if timeout <= 0:
+        return None
+    return timeout - max(0.0, time.monotonic() - started_at)
+
+
 def research_param_overrides(task_config: dict) -> dict:
     """从任务 config 提取合法的 GPTR 研究参数（实例级覆盖，非法值忽略）。"""
     overrides = {}
@@ -538,16 +549,24 @@ class GPTRWorker:
                 # [GPTR信源评估] 同会话额外生成 resource_report：主类型即资源报告时复用；
                 # 否则临时切换 report_type 后写一次，不改变主报告/result 形态，失败不影响主流程。
                 if resource_report_enabled:
+                    reuse_main = False
                     if normalized_report_type == "resource_report":
                         if artifact_report_text:
                             resource_report_text = artifact_report_text
+                            reuse_main = True
                         elif generated_report and len(text.strip()) >= 300:
                             resource_report_text = scrub_secret_text(text)
-                    else:
+                            reuse_main = True
+                    if not reuse_main:
                         writer = getattr(researcher, "write_report", None)
                         report_generator = getattr(researcher, "report_generator", None)
                         research_params = getattr(report_generator, "research_params", None)
-                        if callable(writer) and isinstance(research_params, dict):
+                        remaining = remaining_task_budget(task, started_at)
+                        if remaining is not None and remaining < 15.0:
+                            resource_report_error = "budget"
+                            self.logger.warning(
+                                f"[Task {task.task_id}] 任务剩余预算不足（{remaining:.1f}s），跳过信源评估")
+                        elif callable(writer) and isinstance(research_params, dict):
                             resource_words = task.config.get("resource_report_total_words")
                             if (
                                 isinstance(resource_words, bool)
@@ -569,7 +588,12 @@ class GPTRWorker:
                                     and 1 <= fallback_timeout <= 600
                                     else 120
                                 )
+                            if remaining is not None:
+                                # 可选评估不得把已成功的任务拖成 TIMEOUT：预留收尾时间。
+                                resource_timeout = max(
+                                    1, min(resource_timeout, int(remaining - 10)))
                             previous_report_type = research_params.get("report_type")
+                            previous_researcher_type = getattr(researcher, "report_type", None)
                             researcher_cfg = getattr(researcher, "cfg", None)
                             previous_total_words = (
                                 getattr(researcher_cfg, "total_words", None)
@@ -577,6 +601,11 @@ class GPTRWorker:
                             )
                             try:
                                 research_params["report_type"] = "resource_report"
+                                # 同步实例属性，保证任何读取 researcher.report_type 的路径也选中资源报告 prompt。
+                                try:
+                                    researcher.report_type = "resource_report"
+                                except Exception:
+                                    pass
                                 if researcher_cfg is not None:
                                     researcher_cfg.total_words = resource_words
                                 written = await asyncio.wait_for(
@@ -602,6 +631,11 @@ class GPTRWorker:
                                     exc_info=True)
                             finally:
                                 research_params["report_type"] = previous_report_type
+                                if previous_researcher_type is not None:
+                                    try:
+                                        researcher.report_type = previous_researcher_type
+                                    except Exception:
+                                        pass
                                 if researcher_cfg is not None:
                                     researcher_cfg.total_words = previous_total_words
                         else:
