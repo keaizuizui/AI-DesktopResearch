@@ -217,6 +217,8 @@ def test_editorial_review_retries_full_text_after_length_and_uses_retry():
     out = bot._editorial_review([source])
 
     assert len(calls) == 2
+    assert calls[0]["reasoning_effort"] == "none"
+    assert calls[1]["reasoning_effort"] == "none"
     assert calls[1]["max_tokens"] > calls[0]["max_tokens"]
     assert out != [source]
     assert "据公开资料" in out[0]

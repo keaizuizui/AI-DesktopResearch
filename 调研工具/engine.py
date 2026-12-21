@@ -6225,7 +6225,8 @@ class FusionResearchBot:
         response_meta: Dict[str, object] = {}
         edited = self._agent_call(
             "editor", [{"role": "user", "content": self._editor_prompt(text, scope)}],
-            max_tokens=max_tokens, chunk_index=chunk_index, response_meta=response_meta)
+            max_tokens=max_tokens, chunk_index=chunk_index, response_meta=response_meta,
+            reasoning_effort="none")
         if response_meta.get("finish_reason") != "length":
             return (edited or ""), "ok"
         logger.warning(
@@ -6235,7 +6236,8 @@ class FusionResearchBot:
         try:
             retried = self._agent_call(
                 "editor", [{"role": "user", "content": self._editor_prompt(text, scope)}],
-                max_tokens=retry_tokens, chunk_index=chunk_index, response_meta=retry_meta)
+                max_tokens=retry_tokens, chunk_index=chunk_index, response_meta=retry_meta,
+                reasoning_effort="none")
         except Exception as e:
             logger.warning(f"[EditorAgent] {scope}提高预算重试失败，保留原稿: {e}")
             return "", "fallback"
