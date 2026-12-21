@@ -6499,13 +6499,15 @@ class FusionResearchBot:
                 max_tokens = self._editor_output_tokens(ch)
                 candidate = self._agent_call(
                     "editor", [{"role": "user", "content": prompt}], max_tokens=max_tokens,
-                    chapter_index=i + 1, response_meta=response_meta)
+                    chapter_index=i + 1, response_meta=response_meta,
+                    reasoning_effort="none")
                 if response_meta.get("finish_reason") == "length":
                     retry_meta: Dict[str, object] = {}
                     retry_tokens = min(16000, max(max_tokens * 2, max_tokens + 2000))
                     retry_candidate = self._agent_call(
                         "editor", [{"role": "user", "content": prompt}], max_tokens=retry_tokens,
-                        chapter_index=i + 1, response_meta=retry_meta)
+                        chapter_index=i + 1, response_meta=retry_meta,
+                        reasoning_effort="none")
                     if retry_meta.get("finish_reason") != "length" and (retry_candidate or "").strip():
                         candidate = retry_candidate
                         response_meta = retry_meta
@@ -7464,7 +7466,7 @@ class FusionResearchBot:
             try:
                 raw = self._agent_call(
                     "editor", [{"role": "user", "content": prompt}],
-                    max_tokens=1200, json_mode=True)
+                    max_tokens=1200, json_mode=True, reasoning_effort="none")
                 data = safe_json_loads(raw, {})
                 applied = 0
                 for fix in (data.get("fixes") or [])[:5]:
