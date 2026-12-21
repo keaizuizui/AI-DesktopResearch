@@ -390,6 +390,29 @@ def test_merge_ultra_skeleton_reports_respects_total_limit_and_order():
         [{"layer": "macro", "report_text": "   "}]) == ""
 
 
+def test_adopt_single_layer_with_one_chapter_reports_unparsable(tmp_path):
+    searcher = _LayerSkeletonSearcher()
+    artifact_dir = tmp_path / "artifacts"
+    port = desktop_engine._EngineGptrPort(
+        searcher,
+        cfg={"gptr_skeleton_enabled": True},
+        artifact_dir=str(artifact_dir),
+    )
+    layers = [_layer_run("macro")]
+    asyncio.run(port.submit(layers[0], {"task_id": "t1"}))
+
+    bot = _make_bot(tmp_path)
+    _adopt(tmp_path, bot, port, layers, artifact_dir)
+
+    report = bot._gptr_skeleton_report
+    assert "正文-macro" in report
+    audit = json.loads(
+        (tmp_path / "后台调试" / "gptr_skeleton_audit.json").read_text(encoding="utf-8"))
+    assert audit["enabled"] is True
+    assert audit["candidate_chapters"] == 0
+    assert audit["fallback_reason"] == "unparsable_report"
+
+
 def test_merged_layer_labels_do_not_replace_real_three_level_chapters():
     entries = [
         {"layer": "macro", "report_text": "# 宏观报告\n### 宏观章一\n正文A\n### 宏观章二\n正文B"},

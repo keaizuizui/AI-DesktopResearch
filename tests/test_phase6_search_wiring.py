@@ -139,6 +139,15 @@ def test_gptr_request_config_custom_prompt_with_custom_report_type():
     assert adapter._gptr_request_config()["custom_prompt"] == "按对比表格输出"
 
 
+def test_gptr_request_config_custom_prompt_scrubs_secret():
+    secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
+    adapter = desktop_search.GPTRResearcherAdapter(
+        _adapter_cfg(gptr_custom_prompt=f"请参考 {secret} 写报告"), SimpleNamespace())
+    sent = adapter._gptr_request_config()["custom_prompt"]
+    assert secret not in sent
+    assert "***REDACTED***" in sent
+
+
 def test_gptr_request_config_only_adds_return_artifacts_when_enabled():
     off = desktop_search.GPTRResearcherAdapter(
         _adapter_cfg(), SimpleNamespace())

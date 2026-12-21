@@ -1102,6 +1102,11 @@ class GPTRResearcherAdapter:
         # 空串不新增键，保持既有默认请求快照不变；限长 2000。
         custom_prompt = self.cfg.get("gptr_custom_prompt", "")
         if isinstance(custom_prompt, str):
+            try:
+                from shared.observability.search_trace import scrub_secret_text
+                custom_prompt = scrub_secret_text(custom_prompt)
+            except Exception:
+                pass
             custom_prompt = custom_prompt.strip()[:2000]
             if custom_prompt:
                 config["custom_prompt"] = custom_prompt
