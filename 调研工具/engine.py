@@ -9399,15 +9399,40 @@ class FusionResearchBot:
         except Exception:
             tm = []
         tm = [m for m in tm if isinstance(m, dict) and self._material_has_content(m)]
-        if not tm:
-            for material in (getattr(self, "all_materials", None) or [])[:6]:
-                data = material.to_dict() if hasattr(material, "to_dict") else material
-                if not isinstance(data, dict):
+        all_mats = getattr(self, "all_materials", None) or []
+
+        def _as_material_dict(material):
+            data = material.to_dict() if hasattr(material, "to_dict") else material
+            if not isinstance(data, dict):
+                return None
+            # SearchResult.to_dict() 为扁平结构，统一包装成 meta 形状后再校验/返回。
+            if "meta" not in data:
+                data = {"meta": data}
+            return data
+
+        if not tm and (ch.get("material_idxs") or []):
+            by_id = {}
+            for material in all_mats:
+                mid = getattr(material, "material_id", None)
+                if not mid and isinstance(material, dict):
+                    mid = material.get("material_id")
+                if mid:
+                    by_id[str(mid)] = material
+            for ref in (ch.get("material_idxs") or []):
+                material = None
+                if isinstance(ref, str):
+                    material = by_id.get(ref)
+                elif isinstance(ref, int) and 1 <= ref <= len(all_mats):
+                    material = all_mats[ref - 1]
+                if material is None:
                     continue
-                # SearchResult.to_dict() 为扁平结构，统一包装成 meta 形状后再校验/返回。
-                if "meta" not in data:
-                    data = {"meta": data}
-                if self._material_has_content(data):
+                data = _as_material_dict(material)
+                if isinstance(data, dict) and self._material_has_content(data):
+                    tm.append(data)
+        if not tm:
+            for material in all_mats[:6]:
+                data = _as_material_dict(material)
+                if isinstance(data, dict) and self._material_has_content(data):
                     tm.append(data)
         return tm[:6]
 

@@ -360,6 +360,14 @@ def test_reserve_external_query_allows_meaningful_repost_query():
     assert manager.reserve_external_query('"report-title" 转载 引用 摘要') is True
 
 
+def test_content_matches_topic_rejects_latin_text_with_only_incidental_numbers():
+    incidental = (
+        "This psychology study in 2025 surveyed 12 participants about marital satisfaction "
+        "and mental health using longitudinal structural equation modeling. " * 3
+    )
+    assert search_module.content_matches_topic(TEA_TITLE, TEA_SNIPPET, incidental) is False
+
+
 def test_engine_scraped_content_guard_blocks_mismatch_and_allows_match():
     import engine as engine_module
 

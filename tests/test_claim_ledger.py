@@ -584,6 +584,16 @@ def test_meta_commentary_clause_only_skips_metrics_in_that_clause():
             "公司不再使用该组数据（79.36%、87.3%），直营门店增至500家[1]。",
             "500家",
         ),
+        (
+            "原稿中“市占率79.36%，两家合计87.3%”的数据，本稿已予剔除，"
+            "2025年市场规模达368.47亿元[1]。",
+            "368.47亿元",
+        ),
+        (
+            "本稿不再使用79.36%和87.3%这组数据，"
+            "2025年市场规模达368.47亿元[1]。",
+            "368.47亿元",
+        ),
     )
     for sentence, expected_value in cases:
         ledger = ClaimLedger()

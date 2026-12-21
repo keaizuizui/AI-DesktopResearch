@@ -558,6 +558,27 @@ def test_fallback_materials_for_chapter_uses_flat_search_result_without_memory()
     assert tm[0]["meta"]["material_id"] == material.material_id
 
 
+def test_fallback_materials_prefers_assigned_material_idxs_over_global_first_six():
+    from shared.search.models import SearchResult
+
+    materials = [
+        SearchResult(
+            title=f"来源{i}",
+            url=f"https://example.com/{i}",
+            content=f"2025年市场规模为{100 + i}亿元。",
+        )
+        for i in range(1, 8)
+    ]
+    bot = bare_bot(memory=None, all_materials=materials)
+    assigned_id = materials[6].material_id
+
+    tm = bot._fallback_materials_for_chapter(
+        {"title": "核心发现", "points": [], "material_idxs": [assigned_id]})
+    assert tm
+    assert tm[0]["meta"]["material_id"] == assigned_id
+    assert tm[0]["meta"]["content"] == "2025年市场规模为107亿元。"
+
+
 def test_step_write_and_polish_regenerates_references_after_chapter_repair():
     materials = [
         SimpleNamespace(

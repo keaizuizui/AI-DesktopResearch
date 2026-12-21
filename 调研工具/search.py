@@ -174,13 +174,24 @@ def content_matches_topic(title: str, snippet: str, content: str) -> bool:
             return True
     if is_latin_candidate:
         # 跨语言来源（如中文标题/摘要 + 英文正文）：中文 2-gram 无法与拉丁词元
-        # 互命中，改用参考侧英文词/数字词元判定，避免仅凭语言差异误杀。
-        ref_latin = {t for t in ref_tokens if t.isascii()}
-        if len(ref_latin) < 2:
+        # 互命中，改用英文主题词与具体数字判定；年份/纯数字不能单独作为主题证据，
+        # 缺少可比较主题词元时不授权覆盖正文（避免无关英文论文替换正确摘要）。
+        ref_words = {t for t in ref_tokens if t.isascii() and not t.isdigit()}
+        cand_words = {t for t in cand_tokens if t.isascii() and not t.isdigit()}
+        word_hits = ref_words & cand_words
+        if ref_words and word_hits and len(word_hits) / len(ref_words) >= _TOPIC_MIN_OVERLAP:
             return True
-        cand_latin = {t for t in cand_tokens if t.isascii()}
-        hits = len(ref_latin & cand_latin)
-        return hits >= 2 and hits / len(ref_latin) >= _TOPIC_MIN_OVERLAP
+        ref_numbers = {
+            t for t in ref_tokens
+            if t.isascii() and t.isdigit() and not re.fullmatch(r"(?:19|20)\d{2}", t)
+        }
+        cand_numbers = {t for t in cand_tokens if t.isascii() and t.isdigit()}
+        num_hits = ref_numbers & cand_numbers
+        return (
+            len(ref_numbers) >= 2
+            and len(num_hits) >= 2
+            and len(num_hits) / len(ref_numbers) >= _TOPIC_MIN_OVERLAP
+        )
     return False
 
 
