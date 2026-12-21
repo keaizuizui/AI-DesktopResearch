@@ -65,7 +65,7 @@ RESEARCH_ENUM_PARAMS = {"reasoning_effort": ("low", "medium", "high")}
 # GPTR ReportType 合法值（gpt_researcher/utils/enum.py）
 REPORT_TYPE_VALUES = (
     "research_report", "resource_report", "outline_report", "custom_report",
-    "detailed_report", "subtopic_report", "deep",
+    "detailed_report", "subtopic_report", "summary_report", "deep",
 )
 REPORT_TYPE_ALIASES = {
     "research": "research_report",
@@ -79,6 +79,9 @@ REPORT_TYPE_ALIASES = {
     "detailed": "detailed_report",
     "详细报告": "detailed_report",
     "subtopic": "subtopic_report",
+    "summary": "summary_report",
+    "摘要报告": "summary_report",
+    "摘要": "summary_report",
     "deep_report": "deep",
     "deep_research": "deep",
     "深度报告": "deep",
@@ -392,9 +395,10 @@ class GPTRWorker:
         with self._task_environment(task.config):
             from gpt_researcher import GPTResearcher
 
+            normalized_report_type = normalize_report_type(task.report_type)
             researcher = GPTResearcher(
                 query=task.query,
-                report_type=normalize_report_type(task.report_type),
+                report_type=normalized_report_type,
                 report_format=str(
                     task.config.get("report_format")
                     or getattr(task, "report_format", "")
@@ -473,12 +477,20 @@ class GPTRWorker:
                             or not (1 <= timeout_sec <= 600)
                         ):
                             timeout_sec = None
+                        write_kwargs = {}
+                        if normalized_report_type == "custom_report":
+                            raw_custom_prompt = task.config.get("custom_prompt")
+                            if raw_custom_prompt in (None, ""):
+                                raw_custom_prompt = getattr(task, "custom_prompt", "")
+                            custom_prompt = scrub_secret_text(raw_custom_prompt).strip()[:2000]
+                            if custom_prompt:
+                                write_kwargs["custom_prompt"] = custom_prompt
                         try:
                             if timeout_sec:
                                 written = await asyncio.wait_for(
-                                    writer(), timeout=float(timeout_sec))
+                                    writer(**write_kwargs), timeout=float(timeout_sec))
                             else:
-                                written = await writer()
+                                written = await writer(**write_kwargs)
                             written_text = written if isinstance(written, str) else ""
                             if written_text.strip():
                                 scrubbed = scrub_secret_text(written_text)

@@ -630,7 +630,8 @@ def _gptr_layer_cache_path(artifact_dir, substudy_id):
     return os.path.join(str(artifact_dir), "gptr_layer_cache", f"lr_{safe}.json")
 
 
-def _write_gptr_layer_cache(artifact_dir, substudy_id, layer, report, tail_materials):
+def _write_gptr_layer_cache(artifact_dir, substudy_id, layer, report, tail_materials,
+                            report_text=""):
     """[DayReview P2-9] 持久化单层 GPTR 报告与尾巴素材，供 skip_completed resume 重建。"""
     if not artifact_dir or not substudy_id:
         return
@@ -641,9 +642,98 @@ def _write_gptr_layer_cache(artifact_dir, substudy_id, layer, report, tail_mater
             "layer": str(layer or ""),
             "report": str(report or ""),
             "tail_materials": list(tail_materials or []),
+            # [GPTR骨架] 单层 artifacts.report_text（脱敏限长），旧缓存缺该字段兼容。
+            "report_text": str(report_text or ""),
         })
     except Exception:
         logger.debug("[Phase6] GPTR 层缓存写入失败(不影响主流程)", exc_info=True)
+
+
+_GPTR_LAYER_REPORT_MAX_CHARS = 6000
+_GPTR_ULTRA_SKELETON_MAX_CHARS = 8000
+_GPTR_LAYER_LABELS = {
+    "macro": "宏观层",
+    "meso": "中观层",
+    "micro": "微观层",
+    "entity": "实体层",
+}
+_GPTR_LAYER_ORDER = ("macro", "meso", "micro", "entity")
+
+
+def _clip_gptr_report_text(text, limit=_GPTR_LAYER_REPORT_MAX_CHARS):
+    """[GPTR骨架] 脱敏并限长单层报告正文；空内容返回空串。"""
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    value = _scrub_gptr_text(text).strip()
+    if limit and len(value) > limit:
+        value = value[:limit].rstrip()
+    return value
+
+
+def _merge_ultra_skeleton_reports(entries, max_chars=_GPTR_ULTRA_SKELETON_MAX_CHARS,
+                                  per_layer_max=_GPTR_LAYER_REPORT_MAX_CHARS):
+    """[GPTR骨架] 按宏观/中观/微观顺序合并三层报告，带层标题并限总长。"""
+    normalized = []
+    for index, entry in enumerate(entries or []):
+        if not isinstance(entry, dict):
+            continue
+        layer = str(entry.get("layer", "") or "").strip().lower()
+        text = _clip_gptr_report_text(entry.get("report_text", ""), per_layer_max)
+        if not text:
+            continue
+        label = _GPTR_LAYER_LABELS.get(layer) or layer or "层"
+        order = (
+            _GPTR_LAYER_ORDER.index(layer)
+            if layer in _GPTR_LAYER_ORDER else len(_GPTR_LAYER_ORDER))
+        normalized.append((order, index, f"## [{label}]", text))
+    if not normalized:
+        return ""
+    normalized.sort(key=lambda item: (item[0], item[1]))
+    overhead = (
+        sum(len(heading) + 1 for _, _, heading, _ in normalized)
+        + 2 * (len(normalized) - 1))
+    remaining = max(0, int(max_chars) - overhead)
+    blocks = []
+    total = len(normalized)
+    for position, (_, _, heading, text) in enumerate(normalized):
+        left = total - position
+        allowed = min(per_layer_max, max(0, remaining // left))
+        piece = text[:allowed].rstrip() if allowed < len(text) else text
+        if not piece:
+            continue
+        blocks.append(f"{heading}\n{piece}")
+        remaining -= len(piece)
+    return "\n\n".join(blocks)
+
+
+def _gptr_skeleton_from_layer_cache(artifact_dir):
+    """[GPTR骨架] 从 gptr_layer_cache 目录重建三层合并报告；无缓存返回空串。"""
+    if not artifact_dir:
+        return ""
+    cache_dir = os.path.join(str(artifact_dir), "gptr_layer_cache")
+    try:
+        names = sorted(os.listdir(cache_dir))
+    except Exception:
+        return ""
+    entries = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(cache_dir, name), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        text = data.get("report_text")
+        if isinstance(text, str) and text.strip():
+            entries.append({
+                "substudy_id": str(data.get("substudy_id", "") or ""),
+                "layer": str(data.get("layer", "") or ""),
+                "report_text": text,
+            })
+    return _merge_ultra_skeleton_reports(entries)
 
 
 def _read_gptr_layer_cache(artifact_dir, substudy_id):
@@ -673,6 +763,7 @@ class _EngineGptrPort:  # [Phase3 Step10]
         self.collected_reports = []
         self.collected_briefs = []
         self.collected_tail_materials = []
+        self.collected_skeleton_reports = []
 
     async def submit(self, layer_run, ctx):
         from shared.orchestration.runner import LayerGptrResult
@@ -727,6 +818,19 @@ class _EngineGptrPort:  # [Phase3 Step10]
         meta = _resolve_gptr_meta(self._searcher)
         if report:
             self.collected_reports.append(report)
+        # [GPTR骨架] 收集每层 artifacts.report_text（脱敏限长），供三层合并与缓存恢复。
+        skeleton_report_text = ""
+        if report:
+            artifacts = meta.get("artifacts") if isinstance(meta, dict) else None
+            raw_report_text = (
+                artifacts.get("report_text") if isinstance(artifacts, dict) else "")
+            skeleton_report_text = _clip_gptr_report_text(raw_report_text)
+            if skeleton_report_text:
+                self.collected_skeleton_reports.append({
+                    "substudy_id": str(substudy_id or ""),
+                    "layer": str(layer or ""),
+                    "report_text": skeleton_report_text,
+                })
         tail_materials = []
         if report and self._cfg.get("gptr_tail_governance_enabled"):
             artifacts = meta.get("artifacts") if isinstance(meta, dict) else None
@@ -745,7 +849,8 @@ class _EngineGptrPort:  # [Phase3 Step10]
             )
             self.collected_tail_materials.extend(tail_materials)
         _write_gptr_layer_cache(
-            self._artifact_dir, substudy_id, layer, report or "", tail_materials)
+            self._artifact_dir, substudy_id, layer, report or "", tail_materials,
+            skeleton_report_text)
         result = LayerGptrResult(
             report=report or "",
             gptr_task_id=str(meta.get("gptr_task_id", "") or ""),
@@ -2402,6 +2507,53 @@ class FusionResearchBot:
                     converted = self._filter_ultra_tail_materials(converted, plan)
                 if converted:
                     self._append_materials(converted)
+        # [GPTR骨架] 三层报告正文按层合并为结构候选；无报告时回退空/现有 no_report。
+        if self.cfg.get("gptr_skeleton_enabled") is True:
+            skeleton_entries = [
+                dict(entry)
+                for entry in (getattr(gptr_port, "collected_skeleton_reports", None) or [])
+                if isinstance(entry, dict)
+                and str(entry.get("report_text", "") or "").strip()
+            ]
+            seen_substudies = {
+                str(entry.get("substudy_id", "") or "") for entry in skeleton_entries}
+            for layer in getattr(plan, "layers", []) or []:
+                ssid = str(getattr(layer, "substudy_id", "") or "")
+                if not ssid or ssid in seen_substudies:
+                    continue
+                cached = _read_gptr_layer_cache(artifact_dir, ssid)
+                cached_text = (
+                    cached.get("report_text") if isinstance(cached, dict) else "")
+                if isinstance(cached_text, str) and cached_text.strip():
+                    skeleton_entries.append({
+                        "substudy_id": ssid,
+                        "layer": str(
+                            getattr(layer, "layer", "")
+                            or cached.get("layer", "")),
+                        "report_text": cached_text,
+                    })
+                    seen_substudies.add(ssid)
+            skeleton_report = _merge_ultra_skeleton_reports(skeleton_entries)
+            self._gptr_skeleton_report = skeleton_report
+            if skeleton_report:
+                self._write_gptr_skeleton_report_file(skeleton_report)
+                candidates = []
+                try:
+                    candidates = self._build_gptr_skeleton_candidates(
+                        skeleton_report, self.all_materials)
+                except Exception:
+                    candidates = []
+                self._write_gptr_skeleton_audit({
+                    "enabled": True,
+                    "report_chars": len(skeleton_report),
+                    "candidate_chapters": len(candidates),
+                    "bound_chapters": sum(
+                        1 for ch in candidates if ch.get("material_idxs")),
+                    "unbound_chapters": sum(
+                        1 for ch in candidates if not ch.get("material_idxs")),
+                    "dropped_numbers": [],
+                    "fallback_reason": "" if candidates else "unparsable_report",
+                })
         briefs = list(getattr(gptr_port, "collected_briefs", None) or [])
         if briefs and (
                 self.cfg.get("gptr_brief_translation_enabled")
@@ -2499,13 +2651,7 @@ class FusionResearchBot:
                 if isinstance(report_text, str) and report_text.strip():
                     report_text = _scrub_gptr_text(report_text)
                     self._gptr_skeleton_report = report_text
-                    output_dir = self.cfg.get("output_dir", "")
-                    if output_dir:
-                        debug_dir = os.path.join(output_dir, "后台调试")
-                        os.makedirs(debug_dir, exist_ok=True)
-                        with open(os.path.join(debug_dir, "gptr_report.md"),
-                                  "w", encoding="utf-8") as f:
-                            f.write(report_text)
+                    self._write_gptr_skeleton_report_file(report_text)
                     logger.info(f"[GPTR骨架] 已读取报告结构候选（{len(report_text)} 字）")
             except Exception:
                 self._gptr_skeleton_report = ""
@@ -3310,6 +3456,20 @@ class FusionResearchBot:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
         except Exception:
             logger.debug("[GPTR骨架] 审计写入失败(不影响主流程)", exc_info=True)
+
+    def _write_gptr_skeleton_report_file(self, report_text: str) -> None:
+        """[GPTR骨架] 脱敏报告正文落盘到 后台调试/gptr_report.md（常规/超深度共用）。"""
+        try:
+            output_dir = self.cfg.get("output_dir", "") if isinstance(self.cfg, dict) else ""
+            if not output_dir or not isinstance(report_text, str) or not report_text.strip():
+                return
+            debug_dir = os.path.join(output_dir, "后台调试")
+            os.makedirs(debug_dir, exist_ok=True)
+            with open(os.path.join(debug_dir, "gptr_report.md"),
+                      "w", encoding="utf-8") as f:
+                f.write(report_text)
+        except Exception:
+            logger.debug("[GPTR骨架] 报告落盘失败(不影响主流程)", exc_info=True)
 
     def _build_cluster_briefing(self) -> str:
         """
@@ -9176,6 +9336,21 @@ class FusionResearchBot:
                         restored_gptr_report = f.read()
             except Exception:
                 restored_gptr_report = ""
+            if not (isinstance(restored_gptr_report, str)
+                    and restored_gptr_report.strip()):
+                # [GPTR骨架] 超深度断点恢复：无快照/调试报告时从层缓存重建。
+                ultra_dirs = []
+                ultra_dir = getattr(self, "_ultra_artifact_dir", None)
+                if ultra_dir:
+                    ultra_dirs.append(str(ultra_dir))
+                if output_dir:
+                    ultra_dirs.append(
+                        os.path.join(output_dir, "artifacts", "ultra_depth"))
+                for cache_dir_candidate in ultra_dirs:
+                    rebuilt = _gptr_skeleton_from_layer_cache(cache_dir_candidate)
+                    if rebuilt:
+                        restored_gptr_report = rebuilt
+                        break
         if isinstance(restored_gptr_report, str) and restored_gptr_report.strip():
             self._gptr_skeleton_report = _scrub_gptr_text(restored_gptr_report)
         else:

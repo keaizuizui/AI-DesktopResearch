@@ -523,6 +523,8 @@ DEFAULT_CONFIG = {
     "gptr_total_words": 3000,
     "gptr_skeleton_enabled": True,
     "gptr_skeleton_timeout": 1200,
+    # 自定义报告提示词：仅 report_type=custom_report 时由 GPTR 服务端使用，默认空、限长 2000
+    "gptr_custom_prompt": "",
     
     # ===== 搜索缓存配置 =====
     "enable_search_cache": True,           # 启用搜索缓存

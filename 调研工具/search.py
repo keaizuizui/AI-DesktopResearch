@@ -1098,6 +1098,13 @@ class GPTRResearcherAdapter:
         # [Phase3 Step9] 仅当三层计划提供合法 G 时加法写入 max_iterations；
         # None/非法 -> {} 不新增键，保证默认请求快照与 Phase1/2 一致。
         config.update(build_gptr_config_overrides(layer_or_matrix))
+        # 自定义报告提示词：仅非空时下发（服务端只在 report_type=custom_report 时使用），
+        # 空串不新增键，保持既有默认请求快照不变；限长 2000。
+        custom_prompt = self.cfg.get("gptr_custom_prompt", "")
+        if isinstance(custom_prompt, str):
+            custom_prompt = custom_prompt.strip()[:2000]
+        if custom_prompt:
+            config["custom_prompt"] = custom_prompt
         # [Phase6] 尾巴治理开关开启时才请求结构化 artifacts；默认关闭不改请求键。
         if self.cfg.get("gptr_tail_governance_enabled"):
             config["return_artifacts"] = True

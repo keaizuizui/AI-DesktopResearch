@@ -212,6 +212,7 @@ notepad 调研工具\research_config.json
 | `gptr_auto_start` | 否 | 默认 `true`；本机 GPTR 服务未启动时自动拉起 |
 | `gptr_service_url` | 否 | 默认 `http://127.0.0.1:8000/api/v1` |
 | `gptr_service_path` | 否 | GPTR 服务目录；留空时使用仓库内 `gptr_service/` |
+| `gptr_custom_prompt` | 否 | 自定义报告提示词，默认空、限长 2000 字；仅当 `report_type=custom_report` 时由 GPTR 使用，其他报告类型忽略 |
 | `ollama_host` / `ollama_model` | 否 | 本地 embedding；不装 Ollama 会自动回退 BM25 |
 
 GUI 的【配置】页与这些字段一一对应。保存后，配置会同步到环境变量，供 GPTR 服务读取。
@@ -276,6 +277,8 @@ GPTR 失败时的行为：
 - 设为 `true` 时，才自动用 DeepSeek Search 补搜一次。
 
 [Phase 6] GPTR 投喂翻译层与尾巴治理默认关闭：`gptr_brief_translation_enabled=false`（开启后把内部研究单元转成自然语言研究任务书，`gptr_brief_max_chars=1500`，提示软目标 1000）、`gptr_tail_governance_enabled=false`（开启后请求并解析结构化 sources/usage/meta，超深度三层 GPTR 产出进入素材池）。关闭时保持旧行为。
+
+自定义报告提示词：`gptr_custom_prompt` 默认空串、限长 2000 字；仅当 `report_type=custom_report` 时由 GPTR 使用，其他报告类型忽略；留空时请求中不携带 `custom_prompt`。
 
 GPT Researcher 服务：
 

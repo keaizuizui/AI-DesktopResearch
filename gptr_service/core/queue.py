@@ -51,6 +51,7 @@ class ResearchTask:
     report_format: str = "markdown"
     report_source: str = "web"
     tone: str = "Objective"
+    custom_prompt: str = ""
     config: Dict[str, Any] = field(default_factory=dict)
     priority: TaskPriority = TaskPriority.NORMAL
     timeout: int = 600  # 获得执行锁后的研究超时（秒）
@@ -77,6 +78,7 @@ class ResearchTask:
             "report_format": self.report_format,
             "report_source": self.report_source,
             "tone": self.tone,
+            "custom_prompt": self.custom_prompt,
             "priority": self.priority.value,
             "timeout": self.timeout,
             "created_at": self.created_at,
@@ -154,7 +156,8 @@ class TaskQueue:
                      priority: TaskPriority = TaskPriority.NORMAL,
                      timeout: int = 600,
                      queue_timeout: Optional[int] = None,
-                     callback_url: Optional[str] = None) -> str:
+                     callback_url: Optional[str] = None,
+                     custom_prompt: str = "") -> str:
         """
         提交任务
         
@@ -181,6 +184,7 @@ class TaskQueue:
             report_format=report_format,
             report_source=report_source,
             tone=tone,
+            custom_prompt=custom_prompt,
             config=config or {},
             priority=priority,
             timeout=timeout,
@@ -205,6 +209,7 @@ class TaskQueue:
                 tone=task_data.get("tone", "Objective"),
                 report_format=task_data.get("report_format", "markdown"),
                 report_source=task_data.get("report_source", "web"),
+                custom_prompt=task_data.get("custom_prompt", ""),
                 config=task_data.get("config"),
                 priority=TaskPriority(task_data.get("priority", 2)),
                 timeout=task_data.get("timeout", 600),

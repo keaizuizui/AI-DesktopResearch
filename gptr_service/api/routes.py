@@ -88,7 +88,11 @@ class ResearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=1500, description="研究查询")
     report_type: str = Field(
         default="research_report",
-        description="报告类型: research_report/resource_report/outline_report/custom_report/detailed_report/subtopic_report/deep",
+        description="报告类型: research_report/resource_report/outline_report/custom_report/detailed_report/subtopic_report/summary_report/deep",
+    )
+    custom_prompt: str = Field(
+        default="", max_length=2000,
+        description="自定义报告提示词（仅 report_type=custom_report 时生效）",
     )
     report_format: str = Field(default="markdown", max_length=32, description="报告格式（GPTR report_format）")
     report_source: str = Field(default="web", max_length=32, description="数据源（GPTR report_source）")
@@ -170,6 +174,7 @@ async def submit_research(request: ResearchRequest, background_tasks: Background
             tone=request.tone,
             report_format=request.report_format,
             report_source=request.report_source,
+            custom_prompt=request.custom_prompt,
             config=request.config,
             priority=priority,
             timeout=request.timeout,
@@ -230,6 +235,7 @@ async def submit_batch_research(request: BatchResearchRequest):
                 tone=task_req.tone,
                 report_format=task_req.report_format,
                 report_source=task_req.report_source,
+                custom_prompt=task_req.custom_prompt,
                 config=task_req.config,
                 priority=priority,
                 timeout=task_req.timeout,

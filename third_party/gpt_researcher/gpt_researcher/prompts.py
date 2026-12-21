@@ -392,6 +392,37 @@ The response MUST not contain any markdown format or additional text (like ```js
         return f'"{context}"\n\n{query_prompt}'
 
     @staticmethod
+    def generate_summary_report_prompt(
+        question: str,
+        context,
+        report_source: str,
+        report_format="apa",
+        tone=None,
+        total_words=1000,
+        language: str = "english",
+    ):
+        """Generates a concise summary report prompt compatible with generate_report()."""
+        tone_prompt = f"Write the summary in a {tone.value} tone." if tone else ""
+        reference_prompt = (
+            "You MUST include the relevant source urls for the facts you cite."
+            if report_source == ReportSource.Web.value
+            else "You MUST mention the used source document names."
+        )
+
+        return f"""
+Information: "{context}"
+---
+Using the above information, summarize it based on the following task or query: "{question}".
+If the query cannot be answered using the information, YOU MUST summarize the information in short.
+Include all factual information such as numbers, stats, quotes, etc. if available.
+The summary should be concise, well-structured, and focus on the key findings, with a minimum length of {total_words} words.
+You MUST write the summary with markdown syntax and {report_format} format.
+{tone_prompt}
+{reference_prompt}
+You MUST write the summary in the following language: {language}.
+"""
+
+    @staticmethod
     def generate_outline_report_prompt(
         question, context, report_source: str, report_format="apa", tone=None,  total_words=1000, language: str = "english"
     ):
@@ -852,6 +883,7 @@ report_type_mapping = {
     ReportType.CustomReport.value: "generate_custom_report_prompt",
     ReportType.DetailedReport.value: "generate_report_prompt",
     ReportType.SubtopicReport.value: "generate_subtopic_report_prompt",
+    ReportType.SummaryReport.value: "generate_summary_report_prompt",
     ReportType.DeepResearch.value: "generate_deep_research_prompt",
 }
 

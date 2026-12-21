@@ -104,6 +104,41 @@ def test_prepare_gptr_query_allows_brief_and_scrubs_secret():
     assert len(prepared) <= 1500
 
 
+def test_default_config_gptr_custom_prompt_is_empty():
+    assert desktop_config.DEFAULT_CONFIG["gptr_custom_prompt"] == ""
+
+
+def test_gptr_request_config_custom_prompt_passthrough_and_limit():
+    adapter = desktop_search.GPTRResearcherAdapter(
+        _adapter_cfg(gptr_custom_prompt="  只输出三章要点  "), SimpleNamespace())
+    cfg = adapter._gptr_request_config()
+    assert cfg["custom_prompt"] == "只输出三章要点"
+    # 三层 max_iterations 覆盖不应覆盖 custom_prompt。
+    merged = adapter._gptr_request_config(5)
+    assert merged["custom_prompt"] == "只输出三章要点"
+    assert merged["max_iterations"] == 5
+
+    long_adapter = desktop_search.GPTRResearcherAdapter(
+        _adapter_cfg(gptr_custom_prompt="提" * 2500), SimpleNamespace())
+    long_cfg = long_adapter._gptr_request_config()
+    assert len(long_cfg["custom_prompt"]) == 2000
+    assert long_cfg["custom_prompt"] == "提" * 2000
+
+
+def test_gptr_request_config_custom_prompt_absent_when_empty():
+    for value in ("", "   ", None):
+        adapter = desktop_search.GPTRResearcherAdapter(
+            _adapter_cfg(gptr_custom_prompt=value), SimpleNamespace())
+        assert "custom_prompt" not in adapter._gptr_request_config()
+
+
+def test_gptr_request_config_custom_prompt_with_custom_report_type():
+    adapter = desktop_search.GPTRResearcherAdapter(
+        _adapter_cfg(report_type="custom_report", gptr_custom_prompt="按对比表格输出"),
+        SimpleNamespace())
+    assert adapter._gptr_request_config()["custom_prompt"] == "按对比表格输出"
+
+
 def test_gptr_request_config_only_adds_return_artifacts_when_enabled():
     off = desktop_search.GPTRResearcherAdapter(
         _adapter_cfg(), SimpleNamespace())

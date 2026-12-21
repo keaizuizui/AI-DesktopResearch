@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import types
+import warnings
 from pathlib import Path
 
 import pytest
@@ -420,6 +421,10 @@ def test_normalize_report_type_and_tone_aliases():
     assert normalize_report_type("deep_report") == "deep"
     assert normalize_report_type("信源报告") == "resource_report"
     assert normalize_report_type("详细报告") == "detailed_report"
+    assert normalize_report_type("summary_report") == "summary_report"
+    assert normalize_report_type("摘要报告") == "summary_report"
+    assert normalize_report_type("摘要") == "summary_report"
+    assert normalize_report_type("summary") == "summary_report"
     assert normalize_report_type("unknown") == "research_report"
     assert normalize_report_type(None) == "research_report"
 
@@ -480,6 +485,179 @@ def test_research_task_report_format_source_defaults():
     data = task.to_dict()
     assert data["report_format"] == "markdown"
     assert data["report_source"] == "web"
+
+
+def test_summary_report_enum_and_prompt_mapping(monkeypatch):
+    vendored = str(ROOT / "third_party" / "gpt_researcher")
+    for name in list(sys.modules):
+        if name == "gpt_researcher" or name.startswith("gpt_researcher."):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.syspath_prepend(vendored)
+    from gpt_researcher.prompts import (
+        PromptFamily,
+        get_prompt_by_report_type,
+        report_type_mapping,
+    )
+    from gpt_researcher.utils.enum import ReportType, Tone
+
+    assert ReportType.SummaryReport.value == "summary_report"
+    assert report_type_mapping["summary_report"] == "generate_summary_report_prompt"
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        prompt_fn = get_prompt_by_report_type("summary_report", PromptFamily)
+    assert not [
+        w for w in caught if "Invalid report type" in str(w.message)]
+    prompt = prompt_fn(
+        "研究主题",
+        "上下文素材",
+        "web",
+        report_format="markdown",
+        tone=Tone.Objective,
+        total_words=800,
+        language="chinese",
+    )
+    assert "研究主题" in prompt
+    assert "上下文素材" in prompt
+    assert callable(PromptFamily.generate_summary_prompt)
+    assert "研究主题" in PromptFamily.generate_summary_prompt("研究主题", "上下文素材")
+
+
+def _run_custom_prompt_task(monkeypatch, *, report_type, task_config, task_custom_prompt=""):
+    monkeypatch.setattr(config.service, "min_report_chars", 1)
+    captured = {}
+
+    class FakeResearcher:
+        def __init__(self, query, **kwargs):
+            self.cfg = types.SimpleNamespace()
+            captured["report_type"] = kwargs.get("report_type")
+
+        async def conduct_research(self):
+            return "上下文素材"
+
+        async def write_report(self, **kwargs):
+            captured["write_kwargs"] = kwargs
+            return "报告正文" * 10
+
+    fake_module = types.ModuleType("gpt_researcher")
+    fake_module.GPTResearcher = FakeResearcher
+    monkeypatch.setitem(sys.modules, "gpt_researcher", fake_module)
+
+    task = ResearchTask(
+        task_id="custom-prompt",
+        query="q",
+        report_type=report_type,
+        custom_prompt=task_custom_prompt,
+        config=task_config,
+        timeout=5,
+    )
+    asyncio.run(GPTRWorker().execute(task))
+    return captured
+
+
+def test_worker_passes_custom_prompt_only_for_custom_report(monkeypatch):
+    captured = _run_custom_prompt_task(
+        monkeypatch,
+        report_type="custom_report",
+        task_config={"write_report": True, "custom_prompt": "  请写一份对比报告  "},
+    )
+    assert captured["write_kwargs"] == {"custom_prompt": "请写一份对比报告"}
+
+
+def test_worker_scrubs_and_truncates_custom_prompt(monkeypatch):
+    secret_prompt = "参考 sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ123 写" + "内容" * 1200
+    captured = _run_custom_prompt_task(
+        monkeypatch,
+        report_type="custom_report",
+        task_config={"write_report": True, "custom_prompt": secret_prompt},
+    )
+    sent = captured["write_kwargs"]["custom_prompt"]
+    assert "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ123" not in sent
+    assert "***REDACTED***" in sent
+    assert len(sent) == 2000
+
+
+def test_worker_ignores_custom_prompt_for_other_report_types(monkeypatch):
+    captured = _run_custom_prompt_task(
+        monkeypatch,
+        report_type="research_report",
+        task_config={"write_report": True, "custom_prompt": "不应生效的提示词"},
+    )
+    assert captured["write_kwargs"] == {}
+
+
+def test_worker_does_not_pass_empty_custom_prompt(monkeypatch):
+    captured = _run_custom_prompt_task(
+        monkeypatch,
+        report_type="custom_report",
+        task_config={"write_report": True, "custom_prompt": "   "},
+    )
+    assert captured["write_kwargs"] == {}
+
+
+def test_worker_reads_top_level_task_custom_prompt(monkeypatch):
+    captured = _run_custom_prompt_task(
+        monkeypatch,
+        report_type="custom",
+        task_config={"write_report": True},
+        task_custom_prompt="顶层自定义提示词",
+    )
+    assert captured["report_type"] == "custom_report"
+    assert captured["write_kwargs"] == {"custom_prompt": "顶层自定义提示词"}
+
+
+def test_queue_submit_batch_passes_custom_prompt():
+    async def scenario():
+        queue = TaskQueue(max_concurrent=1, max_pending=10)
+        ids = await queue.submit_batch([{
+            "query": "q",
+            "report_type": "custom_report",
+            "custom_prompt": "批量直传提示词",
+        }])
+        task = queue.get_task(ids[0])
+        assert task.custom_prompt == "批量直传提示词"
+        assert task.to_dict()["custom_prompt"] == "批量直传提示词"
+        for timer in list(queue._queue_timers):
+            timer.cancel()
+        await asyncio.gather(*list(queue._queue_timers), return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_api_custom_prompt_passthrough_and_limit(monkeypatch):
+    task_queue = TaskQueue(max_concurrent=1, max_pending=10)
+    client, headers = make_api(task_queue, monkeypatch)
+
+    single = client.post(
+        "/api/v1/research",
+        headers=headers,
+        json=research_body(report_type="custom_report", custom_prompt="请按要点写"),
+    )
+    assert single.status_code == 200, single.text
+    single_task = task_queue.get_task(single.json()["task_id"])
+    assert single_task.custom_prompt == "请按要点写"
+
+    batch = client.post(
+        "/api/v1/research/batch",
+        headers=headers,
+        json={
+            "tasks": [
+                research_body(report_type="custom_report", custom_prompt="批量提示词"),
+                research_body(report_type="summary_report", custom_prompt="摘要"),
+            ],
+            "max_concurrent": 1,
+        },
+    )
+    assert batch.status_code == 200, batch.text
+    batch_tasks = [task_queue.get_task(item["task_id"]) for item in batch.json()]
+    assert [t.custom_prompt for t in batch_tasks] == ["批量提示词", "摘要"]
+
+    too_long = client.post(
+        "/api/v1/research",
+        headers=headers,
+        json=research_body(custom_prompt="x" * 2001),
+    )
+    assert too_long.status_code == 422
 
 
 def test_worker_does_not_replace_search_key_with_task_llm_key(monkeypatch):
