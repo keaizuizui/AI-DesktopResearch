@@ -594,6 +594,19 @@ def test_meta_commentary_clause_only_skips_metrics_in_that_clause():
             "2025年市场规模达368.47亿元[1]。",
             "368.47亿元",
         ),
+        (
+            "本稿已予剔除旧指标，公司采用“直营模式”，门店增至500家[1]，"
+            "定位为“社区门店”。",
+            "500家",
+        ),
+        (
+            "本稿已予剔除旧指标，公司公告称“直营门店增至500家[1]”。",
+            "500家",
+        ),
+        (
+            "公司不再使用旧系统处理数据且直营门店增至500家[1]。",
+            "500家",
+        ),
     )
     for sentence, expected_value in cases:
         ledger = ClaimLedger()

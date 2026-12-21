@@ -1000,7 +1000,7 @@ def _claim_source_from_citation(
 _META_COMMENT_STRONG_RE = re.compile(
     r"不再引用|不再以此|不再作为(?:引用|口径|依据|参考)|"
     r"不再使用(?:该组|该数据|该数值|该指标|该口径|上述|此组|该批)|"
-    r"不再使用[^。；，]{0,80}(?:这组|该组|这些|上述)?(?:数据|数值|指标|口径)|"
+    r"不再使用[^。；，]{0,80}(?:这组|该组|这些|上述)(?:数据|数值|指标|口径)|"
     r"已剔除|已予剔除|予以剔除|"
     r"原稿中|原稿引用|未见原始出处|未见该组数据|存在口径疑点|口径疑点|存疑"
 )
@@ -1029,20 +1029,46 @@ def _is_meta_commentary_fragment(fragment: str) -> bool:
     return bool(_META_COMMENT_STRONG_RE.search(fragment or ""))
 
 
+def _quoted_spans(text: str) -> List[tuple]:
+    """返回成对引号片段 (start, end) 列表（end 含闭引号）。"""
+    pairs = {"“": "”", "「": "」", "『": "』"}
+    stack = []
+    spans = []
+    for pos, ch in enumerate(text or ""):
+        if ch in pairs:
+            stack.append((ch, pos))
+        elif ch in pairs.values():
+            for idx in range(len(stack) - 1, -1, -1):
+                opener, start = stack[idx]
+                if pairs[opener] == ch:
+                    del stack[idx:]
+                    spans.append((start, pos + 1))
+                    break
+        elif ch == '"':
+            if stack and stack[-1][0] == '"':
+                _, start = stack.pop()
+                spans.append((start, pos + 1))
+            else:
+                stack.append(('"', pos))
+    return spans
+
+
 def _in_commentary_quoted_scope(sentence: str, anchor_span: tuple) -> bool:
-    """判断指标是否位于被整句元评论否定的引号数据片段内。"""
+    """判断指标是否位于被同一分句元评论否定的引号数据片段内。"""
     text = sentence or ""
     if not anchor_span or not _META_COMMENT_STRONG_RE.search(text):
         return False
     start, end = anchor_span
-    for left, right in (("“", "”"), ("「", "」"), ("『", "』"), ('"', '"')):
-        lpos = text.rfind(left, 0, start)
-        rpos = text.find(right, end)
-        if lpos == -1 or rpos == -1 or lpos >= start or rpos < end:
+    for q_start, q_end in _quoted_spans(text):
+        if not (q_start <= start and end <= q_end):
             continue
-        outside = text[:lpos] + text[rpos + 1:]
-        if _META_COMMENT_STRONG_RE.search(outside):
-            return True
+        delimiters = "，,；;。！？!?\n"
+        left = max((text.rfind(d, 0, q_start) for d in delimiters), default=-1)
+        right_candidates = [text.find(d, q_end) for d in delimiters]
+        right_candidates = [p for p in right_candidates if p != -1]
+        right = min(right_candidates) if right_candidates else len(text)
+        context = text[left + 1:q_start] + text[q_start:q_end] + text[q_end:right]
+        return bool(_META_COMMENT_STRONG_RE.search(context))
     return False
 
 
