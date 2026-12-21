@@ -223,6 +223,160 @@ def test_mode_change_to_quick_keeps_pages(monkeypatch):
     assert statuses == ["已加载常规搜索策略"]
 
 
+# ---- 3.1 GUI 页数输入即时联动：超深度下改为低页数自动抬升并只提示一次 ----
+
+class _TraceVar(_Var):
+    """模拟 tk.StringVar：set 时同步触发 write trace。"""
+
+    def __init__(self, value):
+        super().__init__(str(value))
+        self._callbacks = []
+
+    def set(self, value):
+        self.value = str(value)
+        for callback in list(self._callbacks):
+            callback("write", "", "")
+
+    def trace_add(self, mode, callback):
+        self._callbacks.append(callback)
+
+
+class _FakeRoot:
+    """模拟 Tk root 的 after/after_cancel，离线驱动防抖。"""
+
+    def __init__(self):
+        self.jobs = {}
+        self._next = 0
+
+    def after(self, ms, callback):
+        self._next += 1
+        job = f"job{self._next}"
+
+        def _run():
+            self.jobs.pop(job, None)
+            callback()
+
+        self.jobs[job] = _run
+        return job
+
+    def after_cancel(self, job):
+        self.jobs.pop(job, None)
+
+
+def _make_pages_gui(monkeypatch, *, mode, pages, root=None):
+    fake_mb, calls = _fake_messagebox(True)
+    monkeypatch.setattr(gui_main, "messagebox", fake_mb)
+    statuses = []
+    gui = object.__new__(gui_main.ResearchGUI)
+    gui.root = root
+    gui.config = {"max_pages": 25}
+    gui.pages_var = _TraceVar(str(pages))
+    gui.mode_var = _Var(mode)
+    gui._ultra_pages_syncing = False
+    gui._pages_edit_job = None
+    gui.pages_var.trace_add("write", gui._on_pages_var_write)
+    gui.set_status = lambda text: statuses.append(text)
+    return gui, calls, statuses
+
+
+def test_pages_change_deep_low_pages_bumps_to_40_once_and_syncs_status(
+        monkeypatch):
+    gui, calls, statuses = _make_pages_gui(
+        monkeypatch, mode="deep", pages=15)
+
+    gui.pages_var.set("15")
+
+    assert gui.pages_var.get() == "40"
+    assert gui.config["max_pages"] == 40
+    assert len(calls["info"]) == 1
+    assert calls["info"][0][0] == "超深度页数已调整"
+    assert "40" in calls["info"][0][1]
+    assert len(statuses) == 1
+    assert "40" in statuses[-1]
+
+    # 程序 set / 失焦重复结算不会递归或重复弹窗。
+    gui.pages_var.set("40")
+    gui._on_pages_commit(SimpleNamespace())
+    assert gui.pages_var.get() == "40"
+    assert len(calls["info"]) == 1
+    assert len(statuses) == 1
+
+
+def test_pages_change_quick_low_pages_unchanged(monkeypatch):
+    gui, calls, statuses = _make_pages_gui(
+        monkeypatch, mode="quick", pages=15)
+
+    gui.pages_var.set("15")
+    gui._on_pages_commit()
+
+    assert gui.pages_var.get() == "15"
+    assert gui.config["max_pages"] == 25
+    assert calls["info"] == []
+    assert statuses == []
+
+
+def test_pages_change_deep_at_40_unchanged(monkeypatch):
+    gui, calls, statuses = _make_pages_gui(
+        monkeypatch, mode="deep", pages=40)
+
+    gui.pages_var.set("40")
+    gui._on_pages_commit()
+
+    assert gui.pages_var.get() == "40"
+    assert gui.config["max_pages"] == 25
+    assert calls["info"] == []
+    assert statuses == []
+
+
+def test_pages_change_debounced_with_root_after(monkeypatch):
+    root = _FakeRoot()
+    gui, calls, statuses = _make_pages_gui(
+        monkeypatch, mode="deep", pages=25, root=root)
+
+    gui.pages_var.set("1")
+    gui.pages_var.set("15")
+
+    # 连续输入期间不弹窗，只保留最后一次防抖任务。
+    assert gui.pages_var.get() == "15"
+    assert calls["info"] == []
+    assert len(root.jobs) == 1
+
+    next(iter(root.jobs.values()))()
+
+    assert gui.pages_var.get() == "40"
+    assert gui.config["max_pages"] == 40
+    assert len(calls["info"]) == 1
+    assert len(statuses) == 1
+    assert root.jobs == {}
+
+
+def test_mode_change_to_deep_with_trace_notifies_once(monkeypatch):
+    fake_mb, calls = _fake_messagebox(True)
+    monkeypatch.setattr(gui_main, "messagebox", fake_mb)
+    root = _FakeRoot()
+    statuses = []
+    gui = object.__new__(gui_main.ResearchGUI)
+    gui.root = root
+    gui.config = {"max_pages": 25}
+    gui.pages_var = _TraceVar("15")
+    gui.mode_var = _Var("deep")
+    gui.regular_batches_var = SimpleNamespace(set=lambda v: None)
+    gui.regular_auto_supplement_var = SimpleNamespace(set=lambda v: None)
+    gui._load_preset_file = lambda name: {}
+    gui._apply_strategy_to_vars = lambda name, data: None
+    gui._apply_active_strategy = lambda: None
+    gui.set_status = lambda text: statuses.append(text)
+    gui.pages_var.trace_add("write", gui._on_pages_var_write)
+
+    gui._on_mode_change()
+
+    assert gui.pages_var.get() == "40"
+    assert len(calls["info"]) == 1
+    assert len(statuses) == 1
+    # 程序 set 被标志位抑制，不会留下二次防抖任务。
+    assert root.jobs == {}
+
+
 # ---- 4. engine：auto 低页数回退时输出明确 warning（CLI 可见） ------------
 
 def test_engine_auto_below_threshold_logs_explicit_warning(

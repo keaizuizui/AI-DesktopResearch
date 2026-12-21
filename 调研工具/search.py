@@ -1119,6 +1119,18 @@ class GPTRResearcherAdapter:
             config["report_in_artifacts"] = True
             config["return_artifacts"] = True
             config["report_timeout_sec"] = 120
+        # [GPTR信源评估] 开关开启时同会话额外生成 resource_report；关闭时零新增键。
+        if self.cfg.get("gptr_resource_report_enabled") is True:
+            config["resource_report_enabled"] = True
+            config["return_artifacts"] = True
+            words = self.cfg.get("gptr_resource_report_words", 1200)
+            if isinstance(words, bool) or not isinstance(words, int) or not (300 <= words <= 3000):
+                words = 1200
+            config["resource_report_total_words"] = words
+            timeout = self.cfg.get("gptr_resource_report_timeout", 120)
+            if isinstance(timeout, bool) or not isinstance(timeout, int) or not (1 <= timeout <= 600):
+                timeout = 120
+            config["resource_report_timeout_sec"] = timeout
         return config
 
     def _prepare_gptr_query(self, query: str) -> str:

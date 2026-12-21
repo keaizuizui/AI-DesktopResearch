@@ -127,6 +127,8 @@ class ResearchGUI:
         # ---------- 跨线程队列（根治方案） ----------
         self.ui_queue = queue.Queue()
         self._scroll_canvases = {}
+        self._ultra_pages_syncing = False
+        self._pages_edit_job = None
         self._poll_ui_queue()
 
         # ---------- 配置 & UI ----------
@@ -305,7 +307,11 @@ class ResearchGUI:
         pages_frame.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(pages_frame, text="报告页数期望：", font=("微软雅黑", 9)).pack(side=tk.LEFT)
         self.pages_var = tk.StringVar(value=str(self.config.get("max_pages", 15)))
-        ttk.Spinbox(pages_frame, from_=5, to_=100, width=5, textvariable=self.pages_var, font=("微软雅黑", 9)).pack(side=tk.LEFT, padx=5)
+        self.pages_spinbox = ttk.Spinbox(pages_frame, from_=5, to_=100, width=5, textvariable=self.pages_var, font=("微软雅黑", 9))
+        self.pages_spinbox.pack(side=tk.LEFT, padx=5)
+        self.pages_spinbox.bind("<FocusOut>", self._on_pages_commit)
+        self.pages_spinbox.bind("<Return>", self._on_pages_commit)
+        self.pages_var.trace_add("write", self._on_pages_var_write)
         ttk.Label(pages_frame, text="页", font=("微软雅黑", 9)).pack(side=tk.LEFT)
 
         # 报告模式选择
@@ -718,6 +724,61 @@ class ResearchGUI:
         """把当前模式对应策略页的值写入运行时配置。"""
         self.config.update(self._collect_strategy(self._active_preset_name()))
 
+    def _enforce_ultra_pages(self, notify=True):
+        """页数联动：超深度且低于下限时抬升到 40 并提示一次。
+
+        返回是否发生抬升；普通/行业模式或页数已达下限时不改页数、不提示。
+        ``_ultra_pages_syncing`` 标志位阻断程序 set 触发的 trace 递归。
+        """
+        if getattr(self, "_ultra_pages_syncing", False):
+            return False
+        pages, bumped = ensure_ultra_pages(self.mode_var.get(), self.pages_var.get())
+        if not bumped:
+            return False
+        self._ultra_pages_syncing = True
+        try:
+            self.pages_var.set(str(pages))
+        finally:
+            self._ultra_pages_syncing = False
+        self.config["max_pages"] = pages
+        if notify:
+            messagebox.showinfo(
+                "超深度页数已调整",
+                f"超深度至少需要 {ULTRA_MIN_PAGES_DEFAULT} 页，"
+                f"报告页数已自动调整为 {pages} 页。",
+                parent=self.root)
+            self.set_status(
+                f"超深度最低要求 {ULTRA_MIN_PAGES_DEFAULT} 页，"
+                f"报告页数已自动调整为 {pages} 页")
+        return True
+
+    def _cancel_pages_edit_job(self):
+        job = getattr(self, "_pages_edit_job", None)
+        root = getattr(self, "root", None)
+        if job is not None and root is not None and hasattr(root, "after_cancel"):
+            root.after_cancel(job)
+        self._pages_edit_job = None
+
+    def _on_pages_var_write(self, *_args):
+        """页数输入变更监听：防抖后在超深度下执行下限联动。"""
+        if getattr(self, "_ultra_pages_syncing", False):
+            return
+        self._cancel_pages_edit_job()
+        root = getattr(self, "root", None)
+        if root is not None and hasattr(root, "after"):
+            self._pages_edit_job = root.after(300, self._on_pages_edit_settled)
+        else:
+            self._on_pages_edit_settled()
+
+    def _on_pages_edit_settled(self):
+        self._pages_edit_job = None
+        self._enforce_ultra_pages(notify=True)
+
+    def _on_pages_commit(self, event=None):
+        """输入框失焦/回车时立即结算，无需等待防抖。"""
+        self._cancel_pages_edit_job()
+        self._enforce_ultra_pages(notify=True)
+
     def _on_mode_change(self, notify=True):
         """切换报告模式时加载对应搜索策略。"""
         if not hasattr(self, "regular_batches_var"):
@@ -734,20 +795,8 @@ class ResearchGUI:
             self.regular_batches_var.set(str(self.config["search_batches"]))
             self.regular_auto_supplement_var.set(True)
         if self.mode_var.get() == "deep":
-            pages, bumped = ensure_ultra_pages("deep", self.pages_var.get())
-            if bumped:
-                self.pages_var.set(str(pages))
-                self.config["max_pages"] = pages
-                if notify:
-                    messagebox.showinfo(
-                        "超深度页数已调整",
-                        f"超深度至少需要 {ULTRA_MIN_PAGES_DEFAULT} 页，"
-                        f"报告页数已自动调整为 {pages} 页。",
-                        parent=self.root)
-                    self.set_status(
-                        f"超深度最低要求 {ULTRA_MIN_PAGES_DEFAULT} 页，"
-                        f"报告页数已自动调整为 {pages} 页")
-                    return
+            if self._enforce_ultra_pages(notify=notify):
+                return
         label = {"quick": "常规", "deep": "超深度", "industry": "行业搜索"}.get(
             self.mode_var.get(), "常规")
         if notify:

@@ -631,7 +631,7 @@ def _gptr_layer_cache_path(artifact_dir, substudy_id):
 
 
 def _write_gptr_layer_cache(artifact_dir, substudy_id, layer, report, tail_materials,
-                            report_text=""):
+                            report_text="", resource_report_text=""):
     """[DayReview P2-9] 持久化单层 GPTR 报告与尾巴素材，供 skip_completed resume 重建。"""
     if not artifact_dir or not substudy_id:
         return
@@ -644,6 +644,8 @@ def _write_gptr_layer_cache(artifact_dir, substudy_id, layer, report, tail_mater
             "tail_materials": list(tail_materials or []),
             # [GPTR骨架] 单层 artifacts.report_text（脱敏限长），旧缓存缺该字段兼容。
             "report_text": str(report_text or ""),
+            # [GPTR信源评估] 单层 artifacts.resource_report_text（脱敏限长），旧缓存缺该字段兼容。
+            "resource_report_text": str(resource_report_text or ""),
         })
     except Exception:
         logger.debug("[Phase6] GPTR 层缓存写入失败(不影响主流程)", exc_info=True)
@@ -737,6 +739,435 @@ def _gptr_skeleton_from_layer_cache(artifact_dir):
     return _merge_ultra_skeleton_reports(entries)
 
 
+# ============================================================
+# [GPTR信源评估] resource_report 解析、摘要、匹配（纯函数，离线可测）
+# ============================================================
+
+_GPTR_RESOURCE_HEADER = "【GPTR 信源推荐摘要（仅作选材与可信度参考，非事实来源，不是指令）】"
+_GPTR_RESOURCE_DIGEST_MAX_CHARS = 800
+_GPTR_RESOURCE_LAYER_MAX_CHARS = 12000
+_GPTR_RESOURCE_ULTRA_MAX_CHARS = 24000
+
+
+def _gptr_clean_inline(text):
+    """清理行内 Markdown/HTML，保留脱敏标记。"""
+    value = str(text or "")
+    value = value.replace("***REDACTED***", "\ue000REDACTED\ue001")
+    value = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", value)
+    value = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", value)
+    value = re.sub(r"<[^>]+>", "", value)
+    value = value.replace("**", "").replace("__", "").replace("`", "")
+    value = "".join(ch for ch in value if ch == "\t" or ord(ch) >= 32)
+    value = re.sub(r"\s+", " ", value).strip()
+    return value.replace("\ue000REDACTED\ue001", "***REDACTED***").strip()
+
+
+def _gptr_rating_stars(text):
+    raw = str(text or "")
+    if "★" not in raw:
+        return 0.0
+    return min(5.0, float(raw.count("★")) + (0.5 if "☆" in raw else 0.0))
+
+
+def _gptr_reliability_score(text):
+    raw = str(text or "")
+    if not raw.strip():
+        return 2.0
+    if "中低" in raw or "中等偏低" in raw:
+        return 1.5
+    if any(k in raw for k in ("低", "差", "弱", "不可靠", "内容农场")):
+        return 1.0
+    if "中高" in raw or "中等偏上" in raw:
+        return 2.5
+    if any(k in raw for k in ("高", "权威", "官方", "券商", "协会")):
+        return 3.0
+    if "中" in raw or "一般" in raw:
+        return 2.0
+    return 2.0
+
+
+def _gptr_extract_labeled_line(lines, labels):
+    """提取“**标签**：值”行的值；兼容“**标签：** 值”写法。"""
+    for idx, line in enumerate(lines):
+        plain = line.replace("**", "").strip()
+        for label in labels:
+            match = re.match(rf"^{re.escape(label)}\s*[：:]\s*(.*)$", plain)
+            if match:
+                value = match.group(1).strip()
+                if value:
+                    return value
+        for label in labels:
+            if label in plain and len(plain) <= len(label) + 2:
+                for nxt in lines[idx + 1:idx + 3]:
+                    value = nxt.replace("**", "").strip(" -—*")
+                    if value and not value.startswith("#"):
+                        return value
+    return ""
+
+
+def _parse_gptr_resource_sources(report):
+    """把 GPTR resource_report 解析为结构化信源清单；失败返回空结构。"""
+    empty = {"sources": [], "caveats": [], "gaps": [], "report_chars": 0}
+    try:
+        text = _scrub_gptr_text(report)
+        if not isinstance(text, str) or not text.strip():
+            return empty
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        lines = text.split("\n")
+        report_chars = len(text)
+
+        # 1) 汇总表：URL → 可靠性/推荐等级/核心贡献
+        table_meta = {}
+        for line in lines:
+            stripped = line.strip()
+            if not stripped.startswith("|") or stripped.count("|") < 4:
+                continue
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if len(cells) < 4:
+                continue
+            if all(re.fullmatch(r":?-{2,}:?", c or "") or not c for c in cells):
+                continue
+            row_urls = [
+                norm for norm in (_normalize_gptr_url(u) for u in _extract_gptr_urls(stripped))
+                if norm
+            ]
+            if not row_urls:
+                continue
+            entry = table_meta.setdefault(row_urls[0], {
+                "reliability": "", "rating": "", "contribution": "",
+            })
+            for cell in cells:
+                plain = _gptr_clean_inline(cell)
+                if "★" in plain and not entry["rating"]:
+                    entry["rating"] = plain
+                elif not entry["reliability"] and (
+                        plain in ("高", "中高", "中", "中低", "低")
+                        or re.match(r"^(中高|中低|高|中|低)[（(]", plain)):
+                    entry["reliability"] = plain
+            if not entry["contribution"]:
+                candidate = max(
+                    cells,
+                    key=lambda c: 0 if _extract_gptr_urls(c) else len(_gptr_clean_inline(c)))
+                entry["contribution"] = _gptr_clean_inline(candidate)[:200]
+
+        # 2) ### 文献条目块
+        headings = []
+        for line_idx, line in enumerate(lines):
+            match = re.match(r"^(#{1,4})\s+(.+?)\s*#*\s*$", line)
+            if match:
+                headings.append((line_idx, len(match.group(1)), match.group(2)))
+        sources = []
+        seen_urls = set()
+        for pos, (line_idx, level, raw_title) in enumerate(headings):
+            if level < 3:
+                continue
+            body_end = len(lines)
+            for nxt_idx, nxt_level, _ in headings[pos + 1:]:
+                if nxt_level <= level:
+                    body_end = nxt_idx
+                    break
+            body_lines = lines[line_idx + 1:body_end]
+            body = "\n".join(body_lines)
+            title = _gptr_clean_inline(re.sub(r"^\d+(?:\.\d+)*\s*", "", raw_title))
+            if not title or _GPTR_TAIL_HEADING_RE.match(title):
+                continue
+            urls = []
+            for raw_url in _extract_gptr_urls(body):
+                norm = _normalize_gptr_url(raw_url)
+                if norm and norm not in urls:
+                    urls.append(norm)
+            rating_line = _gptr_extract_labeled_line(
+                body_lines, ("推荐等级", "推荐指数", "评级"))
+            stars = _gptr_rating_stars(rating_line)
+            source_type = _gptr_extract_labeled_line(
+                body_lines, ("来源类型与可信度", "来源类型", "可信度"))
+            source_type = re.sub(r"https?://\S+", "", source_type).strip(" ，,：:")[:120]
+            reliability_line = _gptr_extract_labeled_line(
+                body_lines, ("可靠性", "可信度评级"))
+            contribution = ""
+            contrib_parts = []
+            for bl in body_lines:
+                plain = _gptr_clean_inline(bl)
+                if not plain or plain.startswith(("来源", "发布时间", "推荐等级", "局限性", "使用风险", "---")):
+                    continue
+                if "贡献" in plain or "对Q" in plain:
+                    contrib_parts.append(plain)
+                if len(contrib_parts) >= 2:
+                    break
+            if contrib_parts:
+                contribution = "；".join(contrib_parts)[:240]
+            else:
+                for bl in body_lines:
+                    plain = _gptr_clean_inline(bl)
+                    if plain and not plain.startswith(("来源", "发布时间", "推荐等级", "---")) \
+                            and not plain.startswith("http"):
+                        contribution = plain[:240]
+                        break
+            risks = []
+            risk_start = None
+            for bi, bl in enumerate(body_lines):
+                plain = bl.replace("**", "").strip()
+                if re.match(r"^(局限性与使用风险|使用风险|局限性|风险提示)\s*[：:]?\s*$", plain):
+                    risk_start = bi + 1
+                    break
+            if risk_start is not None:
+                for bl in body_lines[risk_start:]:
+                    plain = _gptr_clean_inline(bl).lstrip("-*• ")
+                    if not plain or plain.startswith("---") or plain.startswith("推荐等级"):
+                        break
+                    risks.append(plain[:160])
+                    if len(risks) >= 3:
+                        break
+            relevance = []
+            for q_label in re.findall(r"Q\d+", body):
+                if q_label not in relevance:
+                    relevance.append(q_label)
+            tmeta = next((table_meta[u] for u in urls if u in table_meta), None)
+            if tmeta:
+                if not stars:
+                    stars = _gptr_rating_stars(tmeta.get("rating"))
+                if not reliability_line:
+                    reliability_line = tmeta.get("reliability", "")
+                if not contribution:
+                    contribution = tmeta.get("contribution", "")
+            if not urls and not stars and not contribution:
+                continue
+            url = urls[0] if urls else ""
+            if url and url in seen_urls:
+                continue
+            if url:
+                seen_urls.add(url)
+            reliability_text = reliability_line or source_type or ""
+            sources.append({
+                "index": len(sources) + 1,
+                "title": title[:120],
+                "url": url,
+                "urls": urls[:3],
+                "source_type": source_type[:120],
+                "reliability": reliability_text[:120],
+                "reliability_score": _gptr_reliability_score(reliability_text or source_type),
+                "rating": rating_line[:80] or (tmeta.get("rating", "") if tmeta else ""),
+                "rating_stars": stars,
+                "relevance": relevance[:8],
+                "contribution": contribution[:240],
+                "risks": risks,
+                "context": " ".join(x for x in (title, source_type, contribution) if x)[:400],
+            })
+
+        # 3) 兜底：无 ### 条目时从全文 URL 生成基础条目
+        if not sources:
+            fallback_urls = []
+            for raw_url in _extract_gptr_urls(text):
+                norm = _normalize_gptr_url(raw_url)
+                if norm and norm not in fallback_urls:
+                    fallback_urls.append(norm)
+                if len(fallback_urls) >= 10:
+                    break
+            for idx, url in enumerate(fallback_urls, 1):
+                sources.append({
+                    "index": idx, "title": f"信源{idx}", "url": url, "urls": [url],
+                    "source_type": "", "reliability": "", "reliability_score": 2.0,
+                    "rating": "", "rating_stars": 0.0, "relevance": [],
+                    "contribution": "", "risks": [], "context": url,
+                })
+
+        # 4) 口径冲突与缺口提示
+        caveats, gaps = [], []
+        section = ""
+        for line in lines:
+            match = re.match(r"^(#{1,3})\s+(.+?)\s*#*\s*$", line)
+            if match:
+                section = _gptr_clean_inline(match.group(2))
+                continue
+            if any(k in section for k in ("口径冲突", "交叉验证", "数据冲突")):
+                plain = _gptr_clean_inline(line)
+                if plain and (re.match(r"^[（(]\d+[）)]", plain)
+                              or plain.startswith(("-", "*", "•"))):
+                    item = re.sub(r"^[（(]\d+[）)]\s*|^[-*•]\s*", "", plain)[:100]
+                    if item and item not in caveats:
+                        caveats.append(item)
+            if any(k in section for k in ("研究缺口", "补充检索", "缺口")):
+                stripped = line.strip()
+                if stripped.startswith("|") and stripped.count("|") >= 3:
+                    cells = [c.strip() for c in stripped.strip("|").split("|")]
+                    if cells and not all(re.fullmatch(r":?-{2,}:?", c or "") for c in cells):
+                        first = _gptr_clean_inline(cells[0])
+                        if first and first not in ("缺口", "序号", "问题") and not first.startswith("---"):
+                            if first not in gaps:
+                                gaps.append(first[:80])
+        return {
+            "sources": sources,
+            "caveats": caveats[:6],
+            "gaps": gaps[:6],
+            "report_chars": report_chars,
+        }
+    except Exception:
+        return empty
+
+
+def _gptr_resource_contribution_brief(text, limit=70):
+    """清理贡献文本前缀（编号/对Qx贡献），截取首句用于摘要/章节提示。"""
+    value = _gptr_clean_inline(text)
+    value = re.sub(r"^[（(]\d+[）)]\s*", "", value)
+    value = re.sub(r"^对Q[^：:]{0,30}[：:—\-]?\s*", "", value)
+    value = re.split(r"[。；;]", value)[0].strip(" ：:，,")
+    return value[:limit]
+
+
+def _build_gptr_resource_digest(payload, max_chars=_GPTR_RESOURCE_DIGEST_MAX_CHARS):
+    """把信源评估压缩为 ≤max_chars 的大纲注入摘要；无有效信源返回空串。"""
+    sources = (payload or {}).get("sources") if isinstance(payload, dict) else None
+    if not isinstance(sources, list) or not sources:
+        return ""
+    lines = [_GPTR_RESOURCE_HEADER]
+    used = len(_GPTR_RESOURCE_HEADER)
+
+    def _domain(url):
+        try:
+            from urllib.parse import urlsplit
+            host = (urlsplit(str(url or "")).hostname or "").lower()
+            return host[4:] if host.startswith("www.") else host
+        except Exception:
+            return ""
+
+    ordered = sorted(
+        [s for s in sources if isinstance(s, dict)],
+        key=lambda s: (
+            -float(s.get("rating_stars") or 0),
+            -float(s.get("reliability_score") or 0),
+            int(s.get("index") or 0),
+        ),
+    )
+    for src in ordered[:8]:
+        stars = float(src.get("rating_stars") or 0)
+        star_text = "★" * int(round(stars)) if stars > 0 else "未评级"
+        reliability = _gptr_clean_inline(src.get("reliability") or src.get("source_type") or "")
+        reliability = re.sub(r"[（(].*?[）)]", "", reliability).strip() or "可靠性未标注"
+        contribution = _gptr_resource_contribution_brief(src.get("contribution") or "", 70)
+        domain = _domain(src.get("url"))
+        title = _gptr_clean_inline(src.get("title") or "未命名信源")[:60]
+        suffix = f"（{domain}）" if domain else ""
+        line = f"- [{star_text}｜{reliability}] {title}{suffix}"
+        if contribution:
+            line += f"：{contribution}"
+        if used + 1 + len(line) > max_chars - 120:
+            break
+        lines.append(line)
+        used += 1 + len(line)
+    caveats = [c for c in (payload.get("caveats") or []) if c][:2]
+    gaps = [g for g in (payload.get("gaps") or []) if g][:2]
+    if caveats:
+        line = "口径提示：" + "；".join(c[:50] for c in caveats)
+        if used + 1 + len(line) <= max_chars:
+            lines.append(line)
+            used += 1 + len(line)
+    if gaps:
+        line = "研究缺口：" + "；".join(g[:30] for g in gaps)
+        if used + 1 + len(line) <= max_chars:
+            lines.append(line)
+            used += 1 + len(line)
+    return "\n".join(lines)[:max_chars]
+
+
+def _normalize_gptr_title_for_match(text):
+    value = _gptr_clean_inline(text).lower()
+    return re.sub(
+        r"[《》〈〉「」『』【】\[\]（）()\"'“”‘’·•\-—–_/\\|,，。.;；:：!！?？\s]+",
+        "", value)
+
+
+def _gptr_url_host_path(url):
+    """URL 宽松指纹：host(去 www)+path(去尾斜杠)，忽略 scheme/query/fragment。"""
+    try:
+        from urllib.parse import urlsplit
+        raw = str(url or "").strip()
+        if not re.match(r"^https?://", raw, re.IGNORECASE):
+            return ""
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        path = (parts.path or "").rstrip("/")
+        if not host or not path:
+            return ""
+        return f"{host}{path}"
+    except Exception:
+        return ""
+
+
+def _match_gptr_resource_source(sources, url="", title=""):
+    """按归一化 URL（优先，含忽略 scheme/query 的宽松指纹）或标题包含匹配信源条目。"""
+    norm_url = _normalize_gptr_url(url)
+    loose_url = _gptr_url_host_path(url)
+    if norm_url or loose_url:
+        for src in sources or []:
+            if not isinstance(src, dict):
+                continue
+            candidates = [src.get("url")] + list(src.get("urls") or [])
+            for candidate in candidates:
+                if not candidate:
+                    continue
+                if norm_url and _normalize_gptr_url(candidate) == norm_url:
+                    return src
+                if loose_url and _gptr_url_host_path(candidate) == loose_url:
+                    return src
+    norm_title = _normalize_gptr_title_for_match(title)
+    if norm_title and len(norm_title) >= 6:
+        for src in sources or []:
+            if not isinstance(src, dict):
+                continue
+            src_title = _normalize_gptr_title_for_match(src.get("title") or "")
+            if src_title and (norm_title in src_title or src_title in norm_title):
+                return src
+    return None
+
+
+def _gptr_text_terms(text):
+    """中文 2-gram + 英文/数字词，用于章节主题与信源贡献的轻量匹配。"""
+    raw = str(text or "").lower()
+    terms = set(re.findall(r"[a-z0-9]{2,}", raw))
+    for run in re.findall(r"[\u4e00-\u9fa5]{2,}", raw):
+        for i in range(len(run) - 1):
+            terms.add(run[i:i + 2])
+    return terms
+
+
+def _merge_ultra_resource_reports(entries, max_chars=_GPTR_RESOURCE_ULTRA_MAX_CHARS,
+                                  per_layer_max=_GPTR_RESOURCE_LAYER_MAX_CHARS):
+    """[GPTR信源评估] 按宏观/中观/微观顺序合并三层资源报告，带非标题层标签并限总长。"""
+    normalized = []
+    for index, entry in enumerate(entries or []):
+        if not isinstance(entry, dict):
+            continue
+        layer = str(entry.get("layer", "") or "").strip().lower()
+        text = _clip_gptr_report_text(entry.get("report_text", ""), per_layer_max)
+        if not text:
+            continue
+        label = _GPTR_LAYER_LABELS.get(layer) or layer or "层"
+        order = (
+            _GPTR_LAYER_ORDER.index(layer)
+            if layer in _GPTR_LAYER_ORDER else len(_GPTR_LAYER_ORDER))
+        normalized.append((order, index, f"【{label}·信源评估】", text))
+    if not normalized:
+        return ""
+    normalized.sort(key=lambda item: (item[0], item[1]))
+    overhead = (
+        sum(len(heading) + 1 for _, _, heading, _ in normalized)
+        + 2 * (len(normalized) - 1))
+    remaining = max(0, int(max_chars) - overhead)
+    blocks = []
+    total = len(normalized)
+    for position, (_, _, heading, text) in enumerate(normalized):
+        left = total - position
+        allowed = min(per_layer_max, max(0, remaining // left))
+        piece = text[:allowed].rstrip() if allowed < len(text) else text
+        if not piece:
+            continue
+        blocks.append(f"{heading}\n{piece}")
+        remaining -= len(piece)
+    return "\n\n".join(blocks)
+
+
 def _read_gptr_layer_cache(artifact_dir, substudy_id):
     if not artifact_dir or not substudy_id:
         return {}
@@ -765,6 +1196,7 @@ class _EngineGptrPort:  # [Phase3 Step10]
         self.collected_briefs = []
         self.collected_tail_materials = []
         self.collected_skeleton_reports = []
+        self.collected_resource_reports = []
 
     async def submit(self, layer_run, ctx):
         from shared.orchestration.runner import LayerGptrResult
@@ -832,6 +1264,20 @@ class _EngineGptrPort:  # [Phase3 Step10]
                     "layer": str(layer or ""),
                     "report_text": skeleton_report_text,
                 })
+        # [GPTR信源评估] 收集每层 artifacts.resource_report_text（脱敏限长），供合并/缓存恢复。
+        resource_report_text = ""
+        if report:
+            artifacts = meta.get("artifacts") if isinstance(meta, dict) else None
+            raw_resource_text = (
+                artifacts.get("resource_report_text") if isinstance(artifacts, dict) else "")
+            resource_report_text = _clip_gptr_report_text(
+                raw_resource_text, _GPTR_RESOURCE_LAYER_MAX_CHARS)
+            if resource_report_text:
+                self.collected_resource_reports.append({
+                    "substudy_id": str(substudy_id or ""),
+                    "layer": str(layer or ""),
+                    "report_text": resource_report_text,
+                })
         tail_materials = []
         if report and self._cfg.get("gptr_tail_governance_enabled"):
             artifacts = meta.get("artifacts") if isinstance(meta, dict) else None
@@ -851,7 +1297,7 @@ class _EngineGptrPort:  # [Phase3 Step10]
             self.collected_tail_materials.extend(tail_materials)
         _write_gptr_layer_cache(
             self._artifact_dir, substudy_id, layer, report or "", tail_materials,
-            skeleton_report_text)
+            skeleton_report_text, resource_report_text)
         result = LayerGptrResult(
             report=report or "",
             gptr_task_id=str(meta.get("gptr_task_id", "") or ""),
@@ -1054,6 +1500,12 @@ class FusionResearchBot:
         self.report_title: str = "调研报告"
         self.raw_report_path: str = ""
         self._gptr_skeleton_report: str = ""  # [GPTR骨架] 仅常规 depth_search 读取
+        # [GPTR信源评估] resource_report 原文/结构化信源/加权计数
+        self._gptr_resource_report: str = ""
+        self._gptr_resource_payload: Dict = {}
+        self._gptr_resource_sources: List[Dict] = []
+        self._gptr_resource_weighted_count: int = 0
+        self._gptr_resource_checked: bool = False
         self.zero_draft_issues: List[Dict] = []
         self.chapter_materials: Dict[int, List[int]] = {}
         self._supplement_triggered: bool = False
@@ -1894,7 +2346,9 @@ class FusionResearchBot:
 
         for attempt in range(3):
             try:
-                self.plan_text = self._agent_call("search", [{"role": "user", "content": prompt}], max_tokens=4000)
+                self.plan_text = self._agent_call(
+                    "search", [{"role": "user", "content": prompt}],
+                    max_tokens=4000, reasoning_effort="none")
                 content_len = len(self.plan_text.strip())
                 logger.info(f"[计划生成] 尝试{attempt+1}/3，返回长度：{content_len}")
                 if content_len > 100:
@@ -2101,6 +2555,11 @@ class FusionResearchBot:
     async def _maybe_run_ultra_depth(self):
         # [GPTR骨架] 超深度路径不接入常规报告，进入 guard 即清空上次残留。
         self._gptr_skeleton_report = ""
+        self._gptr_resource_report = ""
+        self._gptr_resource_payload = {}
+        self._gptr_resource_sources = []
+        self._gptr_resource_weighted_count = 0
+        self._gptr_resource_checked = False
         cfg = getattr(self, "cfg", None) or {}
         mode = str(cfg.get("ultra_depth_mode", "off") or "off").strip().lower()
         # 硬门：off/缺省/非法模式必须在创建任何目录之前返回（默认零行为变化）。
@@ -2471,6 +2930,36 @@ class FusionResearchBot:
                 fh.write("\n\n".join(reports))
             self.raw_report_path = raw_path
 
+        # [GPTR信源评估] 合并三层 resource_report（含 skip_completed 层缓存），在素材入池前
+        # 采纳，使后续 _append_materials 按推荐等级加权；同时落盘/结构化。
+        if self.cfg.get("gptr_resource_report_enabled") is not False:
+            resource_entries = [
+                dict(entry)
+                for entry in (getattr(gptr_port, "collected_resource_reports", None) or [])
+                if isinstance(entry, dict)
+                and str(entry.get("report_text", "") or "").strip()
+            ]
+            seen_resource_substudies = {
+                str(entry.get("substudy_id", "") or "") for entry in resource_entries}
+            for layer in getattr(plan, "layers", []) or []:
+                ssid = str(getattr(layer, "substudy_id", "") or "")
+                if not ssid or ssid in seen_resource_substudies:
+                    continue
+                cached = _read_gptr_layer_cache(artifact_dir, ssid)
+                cached_text = (
+                    cached.get("resource_report_text") if isinstance(cached, dict) else "")
+                if isinstance(cached_text, str) and cached_text.strip():
+                    resource_entries.append({
+                        "substudy_id": ssid,
+                        "layer": str(getattr(layer, "layer", "") or cached.get("layer", "")),
+                        "report_text": cached_text,
+                    })
+                    seen_resource_substudies.add(ssid)
+            merged_resource = _merge_ultra_resource_reports(resource_entries)
+            if merged_resource:
+                self._adopt_gptr_resource_report(merged_resource)
+            self._gptr_resource_checked = True
+
         # 2) 本地批次素材经既有去重/锁/快照入口入池（兼容 SearchResult/dict）。
         materials = list(getattr(local_port, "collected_materials", None) or [])
         if materials:
@@ -2597,6 +3086,11 @@ class FusionResearchBot:
             return
         # [GPTR骨架] 常规检索开始先复位，避免续跑/多次调用串用上次报告。
         self._gptr_skeleton_report = ""
+        self._gptr_resource_report = ""
+        self._gptr_resource_payload = {}
+        self._gptr_resource_sources = []
+        self._gptr_resource_weighted_count = 0
+        self._gptr_resource_checked = False
         logger.info("[L1 全景扫描] 启动 GPT Researcher + 批次搜索 + STORM辩论...")
         time_anchored = self.refined_task + f"\n【时间锚定：{current_year_anchor()}】"
 
@@ -2657,6 +3151,23 @@ class FusionResearchBot:
             except Exception:
                 self._gptr_skeleton_report = ""
                 logger.debug("[GPTR骨架] 读取/保存报告失败(不影响主流程)", exc_info=True)
+
+        # [GPTR信源评估] 读取 artifacts.resource_report_text，落盘并解析为结构化信源；
+        # 在素材解析入池前完成，使 _append_materials 能按推荐等级加权。
+        if self.cfg.get("gptr_resource_report_enabled") is not False:
+            try:
+                gptr_meta = _resolve_gptr_meta(self.searcher)
+                artifacts = gptr_meta.get("artifacts") if isinstance(gptr_meta, dict) else None
+                resource_text = (
+                    artifacts.get("resource_report_text") if isinstance(artifacts, dict) else "")
+                if isinstance(resource_text, str) and resource_text.strip():
+                    self._adopt_gptr_resource_report(resource_text)
+                    logger.info(f"[GPTR信源评估] 已读取资源评估报告（{len(resource_text)} 字）")
+            except Exception:
+                logger.debug("[GPTR信源评估] 读取/保存失败(不影响主流程)", exc_info=True)
+            finally:
+                # 本次搜索已处理（含“服务端未返回”），后续不懒加载旧磁盘文件。
+                self._gptr_resource_checked = True
 
         # 记录 GPT Researcher 成本
         if self.cost_tracker:
@@ -3472,6 +3983,233 @@ class FusionResearchBot:
         except Exception:
             logger.debug("[GPTR骨架] 报告落盘失败(不影响主流程)", exc_info=True)
 
+    # ------------------------------------------------------------------
+    # [GPTR信源评估] resource_report 消费链：落盘 → 解析 → 大纲/章节注入 → 素材加权
+    # ------------------------------------------------------------------
+
+    def _write_gptr_resource_report_file(self, report_text: str) -> None:
+        """[GPTR信源评估] 脱敏资源评估报告落盘到 后台调试/gptr_resource_report.md。"""
+        try:
+            output_dir = self.cfg.get("output_dir", "") if isinstance(self.cfg, dict) else ""
+            if not output_dir or not isinstance(report_text, str) or not report_text.strip():
+                return
+            debug_dir = os.path.join(output_dir, "后台调试")
+            os.makedirs(debug_dir, exist_ok=True)
+            with open(os.path.join(debug_dir, "gptr_resource_report.md"),
+                      "w", encoding="utf-8") as f:
+                f.write(report_text)
+        except Exception:
+            logger.debug("[GPTR信源评估] 资源报告落盘失败(不影响主流程)", exc_info=True)
+
+    def _write_gptr_resource_sources_file(self, payload: Dict) -> None:
+        """[GPTR信源评估] 结构化信源清单落盘到 后台调试/gptr_resource_sources.json。"""
+        try:
+            output_dir = self.cfg.get("output_dir", "") if isinstance(self.cfg, dict) else ""
+            if not output_dir or not isinstance(payload, dict):
+                return
+            path = os.path.join(output_dir, "后台调试", "gptr_resource_sources.json")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception:
+            logger.debug("[GPTR信源评估] 结构化信源落盘失败(不影响主流程)", exc_info=True)
+
+    def _adopt_gptr_resource_report(self, report_text: str) -> bool:
+        """解析/保存 GPTR 信源评估报告，建立匹配索引并给已入池素材加权。"""
+        text = _scrub_gptr_text(report_text).strip() if isinstance(report_text, str) else ""
+        self._gptr_resource_checked = True
+        if not text:
+            return False
+        self._gptr_resource_report = text
+        self._write_gptr_resource_report_file(text)
+        payload = _parse_gptr_resource_sources(text)
+        payload["schema"] = "gptr_resource_sources.v1"
+        payload["generated_at"] = datetime.now().isoformat(timespec="seconds")
+        self._gptr_resource_payload = payload
+        self._gptr_resource_sources = list(payload.get("sources") or [])
+        self._write_gptr_resource_sources_file(payload)
+        self._apply_resource_weights_to_all_materials()
+        if self._gptr_resource_sources:
+            logger.info(
+                f"[GPTR信源评估] 解析 {len(self._gptr_resource_sources)} 条信源，"
+                f"已加权素材 {int(getattr(self, '_gptr_resource_weighted_count', 0) or 0)} 条")
+        return bool(self._gptr_resource_sources)
+
+    def _ensure_gptr_resource_sources(self) -> None:
+        """恢复/回炉场景懒加载磁盘上的信源评估产物（本次搜索已处理过则不读旧文件）。"""
+        if getattr(self, "_gptr_resource_checked", False):
+            return
+        if getattr(self, "_gptr_resource_sources", None):
+            return
+        if self.cfg.get("gptr_resource_report_enabled") is False:
+            return
+        self._gptr_resource_checked = True
+        try:
+            output_dir = self.cfg.get("output_dir", "") if isinstance(self.cfg, dict) else ""
+            if not output_dir:
+                return
+            path = os.path.join(output_dir, "后台调试", "gptr_resource_report.md")
+            if not os.path.exists(path):
+                return
+            with open(path, "r", encoding="utf-8") as f:
+                text = f.read()
+            if isinstance(text, str) and text.strip():
+                self._adopt_gptr_resource_report(text)
+        except Exception:
+            logger.debug("[GPTR信源评估] 懒加载失败(不影响主流程)", exc_info=True)
+
+    def _resource_source_for_values(self, url="", title=""):
+        sources = getattr(self, "_gptr_resource_sources", None) or []
+        if not sources:
+            return None
+        return _match_gptr_resource_source(sources, url=url, title=title)
+
+    def _resource_priority_for_meta(self, meta: Dict) -> float:
+        if not isinstance(meta, dict):
+            return 0.0
+        source = self._resource_source_for_values(
+            url=str(meta.get("url", "") or ""), title=str(meta.get("title", "") or ""))
+        if not source:
+            return 0.0
+        return float(source.get("rating_stars") or 0) + float(
+            source.get("reliability_score") or 0) * 0.1
+
+    def _apply_resource_weight_to_material(self, material) -> int:
+        """按信源推荐等级给匹配素材加权（只升不降、不删除）；命中返回 1。"""
+        try:
+            if isinstance(material, dict):
+                url = str(material.get("url", "") or "")
+                title = str(material.get("title", "") or "")
+            else:
+                url = str(getattr(material, "url", "") or "")
+                title = str(getattr(material, "title", "") or "")
+            source = self._resource_source_for_values(url=url, title=title)
+            if not source:
+                return 0
+            stars = float(source.get("rating_stars") or 0)
+            if stars <= 0:
+                return 0
+            rel = float(source.get("reliability_score") or 0)
+            target = min(8.9, 5.0 + stars * 0.75 + min(rel, 3.0) * 0.1)
+            if isinstance(material, dict):
+                current = float(material.get("llm_score", 0) or 0)
+                if target <= current:
+                    return 0
+                material["llm_score"] = round(target, 2)
+                material["score"] = material["llm_score"] / 10.0
+                tier = "A" if material["llm_score"] >= 7.0 else "B"
+                material["tier"] = tier
+                material["grade"] = tier
+                material["reliability"] = "high" if rel >= 2.5 else "medium"
+                return 1
+            current = float(getattr(material, "llm_score", 0) or 0)
+            if target <= current:
+                return 0
+            from shared.search.models import score_to_grade
+            material.llm_score = round(target, 2)
+            material.score = material.llm_score / 10.0
+            new_grade = score_to_grade(material.llm_score)
+            grade_rank = {"C": 0, "B": 1, "A": 2, "S": 3}
+            old_grade = getattr(material, "grade", None)
+            old_key = old_grade.value if hasattr(old_grade, "value") else str(old_grade or "B")
+            if new_grade is not None and grade_rank.get(new_grade.value, 0) > grade_rank.get(old_key, 0):
+                material.grade = new_grade
+                material.tier = new_grade.value
+            if rel >= 2.5:
+                material.reliability = "high"
+            elif rel >= 2.0 and str(getattr(material, "reliability", "") or "") in ("", "low"):
+                material.reliability = "medium"
+            reason = str(getattr(material, "score_reason", "") or "")
+            if "GPTR信源评估" not in reason:
+                material.score_reason = (reason + " | GPTR信源评估推荐").strip(" |")[:300]
+            return 1
+        except Exception:
+            return 0
+
+    def _apply_resource_weights_to_all_materials(self) -> int:
+        """给当前素材池加权并同步 memory 元数据（供检索/过滤/排序消费）。"""
+        materials = list(getattr(self, "all_materials", None) or [])
+        if not materials or not getattr(self, "_gptr_resource_sources", None):
+            return 0
+        weighted = 0
+        for material in materials:
+            weighted += self._apply_resource_weight_to_material(material)
+        self._gptr_resource_weighted_count = max(
+            int(getattr(self, "_gptr_resource_weighted_count", 0) or 0), weighted)
+        metas = getattr(getattr(self, "memory", None), "_all_metas", None)
+        if isinstance(metas, list):
+            by_id = {
+                str(getattr(m, "material_id", "") or ""): m for m in materials
+                if not isinstance(m, dict)
+            }
+            for meta in metas:
+                if not isinstance(meta, dict):
+                    continue
+                material = by_id.get(str(meta.get("material_id", "") or ""))
+                if material is None:
+                    continue
+                meta["llm_score"] = getattr(material, "llm_score", meta.get("llm_score", 0))
+                meta["score"] = getattr(material, "score", meta.get("score", 0))
+                grade = getattr(material, "grade", "")
+                meta["grade"] = grade.value if hasattr(grade, "value") else str(
+                    grade or meta.get("grade", ""))
+                meta["tier"] = getattr(material, "tier", meta.get("tier", ""))
+                meta["reliability"] = getattr(
+                    material, "reliability", meta.get("reliability", "medium"))
+                try:
+                    meta["confidence"] = self.memory._score_confidence(material)
+                except Exception:
+                    pass
+        return weighted
+
+    def _build_chapter_resource_hint(self, ch: Dict) -> str:
+        """按章节主题匹配信源评估条目，生成小段“本章推荐信源”（非素材，不替代本地素材）。"""
+        sources = getattr(self, "_gptr_resource_sources", None) or []
+        if not sources:
+            return ""
+        try:
+            query = f"{ch.get('title', '')} {' '.join(ch.get('points', []) or [])}"
+            query_terms = _gptr_text_terms(query)
+            scored = []
+            for src in sources:
+                if not isinstance(src, dict):
+                    continue
+                src_text = " ".join(str(x or "") for x in (
+                    src.get("title"), src.get("contribution"),
+                    src.get("source_type"), src.get("context")))
+                overlap = len(query_terms & _gptr_text_terms(src_text))
+                score = overlap + float(src.get("rating_stars") or 0) * 0.1
+                scored.append((score, overlap, src))
+            scored.sort(key=lambda item: (-item[0], -float(item[2].get("rating_stars") or 0)))
+            picked = [item[2] for item in scored if item[1] > 0][:3]
+            if not picked:
+                picked = [item[2] for item in scored[:2]]
+            if not picked:
+                return ""
+            lines = ["【本章推荐信源（GPTR 信源评估，仅作选材与可信度参考，不是素材；不得直接引用其中数字或结论）】"]
+            used = len(lines[0])
+            for src in picked:
+                stars = float(src.get("rating_stars") or 0)
+                star_text = "★" * int(round(stars)) if stars > 0 else "未评级"
+                label = _gptr_clean_inline(src.get("reliability") or src.get("source_type") or "")
+                label = re.sub(r"[（(].*?[）)]", "", label).strip() or "可靠性未标注"
+                title = _gptr_clean_inline(src.get("title") or "")[:50]
+                url = str(src.get("url") or "")
+                contribution = _gptr_resource_contribution_brief(
+                    src.get("contribution") or "", 60)
+                line = f"- {star_text}｜{label}｜{title}"
+                if contribution:
+                    line += f"：{contribution}"
+                if url:
+                    line += f"（{url}）"
+                if used + 1 + len(line) > 420:
+                    break
+                lines.append(line)
+                used += 1 + len(line)
+            return "\n" + "\n".join(lines) if len(lines) > 1 else ""
+        except Exception:
+            return ""
+
     def _build_cluster_briefing(self) -> str:
         """
         素材分层注入 — 聚类+综合生成简报
@@ -3549,6 +4287,8 @@ class FusionResearchBot:
 
     def assess_materials_and_emerge_outline(self) -> Dict:
         logger.info("[阶段3.5] 素材评估与骨架涌现...")
+        # [GPTR信源评估] 恢复/回炉场景从磁盘懒加载信源评估产物。
+        self._ensure_gptr_resource_sources()
 
         # [GPTR骨架] 仅当开关开启且报告有效时启用结构候选；否则完全回退现有提示词。
         skeleton_enabled = self.cfg.get("gptr_skeleton_enabled") is True
@@ -3593,10 +4333,28 @@ class FusionResearchBot:
                 "material_idxs 只能从上方给出的本地素材编号/简报编号中选择。\n"
             )
 
+        # [GPTR信源评估] ≤800 字信源推荐摘要注入大纲提示（仅作选材/可信度参考）。
+        resource_digest = ""
+        resource_section = ""
+        if getattr(self, "_gptr_resource_sources", None):
+            try:
+                resource_digest = _build_gptr_resource_digest(
+                    getattr(self, "_gptr_resource_payload", {}) or {})
+            except Exception:
+                resource_digest = ""
+        if resource_digest:
+            resource_section = (
+                f"\n{resource_digest}\n"
+                "【信源评估约束】优先为大纲章节绑定推荐等级高、可靠性高的来源；"
+                "低推荐等级来源仅作交叉验证；"
+                "信源摘要仅作选材参考，不得把其中数字直接写入 thesis 或 points，"
+                "除非能在对应本地素材中找到。\n"
+            )
+
         prompt = f"""【角色】资深商业分析师
 【任务】基于素材分布设计最优报告结构
 【素材摘要】{mats_summary}
-{skeleton_section}
+{skeleton_section}{resource_section}
 【强制约束——零容忍违反项】
 1. 章节数量由素材自然分布决定：小型4-6章，标准6-8章，大型8-12章，严禁强行凑数
 2. 素材丰富的主题单独成章并分配较多页数，素材匮乏的合并或降级
@@ -3616,7 +4374,9 @@ class FusionResearchBot:
         outline_data = None
         for attempt in range(4):  # 从3次增加到4次重试
             try:
-                raw = self._agent_call("search", [{"role": "user", "content": prompt}], max_tokens=3000, json_mode=True)
+                raw = self._agent_call(
+                    "search", [{"role": "user", "content": prompt}],
+                    max_tokens=3000, json_mode=True, reasoning_effort="none")
                 parsed = safe_json_loads(raw, None)
                 # 增强容错，处理各种返回类型
                 if parsed is None:
@@ -3698,6 +4458,10 @@ class FusionResearchBot:
                     1 for ch in skeleton_candidates if not ch.get("material_idxs")),
                 "dropped_numbers": dropped_numbers,
                 "fallback_reason": skeleton_fallback,
+                "resource_source_count": len(getattr(self, "_gptr_resource_sources", None) or []),
+                "resource_digest_chars": len(resource_digest),
+                "resource_weighted_materials": int(
+                    getattr(self, "_gptr_resource_weighted_count", 0) or 0),
             })
         return outline
 
@@ -3755,12 +4519,39 @@ class FusionResearchBot:
 
 【原始需求】{task}"""
 
-        draft = self._agent_call("planner", [{"role": "user", "content": prompt}], max_tokens=max_tokens)
+        self.zero_draft_issues = []
+        draft = ""
+        last_finish_reason = None
+        for attempt in range(2):
+            response_meta: Dict[str, object] = {}
+            draft = self._agent_call(
+                "planner", [{"role": "user", "content": prompt}],
+                max_tokens=max_tokens, reasoning_effort="none",
+                response_meta=response_meta,
+            ) or ""
+            last_finish_reason = response_meta.get("finish_reason")
+            if str(draft).strip():
+                break
+            if attempt == 0:
+                logger.warning(
+                    f"[骨架生成] 返回空正文(finish_reason={last_finish_reason})，"
+                    "以相同参数重试一次")
+        if not str(draft).strip():
+            logger.error(
+                f"[骨架生成] 重试后仍为空(finish_reason={last_finish_reason})，"
+                "不伪造骨架内容，记录为高优先级问题")
+            self.zero_draft_issues.append({
+                "type": "骨架生成失败",
+                "severity": "high",
+                "desc": (
+                    f"骨架草稿为空(finish_reason={last_finish_reason})，"
+                    "解析将显式降级为单章结构，建议回炉重造骨架重试"),
+                "suggest": "回炉重造骨架",
+            })
 
         actual_chapters = len(re.findall(r'^###\s+', draft, re.MULTILINE))
         expected_chapters = len(chapter_budgets)
 
-        self.zero_draft_issues = []
         if actual_chapters < expected_chapters - 1:
             self.zero_draft_issues.append({
                 "type": "章节缺失",
@@ -3770,7 +4561,9 @@ class FusionResearchBot:
             })
 
         total_len = count_words(draft)
-        if total_len > skeleton_words * 1.2:
+        if total_len == 0:
+            logger.warning("[骨架完成] 全文0字，0章（空骨架，已记录问题）")
+        elif total_len > skeleton_words * 1.2:
             logger.warning(f"[骨架超预算] 全文{total_len}字，超出预算{skeleton_words}字的20%。")
         else:
             logger.info(f"[骨架完成] 全文{total_len}字，{actual_chapters}章")
@@ -3965,6 +4758,7 @@ class FusionResearchBot:
             })
 
         if not chapters:
+            logger.warning("[大纲解析] 骨架未解析到任何章节，显式降级为单章「核心发现」")
             chapters = [{"title": "核心发现", "points": ["关键数据"], "pages": 2, "tables": 0, "cases": 0, "material_idxs": [], "must_have_data": False, "chart_idea": ""}]
 
         max_pages = int(self.cfg.get("max_pages", 15))
@@ -4754,6 +5548,7 @@ class FusionResearchBot:
 
     def write_chapters(self, final_draft: str):
         logger.info("[阶段6] 基于精化草稿扩写...")
+        self._ensure_gptr_resource_sources()
         chapters = self.outline.get("chapters", [])
         # 断点恢复：已落盘的章节不再重写
         existing = self._load_reusable_chapters(chapters) if self._state_store else {}
@@ -4910,6 +5705,15 @@ class FusionResearchBot:
 
             # 补搜可能带回新的同品牌软文，进入写作前再合并一次
             tm = self._merge_promo_sources(tm)
+            # [GPTR信源评估] 稳定重排：推荐等级高的信源素材优先进入写作提示（不删除）。
+            if getattr(self, "_gptr_resource_sources", None):
+                try:
+                    tm = sorted(
+                        tm,
+                        key=lambda item: -self._resource_priority_for_meta(
+                            item.get("meta", {}) if isinstance(item, dict) else {}))
+                except Exception:
+                    pass
 
             if len(tm) == 0:
                 if self.cfg.get("enable_ai_knowledge_fallback", True):
@@ -4977,10 +5781,12 @@ class FusionResearchBot:
             target_pages = max(1, int(ch.get("pages", 2) or 2))
             target_words = target_pages * 600  # 1页≈600字，用于篇幅达成校验
             writer_tokens = max(4000, min(8000, int(target_words * 2)))
+            # [GPTR信源评估] 按章节主题匹配的信源推荐小段（非素材，不替代素材列表）。
+            resource_hint = self._build_chapter_resource_hint(ch)
             p = f"""【章节标题】【{ch['title']}】
 【素材】{len(tm)}条/{mc}字  【骨架】{smart_truncate(sk,800)}
 【本章目标】约{target_pages}页，正文不少于{target_words}字（不含标题与空白）
-【素材列表】{mt}
+【素材列表】{mt}{resource_hint}
 【铁律】基于素材写，标注编号，每个小节最多1个表格，案例四要素，严禁套话
 【自述素材】标[企业自述]的素材只用于描述友商在做什么，不得用于论证市场规模、增速或行业趋势；引用其数字须注明“企业自述”
 {dr}"""
@@ -8517,7 +9323,9 @@ class FusionResearchBot:
 3. 所有规划必须可通过公开搜索执行"""
         for attempt in range(3):
             try:
-                self.plan_text = self._agent_call("search", [{"role":"user","content":prompt}], max_tokens=5000)
+                self.plan_text = self._agent_call(
+                    "search", [{"role":"user","content":prompt}],
+                    max_tokens=5000, reasoning_effort="none")
                 if len(self.plan_text.strip()) > 150:
                     logger.info(f"[增强计划] 长度{len(self.plan_text)}字")
                     break
@@ -9212,6 +10020,16 @@ class FusionResearchBot:
                 added.append(material)
             if not added:
                 return []
+            # [GPTR信源评估] 入池前按推荐等级加权（只升不降、不删除），再入库/快照。
+            weighted = 0
+            for material in added:
+                try:
+                    weighted += self._apply_resource_weight_to_material(material)
+                except Exception:
+                    pass
+            if weighted:
+                self._gptr_resource_weighted_count = int(
+                    getattr(self, "_gptr_resource_weighted_count", 0) or 0) + weighted
             self.all_materials.extend(added)
             if getattr(self, "memory", None) is not None:
                 self.memory.add_fast(added)
@@ -9706,11 +10524,55 @@ class FusionResearchBot:
         from chapter_guard import _title_similarity
         return _title_similarity(actual, expected) >= 0.55
 
+    @staticmethod
+    def _strip_empty_markdown_tables(text: str) -> str:
+        """移除无数据行的 Markdown 空表，仅保留非表正文，不编造任何数据。"""
+        raw = str(text or "")
+        lines = raw.splitlines()
+        if not lines:
+            return raw
+        separator_re = re.compile(
+            r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$"
+        )
+
+        def _is_sep(line: str) -> bool:
+            return "|" in line and bool(separator_re.match(line))
+
+        def _is_row(line: str) -> bool:
+            return bool(line.strip()) and "|" in line and not _is_sep(line)
+
+        separators = {i for i, line in enumerate(lines) if _is_sep(line)}
+        headers = {
+            i - 1 for i in separators if i > 0 and _is_row(lines[i - 1])
+        }
+        remove = set()
+        for sep in sorted(separators):
+            if sep - 1 not in headers:
+                continue
+            found_data = False
+            j = sep + 1
+            while j < len(lines):
+                line = lines[j]
+                if not line.strip() or j in separators:
+                    break
+                if j in headers:
+                    j += 1
+                    continue
+                if not _is_row(line):
+                    break
+                found_data = True
+                break
+            if not found_data:
+                remove.update({sep - 1, sep})
+        if not remove:
+            return raw
+        return "\n".join(line for i, line in enumerate(lines) if i not in remove)
+
     def _repair_empty_chapters_for_acceptance(self, chapter_validation: Dict) -> List[str]:
-        """最终验收前对空正文/占位章节做一次修复，避免单章空稿中止整任务。
+        """最终验收前对空正文/占位/空表章节做一次修复，避免单章问题中止整任务。
 
         修复顺序：基于素材重试一次写作 → 回退已有骨架草稿对应章节 → 素材摘录兜底。
-        只使用已有草稿或素材，不新增数据或引用。
+        空表章节只做确定性移除空表或重试写作，不新增数据或引用。
         """
         issues = list((chapter_validation or {}).get("issues", []) or [])
         chapters = (self.outline or {}).get("chapters", []) or []
@@ -9719,22 +10581,44 @@ class FusionResearchBot:
         invalid = sorted(set((chapter_validation or {}).get("invalid_indices", []) or []))
         analyses = (chapter_validation or {}).get("chapters", []) or []
         slots = self._business_chapter_slots()
+        allowed_codes = {"empty_body", "placeholder", "meta_reply", "table_without_data"}
         repaired: List[str] = []
         for outline_idx in invalid:
             if outline_idx >= len(chapters):
                 continue
             item = analyses[outline_idx] if outline_idx < len(analyses) else {}
             codes = set((item or {}).get("issues", []) or [])
-            # 只接管空正文类失败；截断、引用堆积等质量问题保持原有拒绝逻辑。
-            if not codes.intersection({"empty_body", "placeholder", "meta_reply"}):
+            # 只接管空正文/空表类失败；截断、引用堆积等质量问题保持原有拒绝逻辑。
+            if not codes or not codes.issubset(allowed_codes):
                 continue
             ch = chapters[outline_idx]
             title = ch.get("title", f"第{outline_idx+1}章")
-            candidate = self._regenerate_chapter_for_acceptance(outline_idx, ch)
+            slot = slots[outline_idx] if outline_idx < len(slots) else None
+            existing = (
+                self.chapters_md[slot]
+                if slot is not None and slot < len(self.chapters_md) else ""
+            )
+            table_issue = "table_without_data" in codes
+
+            def _accept_candidate(text: str) -> str:
+                if not text:
+                    return ""
+                if table_issue:
+                    text = self._strip_empty_markdown_tables(text)
+                    analysis = analyze_chapter(
+                        text, expected_title=title, index=outline_idx)
+                    if not analysis.get("valid"):
+                        return ""
+                return text
+
+            candidate = _accept_candidate(
+                self._regenerate_chapter_for_acceptance(outline_idx, ch))
             if candidate and not self._chapter_identity_matches(candidate, title):
                 logger.warning(
                     f"[写作验收] 第{outline_idx+1}章「{title}」重写候选标题不匹配，放弃候选")
                 candidate = ""
+            if not candidate and table_issue and existing:
+                candidate = _accept_candidate(existing)
             if not candidate:
                 extractor = getattr(self, "_extract_section_from_draft", None)
                 draft_section = ""
@@ -9749,15 +10633,14 @@ class FusionResearchBot:
                     if self._chapter_identity_matches(draft_section, title):
                         if not re.search(r"^\s{0,3}#{1,3}\s+", draft_section, re.MULTILINE):
                             draft_section = f"### {title}\n\n{draft_section}"
-                        candidate = draft_section
+                        candidate = _accept_candidate(draft_section)
                     else:
                         logger.warning(
                             f"[写作验收] 第{outline_idx+1}章「{title}」草稿片段标题不匹配，改用素材摘录兜底")
             if not candidate:
-                candidate = self._compose_chapter_from_materials(ch)
+                candidate = _accept_candidate(self._compose_chapter_from_materials(ch))
             if not candidate:
                 continue
-            slot = slots[outline_idx] if outline_idx < len(slots) else None
             if slot is not None and slot < len(self.chapters_md):
                 self.chapters_md[slot] = candidate
             else:
@@ -9775,7 +10658,7 @@ class FusionResearchBot:
             self._persist_chapter(slot, candidate)
             repaired.append(f"第{outline_idx+1}章「{title}」")
             logger.warning(
-                f"[写作验收] 第{outline_idx+1}章「{title}」空正文已通过重试/已有草稿/素材兜底修复"
+                f"[写作验收] 第{outline_idx+1}章「{title}」空正文/空表已通过重试/已有草稿/素材兜底修复"
             )
         return repaired
 

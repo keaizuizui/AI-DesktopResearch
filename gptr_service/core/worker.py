@@ -65,7 +65,7 @@ RESEARCH_ENUM_PARAMS = {"reasoning_effort": ("low", "medium", "high")}
 # GPTR ReportType 合法值（gpt_researcher/utils/enum.py）
 REPORT_TYPE_VALUES = (
     "research_report", "resource_report", "outline_report", "custom_report",
-    "detailed_report", "subtopic_report", "summary_report", "deep",
+    "detailed_report", "subtopic_report", "deep",
 )
 REPORT_TYPE_ALIASES = {
     "research": "research_report",
@@ -79,9 +79,6 @@ REPORT_TYPE_ALIASES = {
     "detailed": "detailed_report",
     "详细报告": "detailed_report",
     "subtopic": "subtopic_report",
-    "summary": "summary_report",
-    "摘要报告": "summary_report",
-    "摘要": "summary_report",
     "deep_report": "deep",
     "deep_research": "deep",
     "深度报告": "deep",
@@ -466,6 +463,10 @@ class GPTRWorker:
                 artifact_report_text = ""
                 report_chars = 0
                 report_error = None
+                # [GPTR信源评估] 同会话额外生成 resource_report（共享研究上下文，仅多一次写作）。
+                resource_report_enabled = task.config.get("resource_report_enabled") is True
+                resource_report_text = ""
+                resource_report_error = None
                 min_chars = int(getattr(config.service, "min_report_chars", 200) or 200)
                 if task.config.get("write_report") is True:
                     writer = getattr(researcher, "write_report", None)
@@ -534,9 +535,84 @@ class GPTRWorker:
                         report_error = "error"
                         self.logger.warning(
                             f"[Task {task.task_id}] 当前 researcher 不支持 write_report，回退研究上下文")
+                # [GPTR信源评估] 同会话额外生成 resource_report：主类型即资源报告时复用；
+                # 否则临时切换 report_type 后写一次，不改变主报告/result 形态，失败不影响主流程。
+                if resource_report_enabled:
+                    if normalized_report_type == "resource_report":
+                        if artifact_report_text:
+                            resource_report_text = artifact_report_text
+                        elif generated_report and len(text.strip()) >= 300:
+                            resource_report_text = scrub_secret_text(text)
+                    else:
+                        writer = getattr(researcher, "write_report", None)
+                        report_generator = getattr(researcher, "report_generator", None)
+                        research_params = getattr(report_generator, "research_params", None)
+                        if callable(writer) and isinstance(research_params, dict):
+                            resource_words = task.config.get("resource_report_total_words")
+                            if (
+                                isinstance(resource_words, bool)
+                                or not isinstance(resource_words, int)
+                                or not (300 <= resource_words <= 3000)
+                            ):
+                                resource_words = 1200
+                            resource_timeout = task.config.get("resource_report_timeout_sec")
+                            if (
+                                isinstance(resource_timeout, bool)
+                                or not isinstance(resource_timeout, int)
+                                or not (1 <= resource_timeout <= 600)
+                            ):
+                                fallback_timeout = task.config.get("report_timeout_sec")
+                                resource_timeout = (
+                                    fallback_timeout
+                                    if isinstance(fallback_timeout, int)
+                                    and not isinstance(fallback_timeout, bool)
+                                    and 1 <= fallback_timeout <= 600
+                                    else 120
+                                )
+                            previous_report_type = research_params.get("report_type")
+                            researcher_cfg = getattr(researcher, "cfg", None)
+                            previous_total_words = (
+                                getattr(researcher_cfg, "total_words", None)
+                                if researcher_cfg is not None else None
+                            )
+                            try:
+                                research_params["report_type"] = "resource_report"
+                                if researcher_cfg is not None:
+                                    researcher_cfg.total_words = resource_words
+                                written = await asyncio.wait_for(
+                                    writer(), timeout=float(resource_timeout))
+                                written_text = written if isinstance(written, str) else ""
+                                scrubbed_resource = scrub_secret_text(written_text)
+                                if len(scrubbed_resource.strip()) >= 300:
+                                    resource_report_text = scrubbed_resource
+                                else:
+                                    resource_report_error = "empty"
+                                    self.logger.warning(
+                                        f"[Task {task.task_id}] resource_report 过短/为空，跳过信源评估")
+                            except asyncio.TimeoutError:
+                                resource_report_error = "timeout"
+                                self.logger.warning(
+                                    f"[Task {task.task_id}] resource_report 生成超时，跳过信源评估")
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                resource_report_error = "error"
+                                self.logger.warning(
+                                    f"[Task {task.task_id}] resource_report 生成失败，跳过信源评估",
+                                    exc_info=True)
+                            finally:
+                                research_params["report_type"] = previous_report_type
+                                if researcher_cfg is not None:
+                                    researcher_cfg.total_words = previous_total_words
+                        else:
+                            resource_report_error = "unsupported"
+                            self.logger.warning(
+                                f"[Task {task.task_id}] 当前 researcher 不支持同会话生成 resource_report")
                 if len(text.strip()) < min_chars:
                     raise RuntimeError(f"GPTR 返回空上下文（{len(text.strip())} 字符），按失败处理")
-                if task.config.get("return_artifacts") is True or report_in_artifacts:
+                if (task.config.get("return_artifacts") is True
+                        or report_in_artifacts
+                        or resource_report_enabled):
                     try:
                         visited_urls = []
                         raw_visited = getattr(researcher, "visited_urls", None)
@@ -573,6 +649,11 @@ class GPTRWorker:
                         }
                         if report_error:
                             meta["report_error"] = report_error
+                        if resource_report_enabled:
+                            meta["resource_report_generated"] = bool(resource_report_text)
+                            meta["resource_report_chars"] = len(resource_report_text)
+                            if resource_report_error:
+                                meta["resource_report_error"] = resource_report_error
                         sub_queries = getattr(researcher, "sub_queries", None)
                         if isinstance(sub_queries, (list, tuple)):
                             meta["sub_queries"] = [
@@ -585,6 +666,8 @@ class GPTRWorker:
                         }
                         if artifact_report_text:
                             artifacts["report_text"] = artifact_report_text
+                        if resource_report_text:
+                            artifacts["resource_report_text"] = resource_report_text
                         task.artifacts = artifacts
                     except Exception:
                         # 只读收集失败不得影响研究主流程。

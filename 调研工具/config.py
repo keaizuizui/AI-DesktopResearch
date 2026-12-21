@@ -523,6 +523,10 @@ DEFAULT_CONFIG = {
     "gptr_total_words": 3000,
     "gptr_skeleton_enabled": True,
     "gptr_skeleton_timeout": 1200,
+    # [GPTR信源评估] 同会话额外生成 resource_report 并注入大纲/章节/素材加权
+    "gptr_resource_report_enabled": True,
+    "gptr_resource_report_words": 1200,
+    "gptr_resource_report_timeout": 120,
     # 自定义报告提示词：仅 report_type=custom_report 时由 GPTR 服务端使用，默认空、限长 2000
     "gptr_custom_prompt": "",
     

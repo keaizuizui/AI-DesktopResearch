@@ -421,10 +421,10 @@ def test_normalize_report_type_and_tone_aliases():
     assert normalize_report_type("deep_report") == "deep"
     assert normalize_report_type("信源报告") == "resource_report"
     assert normalize_report_type("详细报告") == "detailed_report"
-    assert normalize_report_type("summary_report") == "summary_report"
-    assert normalize_report_type("摘要报告") == "summary_report"
-    assert normalize_report_type("摘要") == "summary_report"
-    assert normalize_report_type("summary") == "summary_report"
+    assert normalize_report_type("summary_report") == "research_report"
+    assert normalize_report_type("摘要报告") == "research_report"
+    assert normalize_report_type("摘要") == "research_report"
+    assert normalize_report_type("summary") == "research_report"
     assert normalize_report_type("unknown") == "research_report"
     assert normalize_report_type(None) == "research_report"
 
@@ -487,7 +487,7 @@ def test_research_task_report_format_source_defaults():
     assert data["report_source"] == "web"
 
 
-def test_summary_report_enum_and_prompt_mapping(monkeypatch):
+def test_summary_report_is_removed_from_vendored_gptr(monkeypatch):
     vendored = str(ROOT / "third_party" / "gpt_researcher")
     for name in list(sys.modules):
         if name == "gpt_researcher" or name.startswith("gpt_researcher."):
@@ -498,29 +498,18 @@ def test_summary_report_enum_and_prompt_mapping(monkeypatch):
         get_prompt_by_report_type,
         report_type_mapping,
     )
-    from gpt_researcher.utils.enum import ReportType, Tone
+    from gpt_researcher.utils.enum import ReportType
 
-    assert ReportType.SummaryReport.value == "summary_report"
-    assert report_type_mapping["summary_report"] == "generate_summary_report_prompt"
+    assert not hasattr(ReportType, "SummaryReport")
+    assert "summary_report" not in report_type_mapping
+    assert not hasattr(PromptFamily, "generate_summary_report_prompt")
+    assert callable(PromptFamily.generate_summary_prompt)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         prompt_fn = get_prompt_by_report_type("summary_report", PromptFamily)
-    assert not [
-        w for w in caught if "Invalid report type" in str(w.message)]
-    prompt = prompt_fn(
-        "研究主题",
-        "上下文素材",
-        "web",
-        report_format="markdown",
-        tone=Tone.Objective,
-        total_words=800,
-        language="chinese",
-    )
-    assert "研究主题" in prompt
-    assert "上下文素材" in prompt
-    assert callable(PromptFamily.generate_summary_prompt)
-    assert "研究主题" in PromptFamily.generate_summary_prompt("研究主题", "上下文素材")
+    assert [w for w in caught if "Invalid report type" in str(w.message)]
+    assert prompt_fn == PromptFamily.generate_report_prompt
 
 
 def _run_custom_prompt_task(monkeypatch, *, report_type, task_config, task_custom_prompt=""):
@@ -643,14 +632,14 @@ def test_api_custom_prompt_passthrough_and_limit(monkeypatch):
         json={
             "tasks": [
                 research_body(report_type="custom_report", custom_prompt="批量提示词"),
-                research_body(report_type="summary_report", custom_prompt="摘要"),
+                research_body(report_type="resource_report", custom_prompt="普通提示词"),
             ],
             "max_concurrent": 1,
         },
     )
     assert batch.status_code == 200, batch.text
     batch_tasks = [task_queue.get_task(item["task_id"]) for item in batch.json()]
-    assert [t.custom_prompt for t in batch_tasks] == ["批量提示词", "摘要"]
+    assert [t.custom_prompt for t in batch_tasks] == ["批量提示词", "普通提示词"]
 
     too_long = client.post(
         "/api/v1/research",

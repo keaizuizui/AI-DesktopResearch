@@ -16,7 +16,6 @@ class ReportType(Enum):
         CustomReport: User-defined custom report format.
         DetailedReport: In-depth detailed analysis report.
         SubtopicReport: Report focused on a specific subtopic.
-        SummaryReport: Concise summary report of the research findings.
         DeepResearch: Deep research mode with extensive analysis.
     """
     ResearchReport = "research_report"
@@ -25,7 +24,6 @@ class ReportType(Enum):
     CustomReport = "custom_report"
     DetailedReport = "detailed_report"
     SubtopicReport = "subtopic_report"
-    SummaryReport = "summary_report"
     DeepResearch = "deep"
 
 

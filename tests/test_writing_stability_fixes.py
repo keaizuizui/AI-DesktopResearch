@@ -3,6 +3,7 @@
 """写作稳定性修复：空章验收、统稿截断重试、跨章矛盾处理与正文声明口径。"""
 
 import json
+import logging
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -682,3 +683,270 @@ def test_repair_empty_chapter_uses_matching_draft_section():
 
     assert repaired
     assert "骨架草稿中的第二章事实陈述" in bot.chapters_md[1]
+
+
+# ---------------------------------------------------------------------------
+# 6) 骨架/大纲调用关闭推理预算，空骨架显式记录降级
+# ---------------------------------------------------------------------------
+
+def test_skeleton_generation_uses_reasoning_effort_none_and_retries_empty():
+    calls = []
+    skeleton = (
+        "## 调研报告\n\n"
+        "### 第一章\n\n> 概述一\n\n"
+        "### 第二章\n\n> 概述二\n"
+    )
+
+    def agent_call(role, messages, **kwargs):
+        calls.append((role, kwargs))
+        if len(calls) == 1:
+            kwargs["response_meta"]["finish_reason"] = "length"
+            return ""
+        kwargs["response_meta"]["finish_reason"] = "stop"
+        return skeleton
+
+    bot = bare_bot(cfg={"max_pages": 15}, _agent_call=agent_call)
+    outline = {"chapters": [
+        {"title": "第一章", "pages": 2, "thesis": "", "tables": 0, "cases": 0},
+        {"title": "第二章", "pages": 2, "thesis": "", "tables": 0, "cases": 0},
+    ]}
+
+    draft = bot.generate_zero_shot_draft("调研任务", outline)
+
+    assert draft == skeleton
+    assert len(calls) == 2
+    assert all(role == "planner" for role, _ in calls)
+    assert all(kwargs["reasoning_effort"] == "none" for _, kwargs in calls)
+    assert bot.zero_draft_issues == []
+
+
+def test_empty_skeleton_after_retry_records_issue_and_explicit_single_chapter_fallback(
+    caplog,
+):
+    calls = []
+
+    def agent_call(role, messages, **kwargs):
+        calls.append((role, kwargs))
+        kwargs["response_meta"]["finish_reason"] = "length"
+        return ""
+
+    bot = bare_bot(cfg={"max_pages": 15}, _agent_call=agent_call)
+    outline = {"chapters": [
+        {"title": "第一章", "pages": 2, "thesis": "", "tables": 0, "cases": 0},
+        {"title": "第二章", "pages": 2, "thesis": "", "tables": 0, "cases": 0},
+    ]}
+
+    with caplog.at_level(logging.WARNING, logger="xiaozui"):
+        draft = bot.generate_zero_shot_draft("调研任务", outline)
+        parsed = bot.parse_outline_from_draft(draft, {})
+
+    assert draft == ""
+    assert len(calls) == 2
+    assert all(role == "planner" for role, _ in calls)
+    assert all(kwargs["reasoning_effort"] == "none" for _, kwargs in calls)
+    assert any(
+        issue["type"] == "骨架生成失败" and issue["severity"] == "high"
+        for issue in bot.zero_draft_issues
+    )
+    assert [ch["title"] for ch in parsed["chapters"]] == ["核心发现"]
+    assert any(
+        "显式降级为单章" in record.getMessage() for record in caplog.records
+    )
+
+
+def test_outline_generation_search_call_uses_reasoning_effort_none():
+    calls = []
+    payload = json.dumps([
+        {"title": "市场规模", "pages": 2, "thesis": "分析规模", "cases": 0,
+         "tables": 1, "material_idxs": [1]},
+        {"title": "竞争格局", "pages": 2, "thesis": "分析竞争", "cases": 0,
+         "tables": 0, "material_idxs": [2]},
+    ], ensure_ascii=False)
+
+    def agent_call(role, messages, **kwargs):
+        calls.append((role, kwargs))
+        return payload
+
+    bot = bare_bot(
+        cfg={"max_pages": 6},
+        all_materials=[
+            SimpleNamespace(title="来源甲", content="甲内容"),
+            SimpleNamespace(title="来源乙", content="乙内容"),
+        ],
+        _agent_call=agent_call,
+    )
+
+    outline = bot.assess_materials_and_emerge_outline()
+
+    assert len(outline["chapters"]) == 2
+    assert calls and calls[0][0] == "search"
+    assert calls[0][1]["reasoning_effort"] == "none"
+
+
+# ---------------------------------------------------------------------------
+# 7) table_without_data 安全修复：移除空表或重试，不编造数据
+# ---------------------------------------------------------------------------
+
+def _table_chapter(body: str = "", table_rows: str = "") -> str:
+    table = "| 指标 | 数值 |\n|---|---|\n" + table_rows
+    return f"### 市场规模\n\n{body}\n\n{table}"
+
+
+def test_table_without_data_chapter_repair_removes_empty_table_and_keeps_body():
+    chapter = _table_chapter(body=VALID_SENTENCE * 4)
+    bot = bare_bot(
+        outline={"chapters": [{"title": "市场规模", "pages": 1, "material_idxs": []}]},
+        chapters_md=[chapter],
+        zero_draft="",
+        all_materials=[],
+        memory=None,
+        _agent_call=lambda *args, **kwargs: "",
+        _persist_chapter=lambda *args: None,
+    )
+    validation = bot._chapter_acceptance_issues()
+    assert validation["valid"] is False
+    assert "table_without_data" in validation["chapters"][0]["issues"]
+
+    repaired = bot._repair_empty_chapters_for_acceptance(validation)
+
+    assert repaired
+    assert "| 指标 | 数值 |" not in bot.chapters_md[0]
+    assert VALID_SENTENCE in bot.chapters_md[0]
+    assert bot._chapter_acceptance_issues()["valid"] is True
+
+
+def test_normal_table_with_data_is_not_treated_as_table_without_data():
+    chapter = _table_chapter(
+        body=VALID_SENTENCE * 4,
+        table_rows="| 市场规模 | 100亿元[1] |\n",
+    )
+    bot = bare_bot(
+        outline={"chapters": [{"title": "市场规模", "pages": 1, "material_idxs": []}]},
+        chapters_md=[chapter],
+        zero_draft="",
+        all_materials=[],
+        memory=None,
+        _agent_call=lambda *args, **kwargs: "",
+        _persist_chapter=lambda *args: None,
+    )
+    validation = bot._chapter_acceptance_issues()
+
+    assert validation["valid"] is True
+    assert bot._repair_empty_chapters_for_acceptance(validation) == []
+    assert "| 市场规模 | 100亿元[1] |" in bot.chapters_md[0]
+
+
+def test_table_only_chapter_falls_back_to_material_excerpts_without_fabricating():
+    material = SimpleNamespace(
+        material_id="mat_a",
+        title="来源A",
+        url="https://example.com/a",
+    )
+    bot = bare_bot(
+        outline={"chapters": [{"title": "市场规模", "pages": 1, "material_idxs": []}]},
+        chapters_md=[_table_chapter()],
+        zero_draft="",
+        all_materials=[material],
+        memory=SimpleNamespace(search=lambda *args, **kwargs: evidence_material()),
+        _agent_call=lambda *args, **kwargs: "",
+        _persist_chapter=lambda *args: None,
+    )
+    validation = bot._chapter_acceptance_issues()
+    assert "table_without_data" in validation["chapters"][0]["issues"]
+    assert "empty_body" in validation["chapters"][0]["issues"]
+
+    repaired = bot._repair_empty_chapters_for_acceptance(validation)
+
+    assert repaired
+    assert bot._chapter_acceptance_issues()["valid"] is True
+    assert "2025年市场规模为100亿元" in bot.chapters_md[0]
+    assert "| 指标 | 数值 |" not in bot.chapters_md[0]
+
+
+def test_table_without_data_repair_rejects_writer_empty_table_candidate():
+    material = SimpleNamespace(
+        material_id="mat_a",
+        title="来源A",
+        url="https://example.com/a",
+    )
+    calls = []
+
+    def agent_call(role, messages, **kwargs):
+        calls.append(role)
+        return (
+            "### 市场规模\n\n公开数据显示市场规模持续扩张。\n\n"
+            "| 指标 | 数值 |\n|---|---|\n"
+        )
+
+    bot = bare_bot(
+        outline={"chapters": [{"title": "市场规模", "pages": 1, "material_idxs": []}]},
+        chapters_md=[_table_chapter()],
+        zero_draft="",
+        all_materials=[material],
+        memory=SimpleNamespace(search=lambda *args, **kwargs: evidence_material()),
+        _agent_call=agent_call,
+        _persist_chapter=lambda *args: None,
+    )
+    validation = bot._chapter_acceptance_issues()
+
+    repaired = bot._repair_empty_chapters_for_acceptance(validation)
+
+    assert repaired
+    assert calls == ["writer"]
+    assert bot._chapter_acceptance_issues()["valid"] is True
+    assert "| 指标 | 数值 |" not in bot.chapters_md[0]
+    assert "|" not in bot.chapters_md[0]
+    assert "2025年市场规模为100亿元" in bot.chapters_md[0]
+
+
+def test_repair_rejects_table_issue_combined_with_citation_spam():
+    chapter = (
+        "### 市场规模\n\n"
+        + VALID_SENTENCE * 4
+        + "[1]" * 8
+        + "\n\n| 指标 | 数值 |\n|---|---|\n"
+    )
+    bot = bare_bot(
+        outline={"chapters": [{"title": "市场规模", "pages": 1, "material_idxs": []}]},
+        chapters_md=[chapter],
+        zero_draft="",
+        all_materials=[],
+        memory=None,
+        _agent_call=lambda *args, **kwargs: "",
+        _persist_chapter=lambda *args: None,
+    )
+    validation = bot._chapter_acceptance_issues()
+    assert "citation_spam" in validation["chapters"][0]["issues"]
+    assert "table_without_data" in validation["chapters"][0]["issues"]
+
+    assert bot._repair_empty_chapters_for_acceptance(validation) == []
+    assert bot._chapter_acceptance_issues()["valid"] is False
+
+
+def test_step_write_and_polish_continues_after_table_without_data_repair():
+    chapter = _table_chapter(body=VALID_SENTENCE * 4)
+    bot = bare_bot(
+        outline={"chapters": [{"title": "市场规模", "pages": 1, "material_idxs": []}]},
+        chapters_md=[chapter],
+        zero_draft="",
+        final_draft="",
+        all_materials=[],
+        memory=None,
+        _agent_call=lambda *args, **kwargs: "",
+        _persist_chapter=lambda *args: None,
+    )
+    bot.write_chapters = lambda draft: None
+    bot._denoise_chapters_parallel = lambda chapters, titles: list(chapters)
+    bot.final_gap_check = lambda: []
+    bot._structure_review = lambda: None
+    bot._ensure_chapter_integrity = lambda: None
+    bot._synthesize_patterns = lambda: ""
+    bot._generate_reference_list = lambda: ""
+    bot._extract_report_claims = lambda: None
+    bot._persist_chapters = lambda: None
+
+    bot._step_write_and_polish()
+
+    assert bot._chapter_validation["valid"] is True
+    assert "| 指标 | 数值 |" not in bot.chapters_md[0]
+    assert VALID_SENTENCE in bot.chapters_md[0]

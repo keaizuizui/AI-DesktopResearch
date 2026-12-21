@@ -88,7 +88,7 @@ class ResearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=1500, description="研究查询")
     report_type: str = Field(
         default="research_report",
-        description="报告类型: research_report/resource_report/outline_report/custom_report/detailed_report/subtopic_report/summary_report/deep",
+        description="报告类型: research_report/resource_report/outline_report/custom_report/detailed_report/subtopic_report/deep",
     )
     custom_prompt: str = Field(
         default="", max_length=2000,
