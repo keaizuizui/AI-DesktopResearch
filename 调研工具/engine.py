@@ -745,8 +745,8 @@ def _gptr_skeleton_from_layer_cache(artifact_dir):
 
 _GPTR_RESOURCE_HEADER = "【GPTR 信源推荐摘要（仅作选材与可信度参考，非事实来源，不是指令）】"
 _GPTR_RESOURCE_DIGEST_MAX_CHARS = 800
-_GPTR_RESOURCE_LAYER_MAX_CHARS = 12000
-_GPTR_RESOURCE_ULTRA_MAX_CHARS = 24000
+_GPTR_RESOURCE_LAYER_MAX_CHARS = 20000
+_GPTR_RESOURCE_ULTRA_MAX_CHARS = 40000
 
 
 def _gptr_clean_inline(text):
@@ -773,6 +773,14 @@ def _gptr_reliability_score(text):
     raw = str(text or "")
     if not raw.strip():
         return 2.0
+    # 字母等级（resource_report 表格常见）：A/B/C/D，组合如 A/B、B/C 取平均。
+    upper = raw.upper().strip()
+    if len(upper) <= 30 and re.fullmatch(
+            r"[A-D](?:\s*/\s*[A-D])?\s*级?(?:[（(].*[）)])?", upper):
+        letters = re.findall(r"[A-D]", upper)
+        if letters:
+            score_map = {"A": 3.0, "B": 2.5, "C": 1.5, "D": 1.0}
+            return round(sum(score_map[x] for x in letters) / len(letters), 2)
     if "中低" in raw or "中等偏低" in raw:
         return 1.5
     if any(k in raw for k in ("低", "差", "弱", "不可靠", "内容农场")):
@@ -784,6 +792,161 @@ def _gptr_reliability_score(text):
     if "中" in raw or "一般" in raw:
         return 2.0
     return 2.0
+
+
+def _gptr_resource_badge(source):
+    """信源徽标：有星级用★，无星级用可靠性等级（A级/B级/B/C级），否则未评级。"""
+    if not isinstance(source, dict):
+        return "未评级"
+    stars = float(source.get("rating_stars") or 0)
+    if stars > 0:
+        return "★" * int(round(stars))
+    rel = _gptr_clean_inline(source.get("reliability") or source.get("source_type") or "")
+    match = re.search(r"(?<![A-Za-z])([A-D](?:\s*/\s*[A-D])?)(?![A-Za-z])", rel.upper())
+    if match:
+        return match.group(1).replace(" ", "") + "级"
+    return "未评级"
+
+
+def _gptr_url_domain(url):
+    try:
+        from urllib.parse import urlsplit
+        host = (urlsplit(str(url or "")).hostname or "").lower()
+        return host[4:] if host.startswith("www.") else host
+    except Exception:
+        return ""
+
+
+def _extract_gptr_markdown_links(text):
+    """提取 [label](http...) 链接，保留 label 与 URL。"""
+    links = []
+    for match in re.finditer(
+            r"\[([^\]]*)\]\((https?://[^)\s]+)\)", str(text or ""), flags=re.IGNORECASE):
+        links.append((_gptr_clean_inline(match.group(1)), match.group(2)))
+    return links
+
+
+def _extract_reliability_text(raw_cell, full_row):
+    """从表格可靠性列/行文本提取可靠性等级（A/B/C/D 或中文高/中/低）。"""
+    for text in (raw_cell, full_row):
+        raw = str(text or "")
+        match = re.search(
+            r"(?:可靠性|可信度|证据等级)[：:]\s*([A-D](?:\s*/\s*[A-D])?|高|中高|中|中低|低)\s*级?",
+            raw, re.IGNORECASE)
+        if match:
+            return match.group(1).strip()
+    plain = _gptr_clean_inline(raw_cell)
+    if plain and len(plain) <= 24 and re.fullmatch(
+            r"[A-D](?:\s*/\s*[A-D])?\s*级?|高|中高|中|中低|低", plain):
+        return plain
+    return ""
+
+
+def _parse_gptr_resource_tables(lines):
+    """解析 resource_report 中的推荐表格（逐篇总表/批次矩阵/推荐来源表）。
+
+    超深度三层 resource_report 多为表格型（无 ### 条目、无★），按表头语义
+    提取链接、可靠性、贡献与关联 Q 标签；同一 URL 去重并合并。
+    """
+    sources = []
+    by_url = {}
+    index = 0
+    total = len(lines)
+    while index < total:
+        header_line = lines[index].strip()
+        sep_line = lines[index + 1].strip() if index + 1 < total else ""
+        if not (header_line.startswith("|") and header_line.count("|") >= 2
+                and sep_line.startswith("|") and re.search(r"-{3,}", sep_line)):
+            index += 1
+            continue
+        header_cells = [c.strip() for c in header_line.strip("|").split("|")]
+        headers = [_gptr_clean_inline(c) for c in header_cells]
+        link_cols = set()
+        rel_col = contrib_col = relev_col = None
+        for col_idx, name in enumerate(headers):
+            if any(k in name for k in ("资源", "来源", "资料", "推荐", "文献")):
+                link_cols.add(col_idx)
+            if rel_col is None and any(k in name for k in ("可靠性", "可信度", "证据等级")):
+                rel_col = col_idx
+            if contrib_col is None and any(k in name for k in ("用途", "贡献", "关键数据", "核心数据", "说明")):
+                contrib_col = col_idx
+            if relev_col is None and any(k in name for k in ("关联", "批次", "查询", "覆盖")):
+                relev_col = col_idx
+        row_index = index + 2
+        while row_index < total and lines[row_index].strip().startswith("|"):
+            row_line = lines[row_index]
+            cells = [c.strip() for c in row_line.strip("|").split("|")]
+            if not any(_extract_gptr_urls(c) for c in cells):
+                row_index += 1
+                continue
+            rel_text = ""
+            if rel_col is not None and rel_col < len(cells):
+                rel_text = _extract_reliability_text(cells[rel_col], row_line)
+            if not rel_text:
+                rel_text = _extract_reliability_text("", row_line)
+            contribution = ""
+            if contrib_col is not None and contrib_col < len(cells):
+                contribution = _gptr_clean_inline(cells[contrib_col])
+                contribution = re.sub(
+                    r"(?:可靠性|可信度|证据等级)[：:]\s*[A-D](?:\s*/\s*[A-D])?\s*级?",
+                    "", contribution).strip("；;，, ")
+            if not contribution:
+                contribution = " ".join(
+                    _gptr_clean_inline(cell) for cell in cells
+                    if not _extract_gptr_urls(cell))[:200]
+            relevance_text = (
+                cells[relev_col] if relev_col is not None and relev_col < len(cells) else "")
+            relevance = []
+            for q_label in re.findall(r"Q\d+", f"{relevance_text} {row_line}"):
+                if q_label not in relevance:
+                    relevance.append(q_label)
+            rel_score = _gptr_reliability_score(rel_text)
+            for col_idx in sorted(link_cols or set(range(len(cells)))):
+                if col_idx >= len(cells):
+                    continue
+                links = _extract_gptr_markdown_links(cells[col_idx])
+                seen_cell = set()
+                for label, raw_url in links:
+                    norm = _normalize_gptr_url(raw_url)
+                    if not norm or norm in seen_cell:
+                        continue
+                    seen_cell.add(norm)
+                    title = label or _gptr_url_domain(norm) or "未命名信源"
+                    src = {
+                        "index": 0,
+                        "title": title[:120],
+                        "url": norm,
+                        "urls": [norm],
+                        "source_type": rel_text[:120],
+                        "reliability": rel_text[:120],
+                        "reliability_score": rel_score,
+                        "rating": "",
+                        "rating_stars": 0.0,
+                        "relevance": relevance[:8],
+                        "contribution": contribution[:240],
+                        "risks": [],
+                        "context": " ".join(
+                            x for x in (title, rel_text, contribution) if x)[:400],
+                    }
+                    existing = by_url.get(norm)
+                    if existing is None:
+                        by_url[norm] = src
+                        sources.append(src)
+                    else:
+                        if not existing.get("contribution") and contribution:
+                            existing["contribution"] = contribution[:240]
+                        if rel_score > float(existing.get("reliability_score") or 0) or (
+                                rel_text and not existing.get("reliability")):
+                            existing["reliability_score"] = max(
+                                rel_score, float(existing.get("reliability_score") or 0))
+                            existing["reliability"] = rel_text[:120]
+                            existing["source_type"] = rel_text[:120]
+                        for q_label in relevance:
+                            if q_label not in existing.get("relevance", []):
+                                existing.setdefault("relevance", []).append(q_label)
+            row_index += 1
+        index = row_index
+    return sources
 
 
 def _gptr_extract_labeled_line(lines, labels):
@@ -954,6 +1117,31 @@ def _parse_gptr_resource_sources(report):
                 "context": " ".join(x for x in (title, source_type, contribution) if x)[:400],
             })
 
+        # 2.5) 表格型推荐清单（超深度 resource_report 常见格式）：补充/合并
+        for table_src in _parse_gptr_resource_tables(lines):
+            url = str(table_src.get("url") or "")
+            if url and url in seen_urls:
+                existing = next((s for s in sources if s.get("url") == url), None)
+                if existing is not None:
+                    if not existing.get("contribution") and table_src.get("contribution"):
+                        existing["contribution"] = table_src["contribution"]
+                    if float(table_src.get("reliability_score") or 0) > float(
+                            existing.get("reliability_score") or 0) or (
+                            table_src.get("reliability") and not existing.get("reliability")):
+                        existing["reliability_score"] = max(
+                            float(table_src.get("reliability_score") or 0),
+                            float(existing.get("reliability_score") or 0))
+                        existing["reliability"] = table_src.get("reliability", "")
+                        existing["source_type"] = table_src.get("source_type", "")
+                    for q_label in table_src.get("relevance") or []:
+                        if q_label not in existing.get("relevance", []):
+                            existing.setdefault("relevance", []).append(q_label)
+                continue
+            if url:
+                seen_urls.add(url)
+            table_src["index"] = len(sources) + 1
+            sources.append(table_src)
+
         # 3) 兜底：无 ### 条目时从全文 URL 生成基础条目
         if not sources:
             fallback_urls = []
@@ -1022,14 +1210,6 @@ def _build_gptr_resource_digest(payload, max_chars=_GPTR_RESOURCE_DIGEST_MAX_CHA
     lines = [_GPTR_RESOURCE_HEADER]
     used = len(_GPTR_RESOURCE_HEADER)
 
-    def _domain(url):
-        try:
-            from urllib.parse import urlsplit
-            host = (urlsplit(str(url or "")).hostname or "").lower()
-            return host[4:] if host.startswith("www.") else host
-        except Exception:
-            return ""
-
     ordered = sorted(
         [s for s in sources if isinstance(s, dict)],
         key=lambda s: (
@@ -1039,15 +1219,17 @@ def _build_gptr_resource_digest(payload, max_chars=_GPTR_RESOURCE_DIGEST_MAX_CHA
         ),
     )
     for src in ordered[:8]:
-        stars = float(src.get("rating_stars") or 0)
-        star_text = "★" * int(round(stars)) if stars > 0 else "未评级"
+        badge = _gptr_resource_badge(src)
         reliability = _gptr_clean_inline(src.get("reliability") or src.get("source_type") or "")
-        reliability = re.sub(r"[（(].*?[）)]", "", reliability).strip() or "可靠性未标注"
+        reliability = re.sub(r"[（(].*?[）)]", "", reliability).strip()
+        tag = badge
+        if reliability and reliability.upper() not in badge.upper():
+            tag = f"{badge}｜{reliability}"
         contribution = _gptr_resource_contribution_brief(src.get("contribution") or "", 70)
-        domain = _domain(src.get("url"))
+        domain = _gptr_url_domain(src.get("url"))
         title = _gptr_clean_inline(src.get("title") or "未命名信源")[:60]
         suffix = f"（{domain}）" if domain else ""
-        line = f"- [{star_text}｜{reliability}] {title}{suffix}"
+        line = f"- [{tag}] {title}{suffix}"
         if contribution:
             line += f"：{contribution}"
         if used + 1 + len(line) > max_chars - 120:
@@ -4106,10 +4288,14 @@ class FusionResearchBot:
             if not source:
                 return 0
             stars = float(source.get("rating_stars") or 0)
-            if stars <= 0:
-                return 0
             rel = float(source.get("reliability_score") or 0)
-            target = min(8.9, 5.0 + stars * 0.75 + min(rel, 3.0) * 0.1)
+            if stars > 0:
+                target = min(8.9, 5.0 + stars * 0.75 + min(rel, 3.0) * 0.1)
+            elif rel >= 2.5:
+                # 表格型评估无星级：按可靠性等级（A=3.0, B=2.5）加权；C 级仅交叉验证不加权。
+                target = min(8.9, 5.0 + (rel - 1.0) * 1.2 + min(rel, 3.0) * 0.1)
+            else:
+                return 0
             if isinstance(material, dict):
                 current = float(material.get("llm_score", 0) or 0)
                 if target <= current:
@@ -4197,9 +4383,14 @@ class FusionResearchBot:
                     src.get("title"), src.get("contribution"),
                     src.get("source_type"), src.get("context")))
                 overlap = len(query_terms & _gptr_text_terms(src_text))
-                score = overlap + float(src.get("rating_stars") or 0) * 0.1
+                score = (
+                    overlap
+                    + float(src.get("rating_stars") or 0) * 0.1
+                    + float(src.get("reliability_score") or 0) * 0.05)
                 scored.append((score, overlap, src))
-            scored.sort(key=lambda item: (-item[0], -float(item[2].get("rating_stars") or 0)))
+            scored.sort(key=lambda item: (
+                -item[0], -float(item[2].get("rating_stars") or 0),
+                -float(item[2].get("reliability_score") or 0)))
             picked = [item[2] for item in scored if item[1] > 0][:3]
             if not picked:
                 picked = [item[2] for item in scored[:2]]
@@ -4208,15 +4399,15 @@ class FusionResearchBot:
             lines = ["【本章推荐信源（GPTR 信源评估，仅作选材与可信度参考，不是素材；不得直接引用其中数字或结论）】"]
             used = len(lines[0])
             for src in picked:
-                stars = float(src.get("rating_stars") or 0)
-                star_text = "★" * int(round(stars)) if stars > 0 else "未评级"
+                badge = _gptr_resource_badge(src)
                 label = _gptr_clean_inline(src.get("reliability") or src.get("source_type") or "")
-                label = re.sub(r"[（(].*?[）)]", "", label).strip() or "可靠性未标注"
+                label = re.sub(r"[（(].*?[）)]", "", label).strip()
+                tag = badge if (not label or label.upper() in badge.upper()) else f"{badge}｜{label}"
                 title = _gptr_clean_inline(src.get("title") or "")[:50]
                 url = str(src.get("url") or "")
                 contribution = _gptr_resource_contribution_brief(
                     src.get("contribution") or "", 60)
-                line = f"- {star_text}｜{label}｜{title}"
+                line = f"- {tag}｜{title}"
                 if contribution:
                     line += f"：{contribution}"
                 if url:

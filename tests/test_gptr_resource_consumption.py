@@ -146,6 +146,78 @@ def test_parse_resource_report_extracts_structured_sources():
     assert payload["report_chars"] == len(_RESOURCE_REPORT)
 
 
+_TABLE_REPORT = """# 固态电池中观子研究书目推荐报告
+
+## 2. 核心书目与资源推荐总表
+
+| 编号 | 推荐资源 | 关联批次/查询 | 可靠性 | 核心用途与关键数据 |
+|---|---|---|---|---|
+| R01 | [国家标准全文公开系统：GB/T 48093.1-2026](https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=0DDCACACCCCB7818FBB76F0C42E022D3#1) | pb_4336fc45d5-Q3 | A | 标准号、名称、发布/实施状态 |
+| R02 | [SMM：固态电池国标7月发布信息](https://news.smm.cn/live/detail/103767244#1) | pb_4336fc45d5-Q3 | B | 征求意见期、验证测试、0.5%失重率 |
+| R03 | [三个皮匠：固态电池最新资讯](https://www.sgpjbg.com.cn/searchtag/27628442.html#1) | pb_4336fc45d5-Q1 | C/B | 半固态31.7GWh/4.1% |
+
+## 3. 批次推荐来源
+
+| 查询要素 | 推荐来源 | 证据贡献与可靠性 |
+|---|---|---|
+| 2025 中国固态电池出货量 | [中国能源网](https://www.china5e.com/m/news/news-1212002-1.html#1)、[共研网](https://www.gonyn.com/news/1932832.html#1) | 出货/装车数据；可靠性：A/B |
+"""
+
+
+def test_parse_resource_report_tables_superdepth_format():
+    payload = desktop_engine._parse_gptr_resource_sources(_TABLE_REPORT)
+    sources = payload["sources"]
+    by_title = {s["title"]: s for s in sources}
+    assert len(sources) == 5
+    std = by_title["国家标准全文公开系统：GB/T 48093.1-2026"]
+    assert std["url"].startswith("https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=")
+    assert "#1" not in std["url"]
+    assert std["reliability_score"] == 3.0
+    assert "A" in std["reliability"]
+    assert "Q3" in std["relevance"]
+    assert "标准号" in std["contribution"]
+    smm = by_title["SMM：固态电池国标7月发布信息"]
+    assert smm["reliability_score"] == 2.5
+    c_b = by_title["三个皮匠：固态电池最新资讯"]
+    assert c_b["reliability_score"] == 2.0
+    micro = by_title["中国能源网"]
+    assert micro["reliability_score"] == 2.75
+    assert "出货/装车数据" in micro["contribution"]
+    assert by_title["共研网"]["reliability_score"] == 2.75
+    digest = desktop_engine._build_gptr_resource_digest(payload)
+    assert "[A级]" in digest
+    assert "国家标准全文公开系统" in digest
+    assert len(digest) <= desktop_engine._GPTR_RESOURCE_DIGEST_MAX_CHARS
+
+
+def test_table_resource_sources_weight_by_reliability_only():
+    bot = _bare_bot(
+        cfg={"output_dir": ""},
+        all_materials=[],
+        memory=None,
+        _save_materials=lambda: None,
+    )
+    payload = desktop_engine._parse_gptr_resource_sources(_TABLE_REPORT)
+    bot._gptr_resource_sources = payload["sources"]
+    bot._gptr_resource_payload = payload
+    bot._gptr_resource_weighted_count = 0
+    strong = SearchResult(
+        title="国家标准全文公开系统",
+        url="https://openstd.samr.gov.cn/bzgk/std/newGbInfo?hcno=0DDCACACCCCB7818FBB76F0C42E022D3",
+        content="标准内容", llm_score=4.0)
+    weak = SearchResult(
+        title="三个皮匠：固态电池最新资讯",
+        url="https://www.sgpjbg.com.cn/searchtag/27628442.html",
+        content="聚合内容", llm_score=4.0)
+    bot.all_materials = [strong, weak]
+    weighted = bot._apply_resource_weights_to_all_materials()
+    assert weighted == 1
+    assert strong.llm_score > 7.5
+    assert strong.tier == "A"
+    # C/B 级仅作交叉验证：不加权、不降权。
+    assert weak.llm_score == 4.0
+
+
 def test_parse_resource_report_empty_or_garbage_returns_empty():
     assert desktop_engine._parse_gptr_resource_sources("")["sources"] == []
     assert desktop_engine._parse_gptr_resource_sources("纯文本没有 URL 也没有标题")["sources"] == []
