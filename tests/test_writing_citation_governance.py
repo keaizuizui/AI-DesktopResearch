@@ -99,6 +99,59 @@ def test_resource_hint_drops_contribution_text(tmp_path):
     assert "份额集中度" not in hint
 
 
+def test_attribution_prefix_citation_binds_following_figures():
+    from shared.claim_ledger import ClaimLedger, extract_claims_from_llm
+    m = SearchResult(
+        title="成本测算", url="https://x",
+        content="全固态电池电芯成本1.6至2.2元/Wh；70kWh电池包换用全固态电池多花8万元以上。")
+    claims = extract_claims_from_llm(
+        "据[1]测算，一辆搭载70kWh电池包的家用电动车，如果换成全固态电池，"
+        "仅电池部分的成本就要多花8万元以上。",
+        writer="test.attribution", ledger=ClaimLedger(), materials=[m], max_claims=20)
+    claim = next(c for c in claims if c.value == "8万元")
+    assert claim.status.value == "supported"
+    assert claim.meta["citation_indices"] == [1]
+
+
+def test_backfill_inherits_previous_chapter_unique_number():
+    m1 = SearchResult(
+        title="蓝皮书", url="https://a",
+        content="全固态电池成本约2.8元/Wh，液态电池约1.1元/Wh。")
+    m2 = SearchResult(title="良率", url="https://b", content="行业平均良率约85%。")
+    bot = _bare_bot(
+        all_materials=[m1, m2], _chapter_ref_material_limit=2, _cited_value_refs={})
+    bot._merge_chapter_citation_refs("全固态电池成本约2.8元/Wh，液态电池约1.1元/Wh[1]。")
+    tm = [{"meta": {"material_id": m2.material_id, "title": m2.title, "content": m2.content}}]
+    out = bot._backfill_chapter_citations(
+        "从材料价格下降到电芯单价从2.8元/Wh，向1.1元/Wh靠拢。", tm)
+    assert "2.8元/Wh[1]，" in out
+    assert "向1.1元/Wh靠拢[1]。" in out
+
+
+def test_resource_link_block_strips_number_prefix_and_extracts_reliability():
+    text = """# 报告
+### 批次1（pb_abc）宏观层
+**1. 三个皮匠报告《固态电池行业》专题页**
+[url website](https://www.sgpjbg.com/searchtag/27235274.html#1)
+
+这是核心一手汇编源，覆盖装车量等数据。**可靠性**：中等偏上。预测性数据需标注。
+
+**2. 共研网《2026年中国固态电池市场》**
+[url website](https://gonyn.com/news/1964096.html#1)
+
+提供产能口径辨析。**可靠性**：高。行业正规期刊。
+"""
+    payload = desktop_engine._parse_gptr_resource_sources(text)
+    sources = payload["sources"]
+    assert len(sources) == 2
+    assert sources[0]["title"] == "三个皮匠报告《固态电池行业》专题页"
+    assert sources[0]["reliability"] == "中高"
+    assert sources[0]["reliability_score"] == 2.5
+    assert desktop_engine._gptr_resource_badge(sources[0]) == "中高"
+    assert sources[1]["title"] == "共研网《2026年中国固态电池市场》"
+    assert sources[1]["reliability"] == "高"
+
+
 def test_writer_chapter_prompt_contains_citation_governance_rules():
     material = SearchResult(
         title="华泰证券《无糖茶》", url="https://example.com/a",

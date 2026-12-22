@@ -1078,6 +1078,22 @@ def _citation_indices_for_claim(
                         m.group(1) if m.group(1).startswith("mat_") else int(m.group(1))
                         for m in nearest
                     ]
+        if only_one_group and matches[-1].end() <= anchor_start:
+            # 句首归因（如“据[1]测算，……多花8万元以上”）：整句只有一组引用，
+            # 且引用前为归因句式、引用后紧跟归因动词时，归属整句事实。
+            before_plain = _CITATION_RE.sub("", text[:first_match.start()]).strip(
+                " \t，,；;。！？!?\n")
+            after_plain = _CITATION_RE.sub(
+                "", text[first_match.end():clause_start]).strip()
+            if _ATTRIBUTION_CLAUSE_RE.fullmatch(before_plain) and (
+                    not after_plain or re.match(
+                        r"^[，,：:\s]*(?:测算|估算|预测|预计|统计|显示|披露|数据|报告|"
+                        r"分析|指出|认为|表明)",
+                        after_plain)):
+                return [
+                    m.group(1) if m.group(1).startswith("mat_") else int(m.group(1))
+                    for m in matches
+                ]
         return []
 
     groups = []

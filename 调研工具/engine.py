@@ -832,13 +832,16 @@ def _extract_gptr_markdown_links(text):
 
 def _extract_reliability_text(raw_cell, full_row):
     """从表格可靠性列/行文本提取可靠性等级（A/B/C/D 或中文高/中/低）。"""
+    level_map = {"中等偏上": "中高", "中等偏低": "中低", "中等": "中"}
     for text in (raw_cell, full_row):
         raw = str(text or "")
         match = re.search(
-            r"(?:可靠性|可信度|证据等级)[：:]\s*([A-D](?:\s*/\s*[A-D])?|高|中高|中|中低|低)\s*级?",
+            r"(?:可靠性|可信度|证据等级)\*{0,2}\s*[：:]\s*\*{0,2}\s*"
+            r"(中高|中低|中等偏上|中等偏低|中等|高|中|低|[A-D](?:\s*/\s*[A-D])?)\s*级?",
             raw, re.IGNORECASE)
         if match:
-            return match.group(1).strip()
+            level = match.group(1).strip()
+            return level_map.get(level, level)
     plain = _gptr_clean_inline(raw_cell)
     if plain and len(plain) <= 30:
         if re.fullmatch(r"[A-D](?:\s*/\s*[A-D])?\s*级?|高|中高|中|中低|低", plain):
@@ -990,7 +993,9 @@ def _parse_gptr_resource_link_block(body_lines):
         heading_match = re.match(r"^\*\*(.+?)\*\*", stripped)
         links = _extract_gptr_markdown_links(line)
         if heading_match and not links:
-            current_heading = _gptr_clean_inline(heading_match.group(1))[:120]
+            current_heading = re.sub(
+                r"^\d+[\.、]\s*", "",
+                _gptr_clean_inline(heading_match.group(1)))[:120]
             pending = []
             continue
         if not links:
@@ -998,18 +1003,33 @@ def _parse_gptr_resource_link_block(body_lines):
                 pending.append(plain)
             continue
         line_heading = _gptr_clean_inline(heading_match.group(1)) if heading_match else ""
+        line_heading = re.sub(r"^\d+[\.、]\s*", "", line_heading).strip()
         note = pending[0][:200] if pending else ""
         if not note:
             rest = _gptr_clean_inline(re.sub(r"\[[^\]]*\]\([^)]*\)", "", line)).strip(
                 " —-｜|：:")
             note = rest[:200]
+        note_lines = []
+        for nxt in body_lines[idx + 1:]:
+            nxt_stripped = nxt.strip()
+            if not nxt_stripped:
+                continue
+            if re.match(r"^\*\*\s*\d+[\.、]", nxt_stripped) or (
+                    re.fullmatch(r"\*\*[^*]+\*\*", nxt_stripped)
+                    and not nxt_stripped.startswith(("**可靠性**", "**可信度**"))) \
+                    or _extract_gptr_markdown_links(nxt):
+                break
+            note_lines.append(nxt)
+            if len(note_lines) >= 8:
+                break
         if not note:
-            for nxt in body_lines[idx + 1:idx + 4]:
+            for nxt in note_lines:
                 nxt_plain = _gptr_clean_inline(nxt)
-                if nxt_plain and not _extract_gptr_markdown_links(nxt):
+                if nxt_plain:
                     note = nxt_plain[:200]
                     break
-        rel_text = _extract_reliability_text(line, line)
+        rel_text = _extract_reliability_text(
+            line, "\n".join([line] + note_lines))
         for label, raw_url in links:
             norm = _normalize_gptr_url(raw_url)
             if not norm:
@@ -6074,6 +6094,18 @@ class FusionResearchBot:
             return None
         return idx
 
+    def _merge_chapter_citation_refs(self, text: str) -> None:
+        """把本章已引用数字的映射累积到全报告，供后续章节复述继承（唯一编号才继承）。"""
+        limit = int(getattr(self, "_chapter_ref_material_limit", 0) or 0)
+        ref_tokens = self._chapter_ref_tokens(limit)
+        refs = self._build_chapter_citation_refs(text, ref_tokens, limit)
+        store = getattr(self, "_cited_value_refs", None)
+        if not isinstance(store, dict):
+            store = {}
+        for key, values in refs.items():
+            store.setdefault(key, set()).update(values)
+        self._cited_value_refs = store
+
     def _backfill_chapter_citations(self, text: str, tm: list) -> str:
         """对本章含数字但漏标引用的分句/单元格做确定性补引（不伪造数据）。
 
@@ -6113,8 +6145,22 @@ class FusionResearchBot:
             return text
         ref_tokens = self._chapter_ref_tokens(limit)
         chapter_refs = self._build_chapter_citation_refs(text, ref_tokens, limit)
+        global_refs = getattr(self, "_cited_value_refs", None)
+        if not isinstance(global_refs, dict):
+            global_refs = {}
         skip_clause_re = re.compile(
-            r"(?:按上述|按前述|据此|据此测算|据此推算|按此推算|按此测算|假设|若按|推算|测算)")
+            r"(?:按上述|按前述|据此测算|据此推算|按此推算|按此测算|假设|若按|"
+            r"按.{0,12}(?:推算|测算))")
+
+        def _inherited_for(tokens):
+            inherited = self._refs_from_inherited_tokens(tokens, chapter_refs, limit)
+            if inherited:
+                return inherited
+            # 本章有记录但引用编号冲突时不回退全局，避免借用他章引用。
+            if chapter_refs and all(
+                    self._citation_token_key(tok) in chapter_refs for tok in tokens):
+                return None
+            return self._refs_from_inherited_tokens(tokens, global_refs, limit)
 
         def _resolve(clause: str):
             match_text = re.sub(r"(?:19|20)\d{2}\s*年?", " ", clause)
@@ -6125,7 +6171,7 @@ class FusionResearchBot:
             ]
             if not tokens:
                 return None
-            inherited = self._refs_from_inherited_tokens(tokens, chapter_refs, limit)
+            inherited = _inherited_for(tokens)
             if inherited:
                 return inherited
             matched = []
@@ -6203,6 +6249,7 @@ class FusionResearchBot:
         # 断点恢复：已落盘的章节不再重写
         existing = self._load_reusable_chapters(chapters) if self._state_store else {}
         self._chapter_tm_map = {}
+        self._cited_value_refs = {}
 
         def _w1(idx, ch):
             if idx in existing:
@@ -6579,6 +6626,7 @@ class FusionResearchBot:
             with chapter_call_index(i + 1):
                 _, d = _w1(i, ch)
             self.chapters_md.append(d)
+            self._merge_chapter_citation_refs(d)
 
         if not self.chapters_md or not any(c.strip() for c in self.chapters_md):
             raise RuntimeError("章节写作未产出任何内容")
