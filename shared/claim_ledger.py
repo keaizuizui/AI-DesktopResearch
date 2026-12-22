@@ -538,6 +538,7 @@ _NUM_TOKEN_RE = re.compile(
     r'(\d+(?:\.\d+)?)\s*'
     r'(万亿|千亿|百亿|亿|万|千)?\s*'
     r'(%|％|个百分点|人民币|美元|港元|港币|欧元|日元|英镑|元|'
+    r'吉瓦时|GWh|MWh|kWh|Wh|吨|'
     r'家门店|家|人|名|位|台|门店|个月|店|个|所|例|项|倍|小时|天|岁|年|月|日|'
     r'件|套|辆|块)?'
 )
@@ -562,6 +563,9 @@ _QUANTITY_SIGNATURES = {
     "例": "例", "项": "项", "倍": "倍", "小时": "小时",
     "位": "位", "天": "天", "个月": "月", "岁": "岁", "件": "件",
     "套": "套", "辆": "辆",
+    # 报告常见实物/能量单位（跨章修正校验与数值核验共用）
+    "吨": "吨", "吉瓦时": "吉瓦时", "GWh": "吉瓦时",
+    "MWh": "兆瓦时", "kWh": "千瓦时", "Wh": "瓦时",
 }
 _TIME_SIGNATURES = {"年": "年", "月": "月", "日": "日"}
 
@@ -708,8 +712,13 @@ def _numbers_match(claim_value: str, material_text: str) -> bool:
 _CURRENCY_UNIT_RE = "|".join(
     sorted(_CURRENCY_SIGNATURES, key=len, reverse=True)
 )
+# 新增实物/能量单位仅用于数值 token 识别（跨章修正校验、素材核验），
+# 不进入通用 claim 提取模式，避免改变质量门禁的声明口径。
+_EXTRA_REPORT_UNITS = {"吨", "吉瓦时", "GWh", "MWh", "kWh", "Wh"}
 _QUANTITY_UNIT_RE = "|".join(
-    sorted(_QUANTITY_SIGNATURES, key=len, reverse=True)
+    sorted(
+        (unit for unit in _QUANTITY_SIGNATURES if unit not in _EXTRA_REPORT_UNITS),
+        key=len, reverse=True)
 )
 _COVERED_METRIC_UNIT_RE = "|".join(
     f"(?:{unit})" for unit in (
@@ -884,6 +893,20 @@ def _strip_parenthetical_notes(text: str) -> str:
         r"[（(][^（）()。！？；;\d\[\]]{0,80}[）)]", "", text or "")
 
 
+def _is_source_label_residual(residual: str) -> bool:
+    """表格“来源标注列”的残余文本判定：空/显式来源标签/短机构名，不含事实谓词。"""
+    value = (residual or "").strip()
+    if not value:
+        return True
+    if len(value) > 10 or re.search(r"\d", value):
+        return False
+    if re.match(r"^(?:数据|资料|信息)?来源[：:]?\s*\S{0,10}$", value):
+        return True
+    if re.search(r"[为是达有占增降超约已将被由与及，,；;。！？!?、]", value):
+        return False
+    return True
+
+
 def _citation_indices_for_table_row(
     text: str, claim_value: str, anchor: tuple
 ) -> List:
@@ -927,8 +950,8 @@ def _citation_indices_for_table_row(
             return []
         residual = _CITATION_RE.sub("", next_text).strip(
             " \t\r\n。！？!?：:，,；;、-—–（）()[]【】")
-        if residual and (len(residual) > 12 or re.search(r"\d", residual)):
-            # 其他事实列（含数值/较长描述），不得把它的引用借给锚点。
+        if not _is_source_label_residual(residual):
+            # 其他事实列（含数值/谓词/较长描述），不得把它的引用借给锚点。
             return []
         group = [first]
         for match in matches[1:]:
@@ -1017,6 +1040,14 @@ def _citation_indices_for_claim(
         same_sentence = not _citation_path_crosses_fact_boundary(sanitized_between)
         if anchor_end <= first_match.start() and same_sentence:
             if only_one_group:
+                # 引用后还有说明文字时，锚点到引用之间不得夹着其他数值事实，
+                # 避免“甲100亿元，乙20亿元[2]，口径待核”误绑；句末唯一组
+                # 仍保留并列指标共享引用的既有行为。
+                trailing_text = text[matches[-1].end():]
+                has_trailing_note = bool(trailing_text.strip(
+                    " \t\r\n。！？!?）)]}】〕〗〙〛」』｝|；;"))
+                if has_trailing_note and re.search(r"\d", sanitized_between):
+                    return []
                 return [
                     m.group(1) if m.group(1).startswith("mat_") else int(m.group(1))
                     for m in matches

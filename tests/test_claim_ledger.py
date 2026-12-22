@@ -735,3 +735,22 @@ def test_percentage_point_claim_not_truncated_to_quantity():
     values = [claim.value for claim in claims]
     assert "164.6个百分点" in values
     assert "164.6个" not in values
+
+
+def test_citation_fallback_rejects_intervening_numeric_fact_with_trailing_note():
+    sentence = "甲为100亿元，乙为20亿元[2]，口径待核。"
+    assert _citation_indices_for_claim(sentence, "100亿元") == []
+    assert _citation_indices_for_claim(sentence, "20亿元") == [2]
+
+
+def test_table_row_does_not_bind_short_fact_cell_as_source_label():
+    assert _citation_indices_for_claim("| 甲为100亿元， | 乙为龙头[2] |", "100亿元") == []
+    assert _citation_indices_for_claim("| 甲为100亿元， | 来源：共研网[2] |", "100亿元") == [2]
+
+
+def test_energy_and_ton_units_are_recognized():
+    from shared.claim_ledger import _numbers_match
+    assert _numbers_match("80吨", "2025年产量为80吨。") is True
+    assert _numbers_match("31.7吉瓦时", "装车31.7吉瓦时。") is True
+    assert _numbers_match("31.7GWh", "装车31.7吉瓦时。") is True
+    assert _numbers_match("90吨", "2025年产量为80吨。") is False

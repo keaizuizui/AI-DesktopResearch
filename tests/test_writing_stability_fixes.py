@@ -518,6 +518,34 @@ def test_cross_chapter_fix_allows_qualitative_rewrite_without_numbers():
     assert "口径差异" in bot.chapters_md[0]
 
 
+def test_cross_chapter_fix_accepts_matching_ton_and_energy_units():
+    padding = "公开资料显示行业结构持续调整，企业合规投入稳步增加。"
+    old_sentence = "2025 年产量为 100 吨[1]。"
+    chapters = ["### 第一章\n\n" + old_sentence + padding * 3]
+    issue = {"chapter": 1, "type": "跨章矛盾", "detail": "产量 100 吨与第2章 80 吨不一致"}
+
+    def make_bot(new_value):
+        def agent_call(role, messages, **kwargs):
+            return json.dumps({"fixes": [{
+                "old": old_sentence,
+                "new": f"2025 年产量为 {new_value} 吨[1]。",
+            }]}, ensure_ascii=False)
+        return bare_bot(
+            chapters_md=list(chapters),
+            all_materials=[{"content": "2025年产量为80吨。"}],
+            llm=SimpleNamespace(available=True),
+            _agent_call=agent_call,
+            _cross_chapter_conflict_remains=lambda issue, before, after: False,
+        )
+
+    ok_bot = make_bot("80")
+    assert ok_bot._fix_cross_chapter_conflicts([issue]) == 1
+    assert "80 吨" in ok_bot.chapters_md[0]
+    bad_bot = make_bot("90")
+    assert bad_bot._fix_cross_chapter_conflicts([issue]) == 0
+    assert "90 吨" not in bad_bot.chapters_md[0]
+
+
 def test_meta_chapters_are_excluded_from_report_claims():
     assert FusionResearchBot._is_claim_excluded_structural_chapter(
         "### 可复用模式提炼\n\n60亿元专项进入验收窗口。")
