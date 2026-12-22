@@ -59,8 +59,8 @@ SUPPORT_REASONING_EFFORT_MODELS = [
     "o3-2025-04-16",
     "o4-mini",
     "o4-mini-2025-04-16",
-    # 火山方舟 Coding Plan（OpenAI 兼容）：支持 reasoning_effort，默认会思考；
-    # 未传时可能耗尽 max_tokens 导致报告/资源报告为空。
+    # 支持 reasoning_effort 的 DeepSeek 兼容模型（默认会思考；未传时可能耗尽
+    # max_tokens 导致报告/资源报告为空）。
     "deepseek-v4.1-flash",
     "deepseek-v4.1-flash-1214",
     "deepseek-v4.1-flash-economy",

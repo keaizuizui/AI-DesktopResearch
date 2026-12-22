@@ -714,7 +714,13 @@ _CURRENCY_UNIT_RE = "|".join(
 )
 # 新增实物/能量单位仅用于数值 token 识别（跨章修正校验、素材核验），
 # 不进入通用 claim 提取模式，避免改变质量门禁的声明口径。
-_EXTRA_REPORT_UNITS = {"吨", "吉瓦时", "GWh", "MWh", "kWh", "Wh"}
+_EXTRA_REPORT_UNITS = {
+    "吨", "吉瓦时", "GWh", "MWh", "kWh", "Wh",
+    "平方米", "立方米", "亩", "公顷",
+}
+_EXTRA_REPORT_UNIT_RE = "|".join(
+    sorted(_EXTRA_REPORT_UNITS, key=len, reverse=True)
+)
 _QUANTITY_UNIT_RE = "|".join(
     sorted(
         (unit for unit in _QUANTITY_SIGNATURES if unit not in _EXTRA_REPORT_UNITS),
@@ -730,8 +736,9 @@ _GENERIC_METRIC_PATTERNS = [
     # 金额（含亿/万/千与分类器支持的常见货币）
     rf'(?:约|近|超过|不足|超|突破|达到)?\s*\d+(?:\.\d+)?\s*'
     rf'(?:亿|万|千)?\s*(?:{_CURRENCY_UNIT_RE})',
-    # 省略“元”的量级金额：9999亿 / 50万（排除年份和其他已被覆盖的单位）
-    rf'\d+(?:\.\d+)?\s*(?:亿|万|千)(?!\s*(?:{_COVERED_METRIC_UNIT_RE}))',
+    # 省略“元”的量级金额：9999亿 / 50万（排除年份、其他已覆盖单位与实物/能量单位，
+    # 避免“1万吨/1万平方米”被截成“1万”）
+    rf'\d+(?:\.\d+)?\s*(?:亿|万|千)(?!\s*(?:{_COVERED_METRIC_UNIT_RE}|{_EXTRA_REPORT_UNIT_RE}))',
     # 百分比与百分比区间
     r'\d+(?:\.\d+)?\s*%\s*(?:[-~～至—–]\s*\d+(?:\.\d+)?\s*%)?',
     # 百分点（必须在数量“个”之前，避免 164.6个百分点 被截成 164.6个）

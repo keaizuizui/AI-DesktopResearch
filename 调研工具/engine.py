@@ -805,6 +805,10 @@ def _gptr_resource_badge(source):
     match = re.search(r"(?<![A-Za-z])([A-D](?:\s*/\s*[A-D])?)(?![A-Za-z])", rel.upper())
     if match:
         return match.group(1).replace(" ", "") + "级"
+    # 中文可靠性等级（高/中高/中/中低/低）。
+    cn_match = re.search(r"(中高|中低|高|中|低)", rel)
+    if cn_match:
+        return cn_match.group(1)
     return "未评级"
 
 
@@ -836,9 +840,13 @@ def _extract_reliability_text(raw_cell, full_row):
         if match:
             return match.group(1).strip()
     plain = _gptr_clean_inline(raw_cell)
-    if plain and len(plain) <= 24 and re.fullmatch(
-            r"[A-D](?:\s*/\s*[A-D])?\s*级?|高|中高|中|中低|低", plain):
-        return plain
+    if plain and len(plain) <= 30:
+        if re.fullmatch(r"[A-D](?:\s*/\s*[A-D])?\s*级?|高|中高|中|中低|低", plain):
+            return plain
+        # “高（转引财联社）”“中（研究机构）”等带括注说明的等级。
+        match = re.match(r"^(中高|中低|高|中|低)\s*[（(].*[）)]$", plain)
+        if match:
+            return match.group(1)
     return ""
 
 
@@ -968,6 +976,71 @@ def _gptr_extract_labeled_line(lines, labels):
     return ""
 
 
+def _parse_gptr_resource_link_block(body_lines):
+    """解析段落型多资源块（**N. 标题** — [链接](url) + 说明段落）为独立信源。
+
+    用于 ### 批次 等块内包含多个链接的格式；避免把块标题当成单条信源。
+    """
+    sources = []
+    current_heading = ""
+    pending = []
+    for idx, line in enumerate(body_lines):
+        stripped = line.strip()
+        plain = _gptr_clean_inline(line)
+        heading_match = re.match(r"^\*\*(.+?)\*\*", stripped)
+        links = _extract_gptr_markdown_links(line)
+        if heading_match and not links:
+            current_heading = _gptr_clean_inline(heading_match.group(1))[:120]
+            pending = []
+            continue
+        if not links:
+            if current_heading and plain:
+                pending.append(plain)
+            continue
+        line_heading = _gptr_clean_inline(heading_match.group(1)) if heading_match else ""
+        note = pending[0][:200] if pending else ""
+        if not note:
+            rest = _gptr_clean_inline(re.sub(r"\[[^\]]*\]\([^)]*\)", "", line)).strip(
+                " —-｜|：:")
+            note = rest[:200]
+        if not note:
+            for nxt in body_lines[idx + 1:idx + 4]:
+                nxt_plain = _gptr_clean_inline(nxt)
+                if nxt_plain and not _extract_gptr_markdown_links(nxt):
+                    note = nxt_plain[:200]
+                    break
+        rel_text = _extract_reliability_text(line, line)
+        for label, raw_url in links:
+            norm = _normalize_gptr_url(raw_url)
+            if not norm:
+                continue
+            title = line_heading or current_heading or label
+            if not title or title in ("链接", "来源", "原文", "网页"):
+                title = label or _gptr_url_domain(norm)
+            relevance = []
+            for q_label in re.findall(r"Q\d+", f"{line} {note} {title}"):
+                if q_label not in relevance:
+                    relevance.append(q_label)
+            sources.append({
+                "index": 0,
+                "title": title[:120],
+                "url": norm,
+                "urls": [norm],
+                "source_type": rel_text[:120],
+                "reliability": rel_text[:120],
+                "reliability_score": _gptr_reliability_score(rel_text),
+                "rating": "",
+                "rating_stars": 0.0,
+                "relevance": relevance[:8],
+                "contribution": note[:240],
+                "risks": [],
+                "context": " ".join(x for x in (title, rel_text, note) if x)[:400],
+            })
+        current_heading = ""
+        pending = []
+    return sources
+
+
 def _parse_gptr_resource_sources(report):
     """把 GPTR resource_report 解析为结构化信源清单；失败返回空结构。"""
     empty = {"sources": [], "caveats": [], "gaps": [], "report_chars": 0}
@@ -1030,6 +1103,32 @@ def _parse_gptr_resource_sources(report):
                     body_end = nxt_idx
                     break
             body_lines = lines[line_idx + 1:body_end]
+            # 表格型批次块（如 ### 批次 1/5 + 文献表格）交给表格解析，
+            # 不把批次标题当单条信源（否则会占用首个 URL 的标题）。
+            if any(
+                line.strip().startswith("|") and _extract_gptr_urls(line)
+                for line in body_lines
+            ):
+                continue
+            # 段落型多资源块（如 ### 批次1（pb_...） + 多个 **N. 标题** — [链接](url)）
+            # 逐链接解析，不把批次标题当单条信源；单链接块仍按逐篇评析解析。
+            if len(_extract_gptr_markdown_links("\n".join(body_lines))) >= 2:
+                for link_src in _parse_gptr_resource_link_block(body_lines):
+                    url = link_src["url"]
+                    if url in seen_urls:
+                        existing = next((s for s in sources if s.get("url") == url), None)
+                        if existing is not None:
+                            if not existing.get("contribution") and link_src.get("contribution"):
+                                existing["contribution"] = link_src["contribution"]
+                            if not existing.get("reliability") and link_src.get("reliability"):
+                                existing["reliability"] = link_src["reliability"]
+                                existing["source_type"] = link_src["source_type"]
+                                existing["reliability_score"] = link_src["reliability_score"]
+                        continue
+                    seen_urls.add(url)
+                    link_src["index"] = len(sources) + 1
+                    sources.append(link_src)
+                continue
             body = "\n".join(body_lines)
             title = _gptr_clean_inline(re.sub(r"^\d+(?:\.\d+)*\s*", "", raw_title))
             if not title or _GPTR_TAIL_HEADING_RE.match(title):
@@ -5829,6 +5928,73 @@ class FusionResearchBot:
             f"{body}"
         )
 
+    def _backfill_chapter_citations(self, text: str, tm: list) -> str:
+        """对本章含数字但漏标引用的普通句子做确定性补引（仅唯一素材匹配）。
+
+        跳过标题、表格行、已有引用、纯年份句与无法唯一匹配的句子；
+        补引编号为素材在 all_materials 中的展示编号；不伪造数据。
+        """
+        if not text or not tm:
+            return text
+        try:
+            from shared.claim_ledger import _extract_number_tokens, _numbers_match_tokens
+        except Exception:
+            return text
+        candidates = []
+        all_materials = list(getattr(self, "all_materials", None) or [])
+        limit = int(getattr(self, "_chapter_ref_material_limit", 0) or 0)
+        for item in tm or []:
+            meta = item.get("meta", {}) if isinstance(item, dict) else {}
+            material_id = str(meta.get("material_id", "") or "")
+            if not material_id:
+                continue
+            display = 0
+            for pos, material in enumerate(all_materials, 1):
+                if str(getattr(material, "material_id", "") or "") == material_id:
+                    display = pos
+                    break
+            if not display or (limit and display > limit):
+                continue
+            content = " ".join(
+                str(meta.get(k, "") or "") for k in ("title", "content", "fact_card"))
+            tokens = _extract_number_tokens(content)
+            if tokens:
+                candidates.append((display, tokens))
+        if not candidates:
+            return text
+        out_lines = []
+        changed = False
+        for line in text.splitlines(keepends=True):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith("|"):
+                out_lines.append(line)
+                continue
+            parts = re.split(r"(?<=[。！？!?；;])", line)
+            for idx, part in enumerate(parts):
+                if not part.strip() or re.search(r"\[\d+\]", part):
+                    continue
+                # 年份不是可核验指标；去掉后再判断是否有数字。
+                match_text = re.sub(r"(?:19|20)\d{2}\s*年?", " ", part)
+                if not _extract_number_tokens(match_text):
+                    continue
+                matched = []
+                for display, tokens in candidates:
+                    if _numbers_match_tokens(match_text, tokens):
+                        matched.append(display)
+                        if len(matched) > 1:
+                            break
+                if len(matched) != 1:
+                    continue
+                citation = f"[{matched[0]}]"
+                match = re.search(r"([。！？!?；;]?)(\s*)$", part)
+                if match and match.group(1):
+                    parts[idx] = part[:match.start(1)] + citation + part[match.start(1):]
+                else:
+                    parts[idx] = part.rstrip() + citation + ("\n" if part.endswith("\n") else "")
+                changed = True
+            out_lines.append("".join(parts))
+        return "".join(out_lines) if changed else text
+
     def write_chapters(self, final_draft: str):
         logger.info("[阶段6] 基于精化草稿扩写...")
         self._ensure_gptr_resource_sources()
@@ -6197,6 +6363,8 @@ class FusionResearchBot:
                 logger.warning(f"[写作] 第{idx+1}章审稿重写为空、占位或结构残缺，保留审稿前候选")
             # 编造核查改为全篇一次（_step_quality_check → _fabrication_check_all），
             # 不再逐章调用 LLM，避免 N 次调用和“只看前 15 条素材”的假阳性。
+            # 对漏标引用的含数字句子做确定性补引（仅唯一素材匹配，不改写内容）。
+            draft = self._backfill_chapter_citations(draft, tm)
             self.global_context.update_from_chapter(draft, ch["title"], self.llm)
             self._persist_chapter(idx, draft)
             return idx, draft
