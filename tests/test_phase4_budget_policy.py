@@ -1,9 +1,8 @@
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Phase 4 Step 6 离线测试：supplement_reserve_budget（补搜保留额度，默认 0 关闭）。
+"""预算语义测试：搜索预算仅约束补搜/事实核查环节。
 
-保守默认（G4-BUDGET 未签字）：默认 0，与 HEAD 行为完全一致（预算仍可能被深度搜索耗尽）；
-显式开启后，深度搜索批次 / 超深度本地批次只能消耗 (余额 - reserve)，写作期补搜保留额度可用。
+主搜索（GPTR、批次搜索、实体预处理、STORM、深爬、超深度端口）不消耗补搜预算；
+补搜（auto_supplement/gap fill/事实核查等）仍受 ``search_budget`` 约束。
 """
 
 import asyncio
@@ -144,10 +143,10 @@ def test_compute_depth_search_budget_pure_function():
 
 
 # ---------------------------------------------------------------------------
-# 2. 默认 0：与基线行为一致（批次可耗尽全部预算）
+# 2. 主搜索（批次/GPTR/STORM/深爬/超深度端口）不消耗补搜预算
 # ---------------------------------------------------------------------------
 
-def test_default_zero_reserve_keeps_batch_exhausting_budget(tmp_path):
+def test_batch_search_does_not_consume_supplement_budget(tmp_path):
     state = ResearchState(search_budget=3)
     adapter = FakeAdapter(results=True)
     manager = make_manager(state, adapter=adapter)
@@ -159,15 +158,13 @@ def test_default_zero_reserve_keeps_batch_exhausting_budget(tmp_path):
 
     asyncio.run(bot.depth_search())
 
-    assert len(adapter.calls) == 3
-    assert state.search_budget == 0
+    assert len(adapter.calls) == 4, "主搜索批次不占用补搜预算，应完整执行全部批次查询"
+    assert state.search_budget == 3
+    assert state.search_spent == 0
+    assert bot._batch_budget_skipped is False
 
 
-# ---------------------------------------------------------------------------
-# 3. 开启保留额度：批次不越过 limit-reserve，写作期补搜仍可执行
-# ---------------------------------------------------------------------------
-
-def test_reserve_prevents_batch_from_exhausting_supplement_budget(tmp_path):
+def test_reserve_budget_remains_for_supplement_after_batch(tmp_path):
     state = ResearchState(search_budget=5)
     adapter = FakeAdapter(results=True)
     manager = make_manager(state, adapter=adapter)
@@ -179,18 +176,18 @@ def test_reserve_prevents_batch_from_exhausting_supplement_budget(tmp_path):
 
     asyncio.run(bot.depth_search())
 
-    assert len(adapter.calls) == 3, "批次阶段只能消耗 5-2=3 次"
-    assert state.search_budget == 2, "保留额度 2 必须在批次后仍可用"
-    assert state.search_spent == 3
+    assert len(adapter.calls) == 6
+    assert state.search_budget == 5
+    assert state.search_spent == 0
 
-    # 写作期补搜仍可用保留额度
     coverage = {"方向1": {"status": "空缺", "name": "渠道库存", "query": "无糖茶 渠道 库存 2026"}}
     bot.auto_supplement_for_gaps(coverage)
-    assert len(adapter.calls) == 4
-    assert state.search_budget == 1
+    assert len(adapter.calls) == 7
+    assert state.search_budget == 4
+    assert state.search_spent == 1
 
 
-def test_reserve_skips_batch_when_only_reserve_left(tmp_path):
+def test_batch_runs_when_budget_equals_reserve(tmp_path):
     state = ResearchState(search_budget=2)
     adapter = FakeAdapter(results=True)
     manager = make_manager(state, adapter=adapter)
@@ -199,17 +196,17 @@ def test_reserve_skips_batch_when_only_reserve_left(tmp_path):
 
     asyncio.run(bot.depth_search())
 
-    assert adapter.calls == []
-    assert bot._batch_budget_skipped is True
+    assert len(adapter.calls) == 2
+    assert bot._batch_budget_skipped is False
     assert state.search_budget == 2
 
     coverage = {"方向1": {"status": "空缺", "name": "渠道库存", "query": "无糖茶 渠道 库存 2026"}}
     bot.auto_supplement_for_gaps(coverage)
-    assert len(adapter.calls) == 1
+    assert len(adapter.calls) == 3
     assert state.search_budget == 1
 
 
-def test_reserve_budget_snapshot_limit_not_corrupted(tmp_path):
+def test_budget_snapshot_only_counts_supplement_searches(tmp_path):
     state = ResearchState(search_budget=5)
     adapter = FakeAdapter(results=True)
     manager = make_manager(state, adapter=adapter)
@@ -222,21 +219,19 @@ def test_reserve_budget_snapshot_limit_not_corrupted(tmp_path):
     ]
 
     asyncio.run(bot.depth_search())
+    assert bot._state_store.load_artifact("budget") is None, "主搜索不写预算快照"
 
+    coverage = {"方向1": {"status": "空缺", "name": "渠道库存", "query": "无糖茶 渠道 库存 2026"}}
+    bot.auto_supplement_for_gaps(coverage)
     snapshot = bot._state_store.load_artifact("budget")
     assert snapshot is not None
-    assert snapshot["limit"] == 5, "暂存保留额度不得污染持久化 limit"
-    assert snapshot["spent"] == 3
-    # 恢复口径：_restore_budget_state 用 limit - spent 计算余额 -> 保留额度不丢失
-    assert snapshot["limit"] - snapshot["spent"] == 2
-    assert state.search_budget == 2
+    assert snapshot["limit"] == 5
+    assert snapshot["spent"] == 1
+    assert snapshot["remaining"] == 4
+    assert state.search_budget == 4
 
 
-# ---------------------------------------------------------------------------
-# 4. 超深度本地批次端口同样受限
-# ---------------------------------------------------------------------------
-
-def test_ultra_local_batch_port_respects_reserve(tmp_path):
+def test_ultra_local_batch_port_does_not_consume_budget(tmp_path):
     state = ResearchState(search_budget=5)
     adapter = FakeAdapter(results=True)
     manager = make_manager(state, adapter=adapter)
@@ -249,12 +244,13 @@ def test_ultra_local_batch_port_respects_reserve(tmp_path):
     ]
     out = asyncio.run(port.run(batches, 1, {"substudy_id": "ss_test", "layer": "micro"}))
 
-    assert out["result_count"] == 3
-    assert len(adapter.calls) == 3
-    assert state.search_budget == 2
+    assert out["result_count"] == 6
+    assert len(adapter.calls) == 6
+    assert state.search_budget == 5
+    assert state.search_spent == 0
 
 
-def test_ultra_local_batch_port_without_guard_keeps_old_behavior(tmp_path):
+def test_ultra_local_batch_port_without_guard_also_exempt(tmp_path):
     state = ResearchState(search_budget=5)
     adapter = FakeAdapter(results=True)
     manager = make_manager(state, adapter=adapter)
@@ -263,12 +259,11 @@ def test_ultra_local_batch_port_without_guard_keeps_old_behavior(tmp_path):
     batches = [{"queries": [f"旧端口查询{i} 2026" for i in range(6)]}]
     asyncio.run(port.run(batches, 1, {}))
 
-    assert len(adapter.calls) == 5
-    assert state.search_budget == 0
+    assert len(adapter.calls) == 6
+    assert state.search_budget == 5
 
 
-def test_reserve_budget_snapshot_restores_reserve_via_restore_budget_state(tmp_path):
-    """[Phase4 r1 P2-6] 真正调用 _restore_budget_state 验证恢复语义。"""
+def test_budget_snapshot_restores_supplement_spent(tmp_path):
     state = ResearchState(search_budget=5)
     adapter = FakeAdapter(results=True)
     manager = make_manager(state, adapter=adapter)
@@ -281,7 +276,10 @@ def test_reserve_budget_snapshot_restores_reserve_via_restore_budget_state(tmp_p
     ]
 
     asyncio.run(bot.depth_search())
-    assert state.search_budget == 2
+    coverage = {"方向1": {"status": "空缺", "name": "渠道库存", "query": "无糖茶 渠道 库存 2026"}}
+    bot.auto_supplement_for_gaps(coverage)
+    assert state.search_budget == 4
+    assert state.search_spent == 1
 
     restored_state = ResearchState(search_budget=0)
     restored_bot = object.__new__(engine.FusionResearchBot)
@@ -289,11 +287,11 @@ def test_reserve_budget_snapshot_restores_reserve_via_restore_budget_state(tmp_p
     restored_bot._state_store = bot._state_store
     restored_bot._restore_budget_state(None)
 
-    assert restored_state.search_spent == 3
-    assert restored_state.search_budget == 2, "resume 后保留额度 2 必须可恢复"
+    assert restored_state.search_spent == 1
+    assert restored_state.search_budget == 4
 
 
-def test_reserve_skip_log_message_distinguishes_reserve_from_exhausted(tmp_path, caplog):
+def test_batch_log_reports_supplement_budget_untouched(tmp_path, caplog):
     import logging
 
     state = ResearchState(search_budget=2)
@@ -305,11 +303,14 @@ def test_reserve_skip_log_message_distinguishes_reserve_from_exhausted(tmp_path,
     with caplog.at_level(logging.INFO, logger="xiaozui"):
         asyncio.run(bot.depth_search())
 
-    assert "剩余预算已全部保留给写作期补搜，跳过1个批次" in caplog.text
+    assert "主搜索不占用补搜预算" in caplog.text
+    assert "跳过1个批次" not in caplog.text
     assert "搜索预算已耗尽" not in caplog.text
+    assert len(adapter.calls) == 1
+    assert state.search_budget == 2
 
 
-def test_zero_reserve_skip_log_keeps_old_message(tmp_path, caplog):
+def test_zero_budget_still_runs_batch(tmp_path, caplog):
     import logging
 
     state = ResearchState(search_budget=0)
@@ -321,28 +322,32 @@ def test_zero_reserve_skip_log_keeps_old_message(tmp_path, caplog):
     with caplog.at_level(logging.INFO, logger="xiaozui"):
         asyncio.run(bot.depth_search())
 
-    assert "搜索预算已耗尽，跳过1个批次" in caplog.text
+    assert "主搜索不占用补搜预算" in caplog.text
+    assert "搜索预算已耗尽，跳过1个批次" not in caplog.text
+    assert len(adapter.calls) == 1
+    assert state.search_budget == 0
 
 
-def test_reserve_guards_regular_gptr_fallback_search(tmp_path):
+def test_regular_gptr_fallback_does_not_consume_supplement_budget(tmp_path):
     state = ResearchState(search_budget=5)
     adapter = FakeAdapter(results=True)
     manager = make_manager(state, adapter=adapter)
     bot = make_depth_bot(tmp_path, state, manager, {"supplement_reserve_budget": 2})
 
     async def fake_gptr_fallback(plan_text, refined_task):
-        while state.reserve_budget(1) > 0:
-            pass
+        for i in range(5):
+            manager.reserve_external_query(
+                f"gptr fallback query {i} 2026", require_token=False)
         return ""
 
     manager.deep_research = fake_gptr_fallback
     asyncio.run(bot.depth_search())
 
-    assert state.search_budget == 2
-    assert state.search_spent == 3
+    assert state.search_budget == 5
+    assert state.search_spent == 0
 
 
-def test_reserve_guards_storm_search(tmp_path):
+def test_storm_search_does_not_consume_supplement_budget(tmp_path):
     state = ResearchState(search_budget=5)
     adapter = FakeAdapter(results=True)
     manager = make_manager(state, adapter=adapter)
@@ -354,15 +359,15 @@ def test_reserve_guards_storm_search(tmp_path):
         f"风暴查询{i} 2026" for i in range(4)]
 
     def fake_multi(qs, **kwargs):
-        for _ in qs:
-            state.reserve_budget(1)
+        for q in qs:
+            manager.reserve_external_query(q, require_token=False)
         return []
 
     manager.multi_search = fake_multi
     asyncio.run(bot.depth_search())
 
-    assert state.search_budget == 2
-    assert state.search_spent == 3
+    assert state.search_budget == 5
+    assert state.search_spent == 0
 
 
 def test_enable_batch_search_false_skips_batches(tmp_path):
@@ -378,7 +383,7 @@ def test_enable_batch_search_false_skips_batches(tmp_path):
     assert state.search_budget == 5
 
 
-def test_reserve_guards_deep_scrape(tmp_path, monkeypatch):
+def test_deep_scrape_does_not_consume_supplement_budget(tmp_path, monkeypatch):
     state = ResearchState(search_budget=5)
     adapter = FakeAdapter(results=True)
     manager = make_manager(state, adapter=adapter)
@@ -390,8 +395,9 @@ def test_reserve_guards_deep_scrape(tmp_path, monkeypatch):
         title="A", url="https://a.example/x", content="内容"))
 
     def fake_deep_scrape(scrape_input, cfg, **kwargs):
-        while state.reserve_budget(1) > 0:
-            pass
+        for i in range(5):
+            manager.reserve_external_query(
+                f"deep scrape query {i} 2026", require_token=False)
         return []
 
     monkeypatch.setitem(
@@ -399,26 +405,25 @@ def test_reserve_guards_deep_scrape(tmp_path, monkeypatch):
         SimpleNamespace(deep_scrape_results=fake_deep_scrape))
     asyncio.run(bot.depth_search())
 
-    assert state.search_budget == 2
-    assert state.search_spent == 3
+    assert state.search_budget == 5
+    assert state.search_spent == 0
 
 
-def test_ultra_gptr_port_guards_fallback_budget(tmp_path):
+def test_ultra_gptr_port_does_not_consume_supplement_budget(tmp_path):
     state = ResearchState(search_budget=5)
     adapter = FakeAdapter(results=True)
     manager = make_manager(state, adapter=adapter)
     bot = make_depth_bot(tmp_path, state, manager, {"supplement_reserve_budget": 2})
 
-    class FakeSearcher:
-        last_meta = {}
+    async def fake_deep_research(*args, **kwargs):
+        for i in range(5):
+            manager.reserve_external_query(
+                f"ultra gptr fallback {i} 2026", require_token=False)
+        return "Source: https://a.example/x\nTitle: A\nContent: 内容A"
 
-        async def deep_research(self, *args, **kwargs):
-            while state.reserve_budget(1) > 0:
-                pass
-            return "Source: https://a.example/x\nTitle: A\nContent: 内容A"
-
+    manager.deep_research = fake_deep_research
     port = engine._EngineGptrPort(
-        FakeSearcher(), cfg={}, budget_guard=bot._hold_supplement_reserve)
+        manager, cfg={}, budget_guard=bot._hold_supplement_reserve)
     layer = SimpleNamespace(
         substudy_id="ss_test",
         layer="micro",
@@ -430,5 +435,5 @@ def test_ultra_gptr_port_guards_fallback_budget(tmp_path):
     )
     asyncio.run(port.submit(layer, {"task_id": "t1"}))
 
-    assert state.search_budget == 2
-    assert state.search_spent == 3
+    assert state.search_budget == 5
+    assert state.search_spent == 0

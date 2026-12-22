@@ -280,7 +280,7 @@ def test_unconfigured_budget_keeps_legacy_unlimited_calls():
     assert manager._search_count == 3
 
 
-def test_gptr_deepseek_fallback_uses_same_budget(monkeypatch):
+def test_gptr_deepseek_fallback_does_not_consume_supplement_budget(monkeypatch):
     state = ResearchState(search_budget=1)
     manager, adapter = make_manager(state, FakeAdapter(results=False))
     manager.gptr.cfg["gptr_fallback_to_deepseek"] = True
@@ -291,8 +291,9 @@ def test_gptr_deepseek_fallback_uses_same_budget(monkeypatch):
     report = asyncio.run(manager.gptr.conduct_research("", "新能源汽车行业"))
 
     assert report == ""
-    assert len(adapter.calls) == 1
-    assert state.search_budget == 0
+    assert len(adapter.calls) >= 1
+    assert state.search_budget == 1
+    assert state.search_spent == 0
 
 
 def test_engine_batch_does_not_precharge_by_batch_count(monkeypatch, tmp_path):
@@ -325,8 +326,9 @@ def test_engine_batch_does_not_precharge_by_batch_count(monkeypatch, tmp_path):
 
     asyncio.run(bot.depth_search())
 
-    assert len(adapter.calls) == 3, "预算3应只发3条查询，而不是按2批预扣后再发4条"
-    assert state.search_budget == 0
+    assert len(adapter.calls) == 4, "主搜索批次不占用补搜预算，应完整执行4条查询"
+    assert state.search_budget == 3
+    assert state.search_spent == 0
 
 
 def test_density_path_uses_query_reservation_without_fixed_three_charge():

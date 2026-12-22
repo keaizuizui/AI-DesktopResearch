@@ -581,11 +581,11 @@ class ResearchGUI:
             if hint:
                 ttk.Label(frame, text=hint, style="Hint.TLabel").pack(side=tk.LEFT, padx=4)
 
-        add_row("搜索批次", self.regular_batches_var, 1, 3, "1=宏观 2=+中观 3=+微观")
+        add_row("搜索批次", self.regular_batches_var, 1, 6, "1=宏观 2=+中观 3=+微观 4+=广度模式")
         add_row("每批迭代", self.regular_iterations_var, 1, 3, "每批基于上一轮结果细化")
         add_row("每次搜索取数 Top K", self.regular_max_results_var, 3, 10, "每个查询保留结果数")
         add_row("搜索密度 Top K", self.regular_density_top_k_var, 3, 15, "空缺方向多维深挖保留数")
-        add_row("搜索预算", self.regular_budget_var, 5, 50, "总搜索次数上限（主搜索、补搜、事实核查共用）")
+        add_row("搜索预算", self.regular_budget_var, 5, 50, "补搜预算上限（仅补搜/事实核查，主搜索与 GPTR 不计入）")
         add_row("补搜轮次", self.regular_fill_rounds_var, 1, 3, "写作后补搜循环次数")
         add_row("每轮补搜信源", self.regular_fill_sources_var, 5, 30, "每轮最多抓取信源数")
 
@@ -637,11 +637,11 @@ class ResearchGUI:
             if hint:
                 ttk.Label(frame, text=hint, style="Hint.TLabel").pack(side=tk.LEFT, padx=4)
 
-        add_row("搜索批次", self.deep_batches_var, 1, 3, "1=宏观 2=+中观 3=+微观")
+        add_row("搜索批次", self.deep_batches_var, 1, 6, "1=宏观 2=+中观 3=+微观 4+=广度模式")
         add_row("每批迭代", self.deep_iterations_var, 1, 5, "每批基于上一轮结果细化")
         add_row("每次搜索取数 Top K", self.deep_max_results_var, 5, 15, "每个查询保留结果数")
         add_row("搜索密度 Top K", self.deep_density_top_k_var, 5, 30, "空缺方向多维深挖保留数")
-        add_row("搜索预算", self.deep_budget_var, 10, 100, "总搜索次数上限（主搜索、补搜、事实核查共用）")
+        add_row("搜索预算", self.deep_budget_var, 10, 100, "补搜预算上限（仅补搜/事实核查，主搜索与 GPTR 不计入）")
         add_row("补搜轮次", self.deep_fill_rounds_var, 1, 5, "写作后补搜循环次数")
         add_row("每轮补搜信源", self.deep_fill_sources_var, 5, 20, "每轮最多抓取信源数")
 

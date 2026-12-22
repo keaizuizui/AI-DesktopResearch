@@ -7,6 +7,7 @@
 
 import os
 import re, time, asyncio, json, atexit, threading, unicodedata
+from contextlib import contextmanager
 from typing import List, Dict, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -1302,15 +1303,7 @@ class GPTRResearcherAdapter:
                     logger.debug(f"[DeepSeek回退搜索失败] 查询'{q}': {e}")
                 continue
 
-            # 无主管理器的直接 API 旧路径：仍只使用自身 budget，不创建第二管理器。
-            if self.budget is not None:
-                if hasattr(self.budget, "reserve_budget"):
-                    reserved = self.budget.reserve_budget(1)
-                else:
-                    reserved = 1 if self.budget.consume_budget(1) else 0
-                if not reserved:
-                    logger.warning("[DeepSeek回退] 搜索预算耗尽，停止后续回退查询")
-                    break
+            # 无主管理器的直接 API 旧路径：GPTR 回退查询不占用补搜预算。
             try:
                 all_res.extend(adapter.search(q, 3))
             except Exception as e:
@@ -1895,6 +1888,7 @@ class SearchManager:
         self.searched_queries: set = set()
         self._pending_reservations: set = set()
         self._query_lock = threading.RLock()
+        self._budget_exempt_depth = 0  # 主搜索/GPTR/批次阶段不占用补搜预算
         self.cost_callback = cost_callback  # 成本统计回调函数
         self._search_count = 0  # 搜索次数统计
         # 可选 ResearchState（或等价预算对象）；None 表示不限制，保持旧调用兼容。
@@ -1952,11 +1946,16 @@ class SearchManager:
         self.enhancer = PlaywrightEnhancer(cfg.get("enable_browser_enhance", False), cfg)
         self.gptr = GPTRResearcherAdapter(
             cfg, llm, self.gptr_retriever, budget=budget,
-            reserve_search=self.reserve_external_query,
+            reserve_search=self._reserve_gptr_query,
             execute_reserved_search=self.search_reserved,
             sanitize_query=self.sanitize_query,
         )
         self.gptr.query_deduplicator = self.should_skip
+
+    def _reserve_gptr_query(self, query: str) -> bool:
+        """GPTR 主研究/回退查询不占用补搜预算。"""
+        with self.supplement_budget_exempt():
+            return self.reserve_external_query(query)
 
     def _report_cost(self, num_calls: int = 1):
         """报告搜索成本"""
@@ -2078,6 +2077,23 @@ class SearchManager:
             logger.error(f"[AgentSecurity] 检查异常，拒绝外部搜索: {e}")
             return False
 
+    @contextmanager
+    def supplement_budget_exempt(self):
+        """主搜索/GPTR/批次阶段不占用补搜预算（仅补搜环节扣减预算）。
+
+        使用实例级计数而不是线程局部，确保 GPTR/批次内部线程池中的
+        外部查询预留同样豁免；补搜阶段退出上下文后恢复计费。
+        """
+        with self._query_lock:
+            self._budget_exempt_depth = int(
+                getattr(self, "_budget_exempt_depth", 0) or 0) + 1
+        try:
+            yield
+        finally:
+            with self._query_lock:
+                self._budget_exempt_depth = max(
+                    0, int(getattr(self, "_budget_exempt_depth", 0) or 0) - 1)
+
     def reserve_external_query(self, query: str, require_token: bool = True,
                                already_checked: bool = False) -> bool:
         """为任意外部查询做原子去重、预算预留和崩溃持久化。
@@ -2085,6 +2101,7 @@ class SearchManager:
         成功返回 True 后，调用方必须使用 ``search_reserved`` 执行一次，
         或自行保证只执行一次外部请求。查询同时进入 ``searched_queries``，
         因此崩溃/异常/空结果均不会通过重试再次执行或退费。
+        主搜索/GPTR/批次阶段通过 ``supplement_budget_exempt`` 豁免预算扣减。
         """
         if is_meaningless_repost_query(query):
             logger.info("[查询守卫拒绝] 预留拒绝 reason=meaningless_repost_keywords query=%r",
@@ -2101,7 +2118,8 @@ class SearchManager:
             if normalized in self.searched_queries:
                 return False
             budget = self.budget
-            if budget is not None:
+            exempt = int(getattr(self, "_budget_exempt_depth", 0) or 0) > 0
+            if budget is not None and not exempt:
                 if hasattr(budget, "reserve_budget"):
                     reserved = budget.reserve_budget(1)
                 else:
@@ -2113,7 +2131,7 @@ class SearchManager:
             if require_token:
                 self._pending_reservations.add(normalized)
             callback = self.on_reserve
-            if callback:
+            if callback and not exempt:
                 try:
                     # 在同一临界区按预留顺序落盘，避免旧快照后写覆盖新预算。
                     callback(query)

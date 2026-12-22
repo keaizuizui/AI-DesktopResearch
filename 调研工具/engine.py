@@ -1579,9 +1579,10 @@ class _EngineGptrPort:  # [Phase3 Step10]
                 "chars": len(query),
             })
         gptr_started = time.perf_counter()  # [Phase4] 每层 GPTR 会话耗时
-        # [Phase4 P2-7] GPTR 失败回退到本地搜索时同样不得耗尽写作期保留额度。
-        guard = self._budget_guard if callable(self._budget_guard) else nullcontext
-        with guard():
+        # 主搜索/GPTR 不占用补搜预算；GPTR 失败回退搜索同样豁免。
+        exempt = getattr(self._searcher, "supplement_budget_exempt", None)
+        gptr_ctx = exempt() if callable(exempt) else nullcontext()
+        with gptr_ctx:
             report = await self._searcher.deep_research(
                 query, query, _trace_ctx=identity
             )
@@ -1693,12 +1694,9 @@ class _EngineLocalBatchPort:  # [Phase3 Step10]
                 traced_batches.append(copied)
             else:
                 traced_batches.append(batch)
-        if callable(self._budget_guard):  # [Phase4] 补搜保留额度：本地批次不越过 limit-reserve
-            with self._budget_guard():
-                results = self._searcher.execute_search_batches(
-                    traced_batches, max_iterations=int(rounds or 1)
-                )
-        else:
+        exempt = getattr(self._searcher, "supplement_budget_exempt", None)
+        batch_ctx = exempt() if callable(exempt) else nullcontext()
+        with batch_ctx:
             results = self._searcher.execute_search_batches(
                 traced_batches, max_iterations=int(rounds or 1)
             )
@@ -2552,13 +2550,16 @@ class FusionResearchBot:
             search_keyword = self._get_search_keyword_for_entity_type(entity_type)
             search_query = f"{' '.join(kws)} {search_keyword} {current_year}"
 
-            # 轻量搜索（不用GPTR，快速获取）
+            # 轻量搜索（不用GPTR，快速获取；主搜索预处理不占用补搜预算）
             logger.info(f"[实体清单] 预处理搜索: {search_query}")
-            results = self.searcher.multi_search(
-                [search_query], max_results=5, workers=2, aggressive=False,
-                _trace_ctx={"call_site": "entity_prefetch",
-                            "phase": "entity_prefetch"},  # [Phase3 Step7] C3
-            )
+            exempt = getattr(self.searcher, "supplement_budget_exempt", None)
+            prefetch_ctx = exempt() if callable(exempt) else nullcontext()
+            with prefetch_ctx:
+                results = self.searcher.multi_search(
+                    [search_query], max_results=5, workers=2, aggressive=False,
+                    _trace_ctx={"call_site": "entity_prefetch",
+                                "phase": "entity_prefetch"},  # [Phase3 Step7] C3
+                )
             if not results:
                 return ""
 
@@ -3448,8 +3449,10 @@ class FusionResearchBot:
 
         # GPT Researcher 深度研究（plan_text已传入，内部会提取方向+追问构建enriched_query）
         gptr_started = time.perf_counter()  # [Phase4] 常规 GPTR 会话耗时
-        with self._hold_supplement_reserve():
-            # [Phase4 P2-7] GPTR 失败回退到本地搜索时同样不得耗尽写作期保留额度。
+        exempt = getattr(self.searcher, "supplement_budget_exempt", None)
+        gptr_ctx = exempt() if callable(exempt) else nullcontext()
+        with gptr_ctx:
+            # GPTR 主研究（含失败回退搜索）不占用补搜预算。
             raw_report = await self.searcher.deep_research(self.plan_text, time_anchored)
         gptr_elapsed_ms = (time.perf_counter() - gptr_started) * 1000.0
         # [Phase4] 常规 GPTR 会话记入用量台账（保留旧 cost_tracker 调用兼容）
@@ -3619,35 +3622,22 @@ class FusionResearchBot:
         if self.search_batches and not self.cfg.get("enable_batch_search", True):
             logger.info(f"[批次搜索] enable_batch_search=false，跳过{len(self.search_batches)}个批次")
         elif self.search_batches:
-            # 预算按实际外部查询在 SearchManager 提交前逐条预留，不能按批数预扣。
+            # 主搜索批次不占用补搜预算（预算仅约束补搜环节）；按批数/迭代完整执行。
             batch_count = len(self.search_batches)
             batch_results = []
-            # [Phase4] 补搜保留额度：默认 0 时与 has_budget() 判据等价（零变化）
-            reserve = self._supplement_reserve_budget()
-            if compute_depth_search_budget(self.state.search_budget, reserve) <= 0:
-                self._batch_budget_skipped = True
-                if reserve > 0 and self.state.search_budget > 0:
-                    # [Phase4 r1 P3-7] 余额仍等于保留额度：措辞区分“全部保留”与“耗尽”
-                    logger.warning(
-                        f"[批次搜索] 剩余预算已全部保留给写作期补搜，跳过{batch_count}个批次"
-                    )
-                else:
-                    logger.warning(
-                        f"[批次搜索] 搜索预算已耗尽，跳过{batch_count}个批次"
-                    )
-            else:
-                logger.info(
-                    f"[批次搜索] 准备执行{batch_count}个搜索批次，"
-                    f"按实际查询预留预算(剩{self.state.search_budget})..."
-                )
-                # [Phase3 Step5] 执行批经身份化视图传入：无 decomposition_plan
-                # 时视图原样返回 self.search_batches（同一对象，零变化）；有 plan
-                # 时仅浅拷贝并加法 batch_id/layer 键，queries/顺序/数量不变。
-                identity_batches = self._identity_view_for_batches(self.search_batches)
-                # [Phase4] 批次阶段暂存补搜保留额度（reserve=0 时零变化）
-                with self._hold_supplement_reserve():
-                    batch_results = self.searcher.execute_search_batches(
-                        identity_batches, max_iterations=int(self.cfg.get("max_iterations", 2)))
+            logger.info(
+                f"[批次搜索] 准备执行{batch_count}个搜索批次（主搜索不占用补搜预算，"
+                f"补搜预算剩{self.state.search_budget}）..."
+            )
+            # [Phase3 Step5] 执行批经身份化视图传入：无 decomposition_plan
+            # 时视图原样返回 self.search_batches（同一对象，零变化）；有 plan
+            # 时仅浅拷贝并加法 batch_id/layer 键，queries/顺序/数量不变。
+            identity_batches = self._identity_view_for_batches(self.search_batches)
+            exempt = getattr(self.searcher, "supplement_budget_exempt", None)
+            batch_ctx = exempt() if callable(exempt) else nullcontext()
+            with batch_ctx:
+                batch_results = self.searcher.execute_search_batches(
+                    identity_batches, max_iterations=int(self.cfg.get("max_iterations", 2)))
             if batch_results:
                 logger.info(f"[批次搜索] 补充 {len(batch_results)} 条素材")
                 self._append_materials(batch_results)
@@ -3688,13 +3678,15 @@ class FusionResearchBot:
         if self.cfg.get("enable_storm_debate", False):
             logger.info("[STORM辩论] 生成多角度查询...")
             storm_queries = self.searcher.storm_debate_queries(self.refined_task)
-            with self._hold_supplement_reserve():
-                # [Phase4 P2-7] STORM 多角度搜索同样不得耗尽写作期保留额度。
-                qs = [q for q in (storm_queries or []) if q][: min(8, max(0, self.state.search_budget))]
-                storm_results = None
-                if not qs:
-                    logger.warning("[STORM辩论] 搜索预算不足，跳过")
-                else:
+            # STORM 属于主搜索多角度扩展，不占用补搜预算。
+            qs = [q for q in (storm_queries or []) if q][:8]
+            storm_results = None
+            if not qs:
+                logger.warning("[STORM辩论] 无可用查询，跳过")
+            else:
+                exempt = getattr(self.searcher, "supplement_budget_exempt", None)
+                storm_ctx = exempt() if callable(exempt) else nullcontext()
+                with storm_ctx:
                     storm_results = self.searcher.multi_search(
                         qs, max_results=2, workers=4, aggressive=True,
                         _trace_ctx={"call_site": "storm", "phase": "storm"},  # [Phase3 Step7] C9
@@ -3703,7 +3695,6 @@ class FusionResearchBot:
                 if storm_results:
                     logger.info(
                         f"[STORM辩论] 执行{len(qs)}条查询，补充{len(storm_results)}条素材"
-                        f"（预算剩{self.state.search_budget}）"
                     )
                     self._append_materials(storm_results)
                 else:
@@ -3757,8 +3748,10 @@ class FusionResearchBot:
                     call_kwargs["reserve_search"] = reserve_search
                 if accepts_trace_sink and deep_scrape_sink is not None:
                     call_kwargs["trace_sink"] = deep_scrape_sink
-                with self._hold_supplement_reserve():
-                    # [Phase4 P2-7] 深爬外部搜索同样不得耗尽写作期保留额度。
+                # 深爬属于主搜索增强抓取，不占用补搜预算。
+                exempt = getattr(self.searcher, "supplement_budget_exempt", None)
+                scrape_ctx = exempt() if callable(exempt) else nullcontext()
+                with scrape_ctx:
                     if call_kwargs:
                         scraped = deep_scrape_results(
                             scrape_input, self.cfg, **call_kwargs)
@@ -4591,12 +4584,34 @@ class FusionResearchBot:
         else:
             filtered = self.all_materials
 
+        # 主题锚定：聚类/简报只使用与调研任务相关的素材，避免跨行业研报主导大纲。
+        try:
+            relevant_filtered = [m for m in filtered if self._material_relevant(m)]
+        except Exception:
+            relevant_filtered = list(filtered)
+        if relevant_filtered and len(relevant_filtered) < len(filtered):
+            logger.info(
+                "主题锚定: 聚类前剔除 %d 条与任务无关素材，剩余 %d 条",
+                len(filtered) - len(relevant_filtered), len(relevant_filtered))
+            filtered = relevant_filtered
+        elif not relevant_filtered:
+            logger.warning(
+                "主题锚定: 未识别到主题相关素材，保留原素材并在大纲提示中强制锚定任务主题")
+
+        def _raw_briefing():
+            """回退列表：只列主题相关素材，并保留 all_materials 的全局 1 起始编号。"""
+            relevant_all = [m for m in self.all_materials if self._material_relevant(m)]
+            if not relevant_all:
+                relevant_all = list(self.all_materials)
+            idx_by_obj = {id(m): i + 1 for i, m in enumerate(self.all_materials)}
+            return "\n".join([
+                f"[{idx_by_obj.get(id(m), 1)}] {m.title}: {m.content[:250]}"
+                for m in relevant_all[:40]
+            ])
+
         if len(filtered) < 5:
             logger.warning("素材过少 (<5)，回退到原始模式")
-            return "\n".join([
-                f"[{i+1}] {m.title}: {m.content[:250]}"
-                for i, m in enumerate(self.all_materials[:40])
-            ])
+            return _raw_briefing()
 
         # 2. 聚类
         try:
@@ -4607,17 +4622,11 @@ class FusionResearchBot:
             )
         except Exception as e:
             logger.warning("聚类失败: %s，回退到原始模式", e)
-            return "\n".join([
-                f"[{i+1}] {m.title}: {m.content[:250]}"
-                for i, m in enumerate(self.all_materials[:40])
-            ])
+            return _raw_briefing()
 
         if not clusters:
             logger.warning("聚类结果为空，回退到原始模式")
-            return "\n".join([
-                f"[{i+1}] {m.title}: {m.content[:250]}"
-                for i, m in enumerate(self.all_materials[:40])
-            ])
+            return _raw_briefing()
 
         # 3. LLM 命名簇
         self._clusterer.name_clusters_with_llm(clusters, llm=self.llm)
@@ -4701,14 +4710,27 @@ class FusionResearchBot:
             else:
                 skeleton_fallback = "no_report"
 
+        task_topic = (
+            getattr(self, "refined_task", "") or getattr(self, "raw_task", "") or ""
+        ).strip()
+        topic_keywords = list(
+            getattr(self, "topic_keywords", None) or self._task_anchors(task_topic)
+        )[:8]
+
         # 素材分层注入 — 素材足够多时自动聚类并生成简报
         if len(self.all_materials) >= 10:
             mats_summary = self._build_cluster_briefing()
         else:
-            # 原逻辑：前40条×250字
+            # 原逻辑：前40条×250字；只列主题相关素材并保留全局编号
+            pairs = [
+                (i + 1, m) for i, m in enumerate(self.all_materials[:40])
+                if self._material_relevant(m, task_topic)
+            ]
+            if not pairs:
+                pairs = [(i + 1, m) for i, m in enumerate(self.all_materials[:40])]
             mats_summary = "\n".join([
-                f"[{i+1}] {m.title}: {m.content[:250]}"
-                for i, m in enumerate(self.all_materials[:40])
+                f"[{i}] {m.title}: {m.content[:250]}"
+                for i, m in pairs
             ])
 
         max_pages = int(self.cfg.get("max_pages", 15))
@@ -4741,9 +4763,19 @@ class FusionResearchBot:
                 "除非能在对应本地素材中找到。\n"
             )
 
+        topic_block = ""
+        if task_topic:
+            topic_block = (
+                f"【调研任务】{task_topic[:600]}\n"
+                f"【主题关键词】{'、'.join(topic_keywords)}\n"
+                "【主题锚定强制约束】\n"
+                "1. 报告必须严格围绕【调研任务】与【主题关键词】展开，章节标题与 thesis 必须直接服务于该任务。\n"
+                "2. 与任务主题无关的素材/簇（如其他行业或公司的研报、跨行业新闻）不得作为章节主题、不得单独成章、不得主导大纲；即使素材摘要中出现也必须忽略。\n"
+                "3. 只从与主题相关的素材中涌现章节，material_idxs 只绑定主题相关素材。\n"
+            )
         prompt = f"""【角色】资深商业分析师
 【任务】基于素材分布设计最优报告结构
-【素材摘要】{mats_summary}
+{topic_block}【素材摘要】{mats_summary}
 {skeleton_section}{resource_section}
 【强制约束——零容忍违反项】
 1. 章节数量由素材自然分布决定：小型4-6章，标准6-8章，大型8-12章，严禁强行凑数
@@ -4784,6 +4816,18 @@ class FusionResearchBot:
                 elif len(parsed) == 0:
                     logger.warning(f"[JSON解析] 返回空列表，重试...")
                 else:
+                    # 主题锚定校验：大纲标题/thesis 至少命中一个主题关键词，防止无关素材主导
+                    if topic_keywords:
+                        outline_text = " ".join(
+                            f"{ch.get('title', '')} {ch.get('thesis', '')}"
+                            for ch in parsed)
+                        if not any(kw and kw in outline_text for kw in topic_keywords):
+                            logger.warning(
+                                f"[主题锚定] 大纲未命中主题关键词 {topic_keywords}，重试...")
+                            if attempt < 3:
+                                outline_data = None
+                                continue
+                            logger.warning("[主题锚定] 重试后仍未命中主题关键词，保留当前大纲")
                     outline_data = parsed
                     # 校验material_idxs非空
                     empty_idxs = sum(1 for ch in outline_data if not ch.get("material_idxs"))
@@ -5689,7 +5733,8 @@ class FusionResearchBot:
             return True
         # 任务开始时提取的主题词优先；模型不可用时回退规则抽取
         anchors = getattr(self, "topic_keywords", None) or self._task_anchors(
-            reference or self.refined_task
+            reference or getattr(self, "refined_task", "")
+            or getattr(self, "raw_task", "")
         )
         if not anchors:
             return True

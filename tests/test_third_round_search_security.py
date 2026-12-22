@@ -523,7 +523,7 @@ def disable_gptr(monkeypatch, manager, adapter):
     monkeypatch.setattr(search_module, "DeepSeekAdapter", lambda *a, **k: adapter)
 
 
-def test_gptr_fallback_goes_thorough_on_reserve_and_dedup(monkeypatch):
+def test_gptr_fallback_exempts_supplement_budget_and_keeps_dedup(monkeypatch):
     budget = Budget(1)
     persisted = []
     manager = make_search_manager(budget, on_reserve=persisted.append)
@@ -533,14 +533,15 @@ def test_gptr_fallback_goes_thorough_on_reserve_and_dedup(monkeypatch):
     report = asyncio.run(manager.gptr.conduct_research("", "汽车"))
 
     assert report == ""
-    assert len(adapter.calls) == 1
-    assert budget.spent == 1 and budget.remaining == 0
-    assert len(persisted) == 1
-    assert manager.should_skip(persisted[0])
-    assert search_module.normalize_query(persisted[0]) in manager.searched_queries
+    assert len(adapter.calls) >= 1
+    assert budget.spent == 0 and budget.remaining == 1, "GPTR 回退不占用补搜预算"
+    assert persisted == []
+    executed = [q for q, _ in adapter.calls]
+    assert manager.should_skip(executed[0])
+    assert search_module.normalize_query(executed[0]) in manager.searched_queries
 
 
-def test_gptr_fallback_crash_keeps_reservation_and_callback_failure_does_not_refund(monkeypatch):
+def test_gptr_fallback_does_not_touch_budget_and_keeps_dedup_on_crash(monkeypatch):
     budget = Budget(3)
     persisted = []
 
@@ -555,15 +556,16 @@ def test_gptr_fallback_crash_keeps_reservation_and_callback_failure_does_not_ref
     asyncio.run(manager.gptr.conduct_research("", "汽车"))
 
     assert len(adapter.calls) == 3
-    assert budget.spent == 3 and budget.remaining == 0
-    assert len(persisted) == 3
+    assert budget.spent == 0 and budget.remaining == 3
+    assert persisted == []
     assert len(manager.searched_queries) == 3
-    # 崩溃/异常不得退回已预留额度，也不得允许同一查询再次执行。
-    assert manager.reserve_external_query(persisted[0][0]) is False
+    # 崩溃/异常不得允许同一查询再次执行（去重标记保留）。
+    first_query = adapter.calls[0][0]
+    assert manager.reserve_external_query(first_query) is False
     assert len(adapter.calls) == 3
 
 
-def test_gptr_fallback_skips_already_seen_query_and_uses_next_budget_item(monkeypatch):
+def test_gptr_fallback_skips_already_seen_query_without_budget_charge(monkeypatch):
     budget = Budget(3)
     manager = make_search_manager(budget)
     adapter = FailingSearchAdapter()
@@ -575,7 +577,7 @@ def test_gptr_fallback_skips_already_seen_query_and_uses_next_budget_item(monkey
     executed = [query for query, _ in adapter.calls]
     assert len(executed) == 2
     assert not any("竞争格局" in query for query in executed)
-    assert budget.spent == 2
+    assert budget.spent == 0 and budget.remaining == 3
 
 
 def test_fetch_url_enforces_configured_domain_blocklist():
