@@ -6065,7 +6065,7 @@ class FusionResearchBot:
                 if len(groups) == 1:
                     _record(sentence, [m.group(1) for m in groups[0]])
                 else:
-                    parts = re.split(r"((?:[。！？!?；;，,、]|-\s+))", sentence)
+                    parts = self._split_citation_clauses(sentence)
                     for part in parts:
                         if not part.strip() or not _CITATION_RE.search(part):
                             continue
@@ -6093,6 +6093,49 @@ class FusionResearchBot:
         if idx <= 0 or (limit and idx > limit):
             return None
         return idx
+
+    @staticmethod
+    def _split_citation_clauses(text: str):
+        """按逗号/顿号/列表符切分句内分句，但保留数字千分位逗号（3,341）不切。"""
+        parts = []
+        buf = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch in "，,、":
+                is_thousand = False
+                if ch in ",，" and i > 0 and text[i - 1].isdigit():
+                    j = i + 1
+                    digits = 0
+                    while j < n and text[j].isdigit() and digits < 4:
+                        digits += 1
+                        j += 1
+                    if digits == 3 and (j >= n or not text[j].isdigit()):
+                        is_thousand = True
+                if is_thousand:
+                    buf.append(ch)
+                    i += 1
+                    continue
+                parts.append("".join(buf))
+                buf = []
+                parts.append(ch)
+                i += 1
+                continue
+            if ch == "-" and i + 1 < n and text[i + 1].isspace():
+                parts.append("".join(buf))
+                buf = []
+                j = i + 1
+                while j < n and text[j].isspace():
+                    j += 1
+                parts.append(text[i:j])
+                i = j
+                continue
+            buf.append(ch)
+            i += 1
+        if buf:
+            parts.append("".join(buf))
+        return parts
 
     def _merge_chapter_citation_refs(self, text: str) -> None:
         """把本章已引用数字的映射累积到全报告，供后续章节复述继承（唯一编号才继承）。"""
@@ -6162,7 +6205,7 @@ class FusionResearchBot:
                 return None
             return self._refs_from_inherited_tokens(tokens, global_refs, limit)
 
-        def _resolve(clause: str):
+        def _resolve(clause: str, same_ref=None):
             match_text = re.sub(r"(?:19|20)\d{2}\s*年?", " ", clause)
             # 忽略未知量纲（如温度 -30℃、压力 MPa）对可核验指标匹配的干扰。
             tokens = [
@@ -6174,6 +6217,13 @@ class FusionResearchBot:
             inherited = _inherited_for(tokens)
             if inherited:
                 return inherited
+            # 同句/同行只有唯一引用编号时，若该编号素材可核验本分句全部数字，
+            # 补同一编号（写作层常在整句只标一处引用）。
+            if same_ref:
+                same_tokens = ref_tokens.get(same_ref) or []
+                if same_tokens and all(
+                        self._citation_token_in_ref(tok, same_tokens) for tok in tokens):
+                    return same_ref
             matched = []
             for display, mat_tokens in candidates:
                 if all(self._citation_token_in_ref(tok, mat_tokens) for tok in tokens):
@@ -6206,6 +6256,11 @@ class FusionResearchBot:
                     out_lines.append(raw_line)
                     continue
                 cells = line.split("|")
+                row_refs = sorted({
+                    int(m.group(1)) for m in _CITATION_RE.finditer(line)
+                    if m.group(1).isdigit()
+                })
+                row_same_ref = row_refs[0] if len(row_refs) == 1 else None
                 for i, cell in enumerate(cells):
                     if not cell.strip() or _CITATION_RE.search(cell) \
                             or skip_clause_re.search(cell):
@@ -6213,7 +6268,7 @@ class FusionResearchBot:
                     match_text = re.sub(r"(?:19|20)\d{2}\s*年?", " ", cell)
                     if not _extract_number_tokens(match_text):
                         continue
-                    idx = _resolve(cell)
+                    idx = _resolve(cell, row_same_ref)
                     if idx:
                         cells[i] = _append_citation(cell, idx)
                         changed = True
@@ -6225,7 +6280,12 @@ class FusionResearchBot:
                     continue
                 if skip_clause_re.search(sentence):
                     continue
-                clauses = re.split(r"((?:[，,、]|-\s+))", sentence)
+                sentence_refs = sorted({
+                    int(m.group(1)) for m in _CITATION_RE.finditer(sentence)
+                    if m.group(1).isdigit()
+                })
+                same_ref = sentence_refs[0] if len(sentence_refs) == 1 else None
+                clauses = self._split_citation_clauses(sentence)
                 for ci, part in enumerate(clauses):
                     if not part or re.fullmatch(r"(?:[，,、]|-\s+)", part):
                         continue
@@ -6234,7 +6294,7 @@ class FusionResearchBot:
                     match_text = re.sub(r"(?:19|20)\d{2}\s*年?", " ", part)
                     if not _extract_number_tokens(match_text):
                         continue
-                    idx = _resolve(part)
+                    idx = _resolve(part, same_ref)
                     if idx:
                         clauses[ci] = _append_citation(part, idx)
                         changed = True

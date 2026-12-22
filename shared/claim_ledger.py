@@ -864,17 +864,36 @@ def _citation_path_crosses_fact_boundary(text: str) -> bool:
     return False
 
 
+def _is_thousands_separator(text: str, pos: int) -> bool:
+    """数字千分位逗号（如 3,341）不是事实分句边界。"""
+    if pos <= 0 or pos + 1 >= len(text) or text[pos] not in ",，":
+        return False
+    if not text[pos - 1].isdigit():
+        return False
+    probe = pos + 1
+    digits = 0
+    while probe < len(text) and text[probe].isdigit() and digits < 4:
+        digits += 1
+        probe += 1
+    return digits == 3 and (probe >= len(text) or not text[probe].isdigit())
+
+
 def _claim_clause_bounds(text: str, anchor_start: int, anchor_end: int):
     """返回声明锚点所在事实片段的起点、终点及前一片段起点。"""
     clause_start = 0
     previous_clause_start = 0
     for boundary in _FACT_BOUNDARY_RE.finditer(text[:anchor_start]):
+        if boundary.group(0) in ",，" and _is_thousands_separator(text, boundary.start()):
+            continue
         previous_clause_start = clause_start
         clause_start = boundary.end()
     clause_end = len(text)
-    boundary_after = _FACT_BOUNDARY_RE.search(text[anchor_end:])
-    if boundary_after:
-        clause_end = anchor_end + boundary_after.start()
+    for boundary in _FACT_BOUNDARY_RE.finditer(text[anchor_end:]):
+        abs_pos = anchor_end + boundary.start()
+        if boundary.group(0) in ",，" and _is_thousands_separator(text, abs_pos):
+            continue
+        clause_end = abs_pos
+        break
     return previous_clause_start, clause_start, clause_end
 
 
@@ -1327,7 +1346,13 @@ def extract_claims_from_llm(
     body = text
     if json_match:
         body = text[:json_match.start()] + text[json_match.end():]
-    raw_sentences = re.split(r'(?<=[。！？；\n])', body)
+    raw_sentences = []
+    for body_line in body.splitlines(keepends=True):
+        if body_line.strip().startswith("|"):
+            # 表格整行作为一个句子，避免分号/句号把行切断导致单元格引用错位。
+            raw_sentences.append(body_line)
+        else:
+            raw_sentences.extend(re.split(r'(?<=[。！？；])', body_line))
     sentences = []
     for part in raw_sentences:
         # “事实。[1]”会在句号后切开；只含引用的片段应并回前一事实。
@@ -1356,6 +1381,25 @@ def extract_claims_from_llm(
         clean_parts.append(sentence[cursor:])
         clean_positions.extend(range(cursor, len(sentence)))
         clean = "".join(clean_parts)
+        # 数字千分位逗号（如 3,341件）不是事实分句边界：从 clean 中删除并
+        # 同步清理位置映射，避免被截成“341件”并丢失原引用归属。
+        if "," in clean or "，" in clean:
+            filtered_chars = []
+            filtered_positions = []
+            clean_len = len(clean)
+            for char_idx, char in enumerate(clean):
+                if char in ",，" and char_idx > 0 and clean[char_idx - 1].isdigit():
+                    probe = char_idx + 1
+                    digits = 0
+                    while probe < clean_len and clean[probe].isdigit() and digits < 4:
+                        digits += 1
+                        probe += 1
+                    if digits == 3 and (probe >= clean_len or not clean[probe].isdigit()):
+                        continue
+                filtered_chars.append(char)
+                filtered_positions.append(clean_positions[char_idx])
+            clean = "".join(filtered_chars)
+            clean_positions = filtered_positions
         accepted_spans = []
 
         for pattern in _GENERIC_METRIC_PATTERNS:

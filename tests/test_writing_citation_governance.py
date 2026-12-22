@@ -152,6 +152,49 @@ def test_resource_link_block_strips_number_prefix_and_extracts_reliability():
     assert sources[1]["reliability"] == "高"
 
 
+def test_thousands_separator_not_truncated_and_backfilled():
+    from shared.claim_ledger import ClaimLedger, extract_claims_from_llm
+    m = SearchResult(
+        title="专利分析", url="https://p",
+        content="中国全固态电池新公开专利占全球44%，固态锂电池专利申请量3,341件，日本3,225件。")
+    bot = _bare_bot(all_materials=[m], _chapter_ref_material_limit=1, _cited_value_refs={})
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}]
+    text = "中国新公开专利占全球44%，固态锂电池专利申请量达3,341件，日本为3,225件[1]。\n"
+    out = bot._backfill_chapter_citations(text, tm)
+    assert "44%[1]，" in out
+    assert "3,341件[1]，" in out
+    assert "3,225件[1]。" in out
+    claims = extract_claims_from_llm(
+        text=out, writer="test.thousand", ledger=ClaimLedger(),
+        materials=[m], max_claims=20)
+    values = [c.value for c in claims]
+    assert "3341件" in values and "3225件" in values
+    assert "341件" not in values and "225件" not in values
+    for claim in claims:
+        assert claim.status.value == "supported", claim.value
+        assert not claim.meta.get("number_miss"), claim.value
+
+
+def test_table_row_and_shared_sentence_citation_binding():
+    from shared.claim_ledger import ClaimLedger, extract_claims_from_llm
+    m = SearchResult(
+        title="专利", url="https://p",
+        content="中国固态锂电池专利申请量3,341件；高价值专利1,471件；优先权人申请480件；日本3,225件；美国3,860件，韩国2,185件。")
+    text = (
+        "| 中国 | 固态锂电池专利申请量3,341件；高价值专利1,471件；优先权人申请480件[1] | [1] |\n"
+        "中国专利申请量达3,341件，日本（3,225件）同处前列[1]。\n"
+        "美国（3,860件）和韩国（2,185件）紧随其后[1]。\n"
+    )
+    claims = extract_claims_from_llm(
+        text=text, writer="test.table", ledger=ClaimLedger(), materials=[m], max_claims=30)
+    values = {c.value for c in claims}
+    assert "341件" not in values and "471件" not in values
+    for val in ("3341件", "1471件", "480件", "3225件", "3860件", "2185件"):
+        claim = next(c for c in claims if c.value == val)
+        assert claim.status.value == "supported", (val, claim.status, claim.meta.get("citation_indices"))
+        assert claim.meta["citation_indices"] == [1]
+
+
 def test_writer_chapter_prompt_contains_citation_governance_rules():
     material = SearchResult(
         title="华泰证券《无糖茶》", url="https://example.com/a",
