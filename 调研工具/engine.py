@@ -1202,6 +1202,18 @@ def _gptr_resource_contribution_brief(text, limit=70):
     return value[:limit]
 
 
+def _gptr_qualitative_text(text, limit=60):
+    """去除数值后的定性描述：只保留不含数字的分句，避免资源评估数字泄入提示词。"""
+    value = _gptr_resource_contribution_brief(text, limit * 2)
+    if not value:
+        return ""
+    parts = [part.strip() for part in re.split(r"[；;，,]", value) if part.strip()]
+    qualitative = [part for part in parts if not re.search(r"\d", part)]
+    if not qualitative:
+        return ""
+    return "，".join(qualitative)[:limit]
+
+
 def _build_gptr_resource_digest(payload, max_chars=_GPTR_RESOURCE_DIGEST_MAX_CHARS):
     """把信源评估压缩为 ≤max_chars 的大纲注入摘要；无有效信源返回空串。"""
     sources = (payload or {}).get("sources") if isinstance(payload, dict) else None
@@ -1225,7 +1237,7 @@ def _build_gptr_resource_digest(payload, max_chars=_GPTR_RESOURCE_DIGEST_MAX_CHA
         tag = badge
         if reliability and reliability.upper() not in badge.upper():
             tag = f"{badge}｜{reliability}"
-        contribution = _gptr_resource_contribution_brief(src.get("contribution") or "", 70)
+        contribution = _gptr_qualitative_text(src.get("contribution") or "", 70)
         domain = _gptr_url_domain(src.get("url"))
         title = _gptr_clean_inline(src.get("title") or "未命名信源")[:60]
         suffix = f"（{domain}）" if domain else ""
@@ -1236,8 +1248,15 @@ def _build_gptr_resource_digest(payload, max_chars=_GPTR_RESOURCE_DIGEST_MAX_CHA
             break
         lines.append(line)
         used += 1 + len(line)
-    caveats = [c for c in (payload.get("caveats") or []) if c][:2]
-    gaps = [g for g in (payload.get("gaps") or []) if g][:2]
+    # 口径提示/缺口同样只保留不含数字的定性条目，避免资源评估数字泄入提示词。
+    caveats = [
+        str(c) for c in (payload.get("caveats") or [])
+        if c and not re.search(r"\d", str(c))
+    ][:2]
+    gaps = [
+        str(g) for g in (payload.get("gaps") or [])
+        if g and not re.search(r"\d", str(g))
+    ][:2]
     if caveats:
         line = "口径提示：" + "；".join(c[:50] for c in caveats)
         if used + 1 + len(line) <= max_chars:
@@ -1902,7 +1921,11 @@ class FusionResearchBot:
         title = match.group(1).strip() if match else ""
         normalized = re.sub(r"[\s:：、，,。.\-—–()（）]+", "", title)
         markers = ("参考文献与数据来源", "数据可靠性声明", "研究声明", "免责声明")
-        return any(normalized == marker for marker in markers)
+        if any(normalized == marker or normalized.endswith(marker) for marker in markers):
+            return True
+        # 元总结章节不是正文事实论断（如“可复用模式提炼/方法论”），不计入门禁分母。
+        meta_markers = ("可复用模式提炼", "模式提炼", "方法论提炼", "方法论总结")
+        return any(normalized.endswith(marker) for marker in meta_markers)
 
     def _extract_report_claims(self):
         """用确定性提取器从报告各章提取声明并注册到账本。"""
@@ -1918,6 +1941,15 @@ class FusionResearchBot:
         skipped_ai = 0
         eligible_chapters = 0
         self._report_claim_count = 0
+        max_claims = 60
+        cfg = getattr(self, "cfg", None)
+        if isinstance(cfg, dict) and cfg.get("claim_max_per_chapter") is not None:
+            try:
+                configured = int(cfg.get("claim_max_per_chapter"))
+                if configured >= 1:
+                    max_claims = configured
+            except (TypeError, ValueError):
+                pass
         for i, chapter in enumerate(self.chapters_md):
             # AI 训练知识章节没有外部来源，不计入无来源声明，避免门禁误伤
             if "【AI训练知识】" in chapter:
@@ -1932,7 +1964,7 @@ class FusionResearchBot:
                 default_source="报告未标注引用",
                 ledger=self.claim_ledger,
                 materials=self.all_materials,
-                max_claims=30,
+                max_claims=max_claims,
             )
             # extract_claims_from_llm 内部已注册到 ledger
             total_extracted += len(claims)
@@ -4405,7 +4437,7 @@ class FusionResearchBot:
                 tag = badge if (not label or label.upper() in badge.upper()) else f"{badge}｜{label}"
                 title = _gptr_clean_inline(src.get("title") or "")[:50]
                 url = str(src.get("url") or "")
-                contribution = _gptr_resource_contribution_brief(
+                contribution = _gptr_qualitative_text(
                     src.get("contribution") or "", 60)
                 line = f"- {tag}｜{title}"
                 if contribution:
@@ -5998,6 +6030,7 @@ class FusionResearchBot:
 【本章目标】约{target_pages}页，正文不少于{target_words}字（不含标题与空白）
 【素材列表】{mt}{resource_hint}
 【铁律】基于素材写，标注编号，每个小节最多1个表格，案例四要素，严禁套话
+【引用规则】每个含数字的句子/表格行/标题都必须带 [n] 引用；表格行在行内或来源列标 [n]；标题/加粗句不得引入正文未出现的新数字；复述已引用数字时须带同一 [n]。
 【自述素材】标[企业自述]的素材只用于描述友商在做什么，不得用于论证市场规模、增速或行业趋势；引用其数字须注明“企业自述”
 {dr}"""
             draft = self._sanitize_chapter_output(self._agent_call("writer", [{"role":"user","content":p}], max_tokens=writer_tokens))
@@ -8425,6 +8458,35 @@ class FusionResearchBot:
             return True
         return any(s in (content or "") for s in relevant)
 
+    def _cross_chapter_fix_allowed(self, old: str, new: str) -> bool:
+        """跨章修正应用前的确定性校验：不得注入无引用或来源外的新数值。"""
+        try:
+            from shared.claim_ledger import _extract_number_tokens, _numbers_match_tokens
+            if not _extract_number_tokens(new):
+                return True
+            if not re.search(r"\[\d+\]", new):
+                return False
+            corpus = [old or ""]
+            for match in re.finditer(r"\[(\d+)\]", old or ""):
+                try:
+                    idx = int(match.group(1))
+                except ValueError:
+                    continue
+                if 1 <= idx <= len(self.all_materials or []):
+                    material = self.all_materials[idx - 1]
+                    content = (
+                        material.get("content", "")
+                        if isinstance(material, dict)
+                        else getattr(material, "content", ""))
+                    if content:
+                        corpus.append(str(content))
+            tokens = []
+            for text in corpus:
+                tokens.extend(_extract_number_tokens(text))
+            return _numbers_match_tokens(new, tokens)
+        except Exception:
+            return False
+
     def _fix_cross_chapter_conflicts(self, issues: List[Dict]) -> int:
         """对跨章数据矛盾做一次尽力修正：LLM 给出句子级替换，确定性应用到章节。
 
@@ -8478,7 +8540,8 @@ class FusionResearchBot:
 1. old 必须与章节原文完全一致，包含标点；
 2. new 只调整矛盾数值或补充口径说明，不改变原意；
 3. 无法判断哪个数值正确时，改为范围表述或删除绝对数值；
-4. 没有可修正的句子就返回 {{"fixes":[]}}。"""
+4. 没有可修正的句子就返回 {{"fixes":[]}}；
+5. new 必须保留 old 中的 [n] 引用标记；若新增或改写数值，必须能在 old 或其引用素材中核对到并保留/附带 [n]；无法核对时改为不带数字的定性表述，不得新增无 [n] 的数值。"""
             try:
                 raw = self._agent_call(
                     "editor", [{"role": "user", "content": prompt}],
@@ -8489,6 +8552,11 @@ class FusionResearchBot:
                     old = str(fix.get("old", "")).strip()
                     new = str(fix.get("new", "")).strip()
                     if old and new and old != new and old in content:
+                        if not self._cross_chapter_fix_allowed(old, new):
+                            logger.warning(
+                                f"[跨章修正] 第{ch_no}章拒绝可能引入无引用数值的修正: "
+                                f"{new[:80]}")
+                            continue
                         content = content.replace(old, new, 1)
                         applied += 1
                 self.chapters_md[ch_no - 1] = content

@@ -725,8 +725,10 @@ _GENERIC_METRIC_PATTERNS = [
     rf'\d+(?:\.\d+)?\s*(?:亿|万|千)(?!\s*(?:{_COVERED_METRIC_UNIT_RE}))',
     # 百分比与百分比区间
     r'\d+(?:\.\d+)?\s*%\s*(?:[-~～至—–]\s*\d+(?:\.\d+)?\s*%)?',
+    # 百分点（必须在数量“个”之前，避免 164.6个百分点 被截成 164.6个）
+    r'\d+(?:\.\d+)?\s*个百分点',
     # 数量、门店、人群、时长（长单位放前面，避免“个月/家门店”被截断）
-    rf'(?<!第)\d+(?:\.\d+)?\s*(?:亿|万|千)?\s*(?:{_QUANTITY_UNIT_RE})',
+    rf'(?<!第)\d+(?:\.\d+)?\s*(?:亿|万|千)?\s*(?:{_QUANTITY_UNIT_RE})(?!百分点)',
     # 排名
     r'第\s*\d+\s*[名位]',
 ]
@@ -872,6 +874,75 @@ def _deduplicate_adjacent_citation_indices(indices: List) -> tuple:
     return normalized, duplicate_count
 
 
+def _strip_parenthetical_notes(text: str) -> str:
+    """移除不含数字/引用/句末标点的纯说明括注，避免其阻断引用归属。
+
+    例：“（该来源为未评级信源，仅作选材参考）”可移除；
+    “（乙为20家[2]）”含数字与引用，不移除，仍按嵌套边界处理。
+    """
+    return re.sub(
+        r"[（(][^（）()。！？；;\d\[\]]{0,80}[）)]", "", text or "")
+
+
+def _citation_indices_for_table_row(
+    text: str, claim_value: str, anchor: tuple
+) -> List:
+    """表格行引用绑定：先同单元格，再向右寻找纯引用/来源标注单元格。
+
+    - 同单元格内沿用现有局部绑定（锚点右侧/并列指标）；
+    - 向右跳过无引用的说明列；遇到来源标注列（残余为空或短且无数字）绑定；
+    - 遇到含其他事实/数值的引用列则停止，避免跨列借用（如“乙为20家[2]”）。
+    """
+    cells = [(m.start(), m.end(), m.group(0)) for m in re.finditer(r"[^|]+", text or "")]
+    if not cells:
+        return []
+    anchor_start, anchor_end = anchor
+    anchor_idx = None
+    for i, (start, end, _) in enumerate(cells):
+        if start <= anchor_start < end:
+            anchor_idx = i
+            break
+    if anchor_idx is None:
+        anchor_idx = next(
+            (i for i, (start, _, _) in enumerate(cells) if start >= anchor_start), 0)
+    cell_start, _, cell_text = cells[anchor_idx]
+    local_anchor = (
+        max(0, anchor_start - cell_start),
+        max(0, min(len(cell_text), anchor_end - cell_start)),
+    )
+    # 1) 同一单元格内：沿用现有局部绑定（锚点右侧/并列指标）。
+    local_indices = _citation_indices_for_claim(
+        cell_text, claim_value, anchor_span=local_anchor)
+    if local_indices:
+        return local_indices
+    # 2) 向右扫描：跳过无引用的说明列；遇到来源标注列则绑定，遇到事实列则停止。
+    for _, _, next_text in cells[anchor_idx + 1:]:
+        matches = list(_CITATION_RE.finditer(next_text))
+        if not matches:
+            continue
+        first, last = matches[0], matches[-1]
+        suffix = next_text[last.end():]
+        if suffix.strip(" \t\r\n。！？!?）)]}】〕〗〙〛」』｝"):
+            # 引用后还有正文，不是纯来源标注列。
+            return []
+        residual = _CITATION_RE.sub("", next_text).strip(
+            " \t\r\n。！？!?：:，,；;、-—–（）()[]【】")
+        if residual and (len(residual) > 12 or re.search(r"\d", residual)):
+            # 其他事实列（含数值/较长描述），不得把它的引用借给锚点。
+            return []
+        group = [first]
+        for match in matches[1:]:
+            if not next_text[group[-1].end():match.start()].strip():
+                group.append(match)
+            else:
+                break
+        return [
+            m.group(1) if m.group(1).startswith("mat_") else int(m.group(1))
+            for m in group
+        ]
+    return []
+
+
 def _citation_indices_for_claim(
     sentence: str,
     claim_value: str = "",
@@ -897,16 +968,13 @@ def _citation_indices_for_claim(
         # 无法定位时维持旧的兼容行为，不凭空丢弃原有引用。
         raw = matches[0].group(1)
         return [raw if raw.startswith("mat_") else int(raw)]
+    if "|" in text:
+        return _citation_indices_for_table_row(text, claim_value, anchor)
     anchor_start, anchor_end = anchor
-    first_match, last_match = matches[0], matches[-1]
+    first_match = matches[0]
     only_one_group = all(
         not text[matches[i].end():matches[i + 1].start()].strip()
         for i in range(len(matches) - 1)
-    )
-    trailing = text[last_match.end():]
-    single_terminal_group = (
-        only_one_group
-        and not trailing.strip(" \t\r\n。！？!?）)]}】〕〗〙〛」』｝|")
     )
     # 注意：此处不得提前按新边界返回。下面的局部片段、句末标点兼容和
     # 句首归因均为 HEAD 既有行为；严格边界只约束新增的全句末组回退。
@@ -940,22 +1008,38 @@ def _citation_indices_for_claim(
             if previous:
                 local = previous[-1:]
     if not local:
-        # 仅在整句只有一组相邻引用、位于真正句末且锚点在其之前时，
-        # 允许它覆盖同一句中较早的并列指标（如“规模…，增速…[60]。”）。
-        # 多组引用、引用后仍有正文、锚点在引用之后均不猜测。
+        # 整句只有一组引用且锚点在其之前：即使引用后还有说明分句/分号，
+        # 只要锚点到引用之间不跨句末/分号/引号等边界（纯说明括注先剔除），
+        # 仍归属该组。多组引用仅在锚点到最近组之间无其他数值时绑定最近组，
+        # 避免把后一事实的引用借给前一事实（如“甲100亿元，乙20亿元[2]”）。
         between_anchor_and_group = text[anchor_end:first_match.start()]
-        same_terminal_sentence = not _citation_path_crosses_fact_boundary(
-            between_anchor_and_group
-        )
-        if (
-            single_terminal_group
-            and same_terminal_sentence
-            and anchor_end <= first_match.start()
-        ):
-            return [
-                m.group(1) if m.group(1).startswith("mat_") else int(m.group(1))
-                for m in matches
-            ]
+        sanitized_between = _strip_parenthetical_notes(between_anchor_and_group)
+        same_sentence = not _citation_path_crosses_fact_boundary(sanitized_between)
+        if anchor_end <= first_match.start() and same_sentence:
+            if only_one_group:
+                return [
+                    m.group(1) if m.group(1).startswith("mat_") else int(m.group(1))
+                    for m in matches
+                ]
+            groups = []
+            current = [matches[0]]
+            for match in matches[1:]:
+                if not text[current[-1].end():match.start()].strip():
+                    current.append(match)
+                else:
+                    groups.append(current)
+                    current = [match]
+            groups.append(current)
+            right_groups = [g for g in groups if g[0].start() >= anchor_end]
+            if right_groups:
+                nearest = min(right_groups, key=lambda g: g[0].start() - anchor_end)
+                between = _strip_parenthetical_notes(text[anchor_end:nearest[0].start()])
+                if (not _citation_path_crosses_fact_boundary(between)
+                        and not re.search(r"\d", between)):
+                    return [
+                        m.group(1) if m.group(1).startswith("mat_") else int(m.group(1))
+                        for m in nearest
+                    ]
         return []
 
     groups = []

@@ -687,3 +687,51 @@ def test_gate_treats_non_report_only_ledger_as_no_report_claims():
     assert result.no_claims is True
     assert result.missing_claims is True
     assert result.passed is False
+
+
+def test_table_row_binds_via_source_column():
+    row = "| 国标项目周期 | 15个月 | 工信部提出并归口，中国电子技术标准化研究院起草 | [7] |"
+    assert _citation_indices_for_claim(row, "15个月") == [7]
+    row2 = (
+        "| 中国固态电池市场规模 | 约197亿元，同比增长107.4% | "
+        "市场规模（差异164.6个百分点） | 共研网[2] |"
+    )
+    assert _citation_indices_for_claim(row2, "197亿元") == [2]
+    assert _citation_indices_for_claim(row2, "107.4%") == [2]
+    row3 = "| 联赢激光全固态中试线设备客户数 | 2家行业头部客户 | 客户数口径 | [58] |"
+    assert _citation_indices_for_claim(row3, "2家") == [58]
+    row4 = "| 甲为100亿元， | 乙为20家[2] |"
+    assert _citation_indices_for_claim(row4, "100亿元") == []
+
+
+def test_citation_fallback_allows_trailing_note_and_semicolon():
+    s1 = "该路线成本约200万元/吨[87]，但仍远高于氧化物路线主要原料成本。"
+    assert _citation_indices_for_claim(s1, "200万元") == [87]
+    s2 = "从区域格局看，亚太贡献全球73%产能，中国、日本、韩国主导[52]；"
+    assert _citation_indices_for_claim(s2, "73%") == [52]
+
+
+def test_citation_fallback_strips_explanatory_parenthetical_only():
+    s = "Li₂S占硫化物电解质材料成本约70%—88%（该来源为未评级信源，仅作选材参考）[7]。"
+    assert _citation_indices_for_claim(s, "70%—88%") == [7]
+    assert _citation_indices_for_claim("甲为100亿元，（乙为20家[2]）。", "100亿元") == []
+
+
+def test_citation_fallback_binds_adjacent_group_but_not_other_facts():
+    s = "液态电解质质量占比5%已远低于国家标准规定的判定阈值[77][78]。"
+    assert _citation_indices_for_claim(s, "5%") == [77, 78]
+    assert _citation_indices_for_claim(
+        "甲为100亿元，乙为20亿元[2]，丙为30亿元[3]。", "100亿元") == []
+
+
+def test_percentage_point_claim_not_truncated_to_quantity():
+    claims = extract_claims_from_llm(
+        "两者增速差异达164.6个百分点，口径差异明显。",
+        writer="test.pp",
+        ledger=ClaimLedger(),
+        materials=[],
+        max_claims=10,
+    )
+    values = [claim.value for claim in claims]
+    assert "164.6个百分点" in values
+    assert "164.6个" not in values

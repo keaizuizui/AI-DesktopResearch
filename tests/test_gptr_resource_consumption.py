@@ -697,6 +697,28 @@ def test_chapter_resource_hint_matches_topic_and_bounds(tmp_path):
     assert bot._build_chapter_resource_hint({"title": "", "points": []}) != ""
 
 
+def test_resource_digest_and_hint_strip_numeric_contribution(tmp_path):
+    payload = desktop_engine._parse_gptr_resource_sources(_RESOURCE_REPORT)
+    digest = desktop_engine._build_gptr_resource_digest(payload)
+    assert "22%" not in digest
+    assert "10.94个百分点" not in digest
+    assert "368.47亿元" not in digest
+    assert "华泰证券" in digest
+    bot = _bare_bot(
+        cfg={"output_dir": str(tmp_path)},
+        all_materials=[],
+        memory=None,
+        _save_materials=lambda: None,
+    )
+    bot._adopt_gptr_resource_report(_RESOURCE_REPORT)
+    hint = bot._build_chapter_resource_hint(
+        {"title": "无糖茶市场规模与竞争格局", "points": ["渗透率与市占率"]})
+    assert "22%" not in hint
+    assert "10.94个百分点" not in hint
+    assert "不得直接引用" in hint
+    assert "华泰证券" in hint or "中泰证券" in hint
+
+
 def test_chapter_resource_hint_empty_without_sources(tmp_path):
     bot = _bare_bot(
         cfg={"output_dir": str(tmp_path)},

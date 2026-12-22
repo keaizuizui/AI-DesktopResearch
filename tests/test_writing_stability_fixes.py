@@ -374,7 +374,7 @@ def test_editorial_review_chapters_retries_length_truncated_candidate():
 def test_cross_chapter_conflict_fix_is_applied_and_recorded():
     padding = "公开资料显示行业结构持续调整，企业合规投入稳步增加。"
     chapters = [
-        "### 第一章\n\n2025 年行业规模增速为 10.0%，头部企业保持领先。" + padding * 3,
+        "### 第一章\n\n2025 年行业规模增速为 10.0%[1]，头部企业保持领先。" + padding * 3,
         "### 第二章\n\n2025 年行业规模增速为 80.0%，区域差异明显。" + padding * 3,
     ]
     issue = {
@@ -387,12 +387,13 @@ def test_cross_chapter_conflict_fix_is_applied_and_recorded():
     def agent_call(role, messages, **kwargs):
         prompts.append(messages[0]["content"])
         return json.dumps({"fixes": [{
-            "old": "2025 年行业规模增速为 10.0%，头部企业保持领先。",
-            "new": "2025 年行业规模增速在 10.0%–80.0% 区间，头部企业保持领先。",
+            "old": "2025 年行业规模增速为 10.0%[1]，头部企业保持领先。",
+            "new": "2025 年行业规模增速在 10.0%–80.0% 区间[1]，头部企业保持领先。",
         }]}, ensure_ascii=False)
 
     bot = bare_bot(
         chapters_md=list(chapters),
+        all_materials=[{"content": "2025年行业规模增速为10.0%至80.0%。"}],
         llm=SimpleNamespace(available=True),
         _agent_call=agent_call,
     )
@@ -409,7 +410,7 @@ def test_cross_chapter_conflict_fix_is_applied_and_recorded():
 def test_cross_chapter_conflict_fix_keeps_remaining_issue_unresolved():
     padding = "公开资料显示行业结构持续调整，企业合规投入稳步增加。"
     chapters = [
-        "### 第一章\n\n2025 年行业规模增速为 10.0%，头部企业保持领先。"
+        "### 第一章\n\n2025 年行业规模增速为 10.0%[1]，头部企业保持领先。"
         "2024 年营收增速为 90.0%，区域差异明显。" + padding * 3,
     ]
     issue_fixed = {
@@ -425,12 +426,13 @@ def test_cross_chapter_conflict_fix_keeps_remaining_issue_unresolved():
 
     def agent_call(role, messages, **kwargs):
         return json.dumps({"fixes": [{
-            "old": "2025 年行业规模增速为 10.0%，头部企业保持领先。",
-            "new": "2025 年行业规模增速在 10.0%–80.0% 区间，头部企业保持领先。",
+            "old": "2025 年行业规模增速为 10.0%[1]，头部企业保持领先。",
+            "new": "2025 年行业规模增速在 10.0%–80.0% 区间[1]，头部企业保持领先。",
         }]}, ensure_ascii=False)
 
     bot = bare_bot(
         chapters_md=list(chapters),
+        all_materials=[{"content": "2025年行业规模增速为10.0%至80.0%。"}],
         llm=SimpleNamespace(available=True),
         _agent_call=agent_call,
     )
@@ -440,6 +442,105 @@ def test_cross_chapter_conflict_fix_keeps_remaining_issue_unresolved():
     assert fixed == 1
     assert "10.0%–80.0%" in bot.chapters_md[0]
     assert bot._last_cross_chapter_fix["unresolved"] == [issue_remaining]
+
+
+def test_cross_chapter_fix_rejects_unbacked_number_injection():
+    padding = "公开资料显示行业结构持续调整，企业合规投入稳步增加。"
+    old_sentence = "2025 年半固态电池装车 31.7 吉瓦时，同比增长 272%[2]。"
+    chapters = ["### 第二章\n\n" + old_sentence + padding * 3]
+    issue = {"chapter": 1, "type": "跨章矛盾", "detail": "增速差异 164.6 个百分点"}
+
+    def agent_call(role, messages, **kwargs):
+        return json.dumps({"fixes": [{
+            "old": old_sentence,
+            "new": "2025 年半固态电池装车 31.7 吉瓦时，同比增长 272%[2]"
+                   "（与规模增速差异 164.6 个百分点）。",
+        }]}, ensure_ascii=False)
+
+    bot = bare_bot(
+        chapters_md=list(chapters),
+        all_materials=[{"content": "2025年半固态电池装车31.7吉瓦时，同比增长272%。"}],
+        llm=SimpleNamespace(available=True),
+        _agent_call=agent_call,
+        _cross_chapter_conflict_remains=lambda issue, before, after: True,
+    )
+    fixed = bot._fix_cross_chapter_conflicts([issue])
+    assert fixed == 0
+    assert "164.6" not in bot.chapters_md[0]
+    assert issue in bot._last_cross_chapter_fix["unresolved"]
+
+
+def test_cross_chapter_fix_rejects_dropping_citation_for_number():
+    padding = "公开资料显示行业结构持续调整，企业合规投入稳步增加。"
+    old_sentence = "2025 年行业规模增速为 10.0%[1]，头部企业保持领先。"
+    chapters = ["### 第一章\n\n" + old_sentence + padding * 3]
+    issue = {"chapter": 1, "type": "增速大幅波动", "detail": "增速范围 10.0% ~ 80.0%"}
+
+    def agent_call(role, messages, **kwargs):
+        return json.dumps({"fixes": [{
+            "old": old_sentence,
+            "new": "2025 年行业规模增速为 10.0%，头部企业保持领先。",
+        }]}, ensure_ascii=False)
+
+    bot = bare_bot(
+        chapters_md=list(chapters),
+        all_materials=[],
+        llm=SimpleNamespace(available=True),
+        _agent_call=agent_call,
+        _cross_chapter_conflict_remains=lambda issue, before, after: True,
+    )
+    fixed = bot._fix_cross_chapter_conflicts([issue])
+    assert fixed == 0
+    assert "[1]" in bot.chapters_md[0]
+
+
+def test_cross_chapter_fix_allows_qualitative_rewrite_without_numbers():
+    padding = "公开资料显示行业结构持续调整，企业合规投入稳步增加。"
+    old_sentence = "2025 年行业规模增速为 10.0%[1]，头部企业保持领先。"
+    chapters = ["### 第一章\n\n" + old_sentence + padding * 3]
+    issue = {"chapter": 1, "type": "增速大幅波动", "detail": "增速范围 10.0% ~ 80.0%"}
+
+    def agent_call(role, messages, **kwargs):
+        return json.dumps({"fixes": [{
+            "old": old_sentence,
+            "new": "行业规模增速存在口径差异，头部企业保持领先。",
+        }]}, ensure_ascii=False)
+
+    bot = bare_bot(
+        chapters_md=list(chapters),
+        all_materials=[],
+        llm=SimpleNamespace(available=True),
+        _agent_call=agent_call,
+        _cross_chapter_conflict_remains=lambda issue, before, after: False,
+    )
+    fixed = bot._fix_cross_chapter_conflicts([issue])
+    assert fixed == 1
+    assert "口径差异" in bot.chapters_md[0]
+
+
+def test_meta_chapters_are_excluded_from_report_claims():
+    assert FusionResearchBot._is_claim_excluded_structural_chapter(
+        "### 可复用模式提炼\n\n60亿元专项进入验收窗口。")
+    assert FusionResearchBot._is_claim_excluded_structural_chapter(
+        "## 十一、可复用模式提炼\n\n内容")
+    assert not FusionResearchBot._is_claim_excluded_structural_chapter(
+        "### 市场规模与竞争格局\n\n内容")
+
+
+def test_extract_report_claims_default_limit_allows_over_30_claims():
+    from shared.claim_ledger import ClaimLedger
+    chapter = "### 市场规模\n\n" + "".join(
+        f"2025年指标{i}为{i}0%。" for i in range(1, 41))
+    bot = bare_bot(
+        cfg={},
+        claim_ledger=ClaimLedger(),
+        all_materials=[],
+        chapters_md=[chapter],
+        event_log=None,
+        _report_claim_count=0,
+    )
+    bot._extract_report_claims()
+    assert bot._report_claim_count == 40
 
 
 def test_step_quality_check_records_and_annotates_unresolved_conflicts():

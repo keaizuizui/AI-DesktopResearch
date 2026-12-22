@@ -529,6 +529,8 @@ DEFAULT_CONFIG = {
     "gptr_resource_report_timeout": 120,
     # 自定义报告提示词：仅 report_type=custom_report 时由 GPTR 服务端使用，默认空、限长 2000
     "gptr_custom_prompt": "",
+    # [质量门禁] 每章 claim 抽取上限（原 30 会截断长章账本，默认 60）
+    "claim_max_per_chapter": 60,
     
     # ===== 搜索缓存配置 =====
     "enable_search_cache": True,           # 启用搜索缓存
