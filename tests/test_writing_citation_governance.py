@@ -1,0 +1,154 @@
+# -*- coding: utf-8 -*-
+"""写作层引用治理测试：prompt 硬规则、细粒度补引、同章继承与资源提示去贡献。"""
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (ROOT, ROOT / "调研工具"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from config import AGENT_PROMPTS, SearchResult  # noqa: E402
+import engine as desktop_engine  # noqa: E402
+from engine import FusionResearchBot  # noqa: E402
+
+
+def _bare_bot(**attrs):
+    bot = object.__new__(FusionResearchBot)
+    bot.cfg = {}
+    for key, value in attrs.items():
+        setattr(bot, key, value)
+    return bot
+
+
+def test_writer_prompt_requires_per_clause_and_cell_citations():
+    writer = AGENT_PROMPTS["writer"]
+    assert "禁止只在整句/整行末尾标一个引用" in writer
+    assert "表格单元格" in writer
+    assert "据[n]测算" in writer
+    assert "定性表述" in writer
+
+
+def test_backfill_fine_clauses_inherits_and_skips_estimates():
+    m1 = SearchResult(title="蓝皮书", url="https://a", content="全固态电池成本约2.8元/Wh，液态电池约1.1元/Wh。")
+    m2 = SearchResult(title="成本资料", url="https://b", content="Li₆PS₅Cl量产成本降至300元/kg，较2020年下降40%。")
+    bot = _bare_bot(all_materials=[m1, m2], _chapter_ref_material_limit=2)
+    tm = [
+        {"meta": {"material_id": m1.material_id, "title": m1.title, "content": m1.content}},
+        {"meta": {"material_id": m2.material_id, "title": m2.title, "content": m2.content}},
+    ]
+    text = (
+        "### 成本结构\n\n"
+        "全固态电池成本约2.8元/Wh，液态电池约1.1元/Wh[1]。\n"
+        "同时，300元/kg的电解质成本与液态电解液相比仍处高位。\n"
+        "按上述数据计算，全固态电池单位成本约为液态电池的2.5倍，绝对差值为1.7元/Wh。\n"
+        "行业平均良率约85%。\n"
+    )
+    out = bot._backfill_chapter_citations(text, tm)
+    # 同句唯一引用组：前一并列分句继承同一引用
+    assert "全固态电池成本约2.8元/Wh[1]，" in out
+    assert "液态电池约1.1元/Wh[1]。" in out
+    # 复述同章已引用数字：同章继承（此处素材唯一匹配 [2]）
+    assert "300元/kg的电解质成本与液态电解液相比仍处高位[2]。" in out
+    # 推算/假设句与无来源通用比例不补引，避免伪造来源
+    assert "2.5倍" in out and "2.5倍[" not in out
+    assert "1.7元/Wh[" not in out
+    assert "行业平均良率约85%。" in out
+
+
+def test_backfill_list_items_and_table_cells_inherit_same_chapter_ref():
+    m = SearchResult(
+        title="赣锋资料", url="https://c",
+        content="电池级硫化锂量产线纯度达99.9%，Li₆PS₅Cl量产成本降至300元/kg，较2020年下降40%。")
+    bot = _bare_bot(all_materials=[m], _chapter_ref_material_limit=1)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}]
+    text = (
+        "### 赣锋布局\n\n"
+        "赣锋锂业建成电池级硫化锂量产线，纯度达99.9%，量产成本降至300元/kg（较2020年下降40%）[1]。\n"
+        "【赣锋锂业】- 建成电池级硫化锂量产线，纯度达99.9%，Li₆PS₅Cl量产成本降至300元/kg（较2020年下降40%） - 从上游原料切入。\n"
+        "| 指标 | 300元/kg（较2020年下降40%） | 来源 |\n"
+    )
+    out = bot._backfill_chapter_citations(text, tm)
+    list_line = [ln for ln in out.splitlines() if ln.startswith("【赣锋锂业】")][0]
+    assert "纯度达99.9%[1]" in list_line
+    assert "300元/kg（较2020年下降40%）[1]" in list_line
+    assert "| 指标 | 300元/kg（较2020年下降40%）[1] | 来源 |" in out
+
+
+def test_resource_hint_drops_contribution_text(tmp_path):
+    report = """# 文献推荐报告
+
+### 4.1 第一顺位：华泰证券《无糖茶深度报告》
+
+**来源**：[https://example.com/a#1](https://example.com/a#1)
+**来源类型与可信度**：券商深度研报（华泰证券）
+
+（1）**对Q1的直接贡献**：该报告提出渠道进阶框架与份额集中度动能，渗透率逐年预测。
+
+**推荐等级**：★★★★★（必读）
+"""
+    bot = _bare_bot(
+        cfg={"output_dir": str(tmp_path)}, all_materials=[], memory=None,
+        _save_materials=lambda: None)
+    bot._adopt_gptr_resource_report(report)
+    hint = bot._build_chapter_resource_hint({"title": "无糖茶市场规模", "points": ["竞争格局"]})
+    assert "本章推荐信源" in hint
+    assert "华泰证券" in hint
+    assert "渠道进阶框架" not in hint
+    assert "份额集中度" not in hint
+
+
+def test_writer_chapter_prompt_contains_citation_governance_rules():
+    material = SearchResult(
+        title="华泰证券《无糖茶》", url="https://example.com/a",
+        content="无糖茶市场规模368.47亿元，东方树叶份额75%。", llm_score=6.0)
+    captured = []
+
+    def fake_agent_call(role, messages, **kwargs):
+        captured.append(messages[-1]["content"])
+        return "### 市场规模\n\n" + "无糖茶市场规模持续扩大。" * 40
+
+    bot = _bare_bot(
+        cfg={
+            "output_dir": ".",
+            "max_pages": 3,
+            "enable_expand_gap_fill": False,
+            "enable_self_check_writing": False,
+            "enable_ai_knowledge_fallback": False,
+            "layered_semantic_supplement": False,
+            "gptr_skeleton_enabled": False,
+            "chapter_min_length_ratio": 0.1,
+            "chapter_max_length_ratio": 5.0,
+        },
+        outline={"title": "报告", "chapters": [{
+            "title": "市场规模", "pages": 1, "thesis": "",
+            "cases": 0, "tables": 0, "points": ["无糖茶市场规模"],
+            "material_idxs": [material.material_id],
+        }]},
+        all_materials=[material],
+        chapters_md=[],
+        _cluster_reports=[],
+        state=SimpleNamespace(search_budget=0, has_budget=lambda: False),
+        _state_store=None,
+        llm=None,
+        _persist_chapter=lambda idx, text: None,
+        _save_materials=lambda: None,
+        _save_gap_ledger=lambda: None,
+        _record_gap_need=lambda *a, **k: None,
+        _mark_gap_need=lambda *a, **k: None,
+        global_context=SimpleNamespace(update_from_chapter=lambda *a, **k: None),
+        _factcheck_chapter=lambda draft, title, idx: draft,
+        critic_and_rewrite=lambda draft, title: draft,
+        _agent_call=fake_agent_call,
+    )
+    bot.memory = SimpleNamespace(
+        get_by_ids=lambda refs: [{"meta": material.to_dict(), "text": "", "score": 1.0}])
+    bot.write_chapters("")
+    assert captured
+    prompt = captured[0]
+    assert "每个含数字的分句" in prompt
+    assert "禁止只在整句/整行末尾标一个引用" in prompt
+    assert "列表项（-）" in prompt
+    assert "据[n]测算" in prompt
+    assert "【本章推荐信源】仅作选材与可信度参考" in prompt

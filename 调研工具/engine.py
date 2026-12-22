@@ -4536,11 +4536,7 @@ class FusionResearchBot:
                 tag = badge if (not label or label.upper() in badge.upper()) else f"{badge}｜{label}"
                 title = _gptr_clean_inline(src.get("title") or "")[:50]
                 url = str(src.get("url") or "")
-                contribution = _gptr_qualitative_text(
-                    src.get("contribution") or "", 60)
                 line = f"- {tag}｜{title}"
-                if contribution:
-                    line += f"：{contribution}"
                 if url:
                     line += f"（{url}）"
                 if used + 1 + len(line) > 420:
@@ -5928,16 +5924,169 @@ class FusionResearchBot:
             f"{body}"
         )
 
-    def _backfill_chapter_citations(self, text: str, tm: list) -> str:
-        """对本章含数字但漏标引用的普通句子做确定性补引（仅唯一素材匹配）。
+    @staticmethod
+    def _citation_token_key(token):
+        """数值 token 的精确匹配键（数值+量纲+单位），用于复述继承。"""
+        from shared.claim_ledger import _unit_signature
+        value, unit = token
+        dimension, unit_sig = _unit_signature(unit)
+        return (round(float(value), 4), dimension, unit_sig)
 
-        跳过标题、表格行、已有引用、纯年份句与无法唯一匹配的句子；
-        补引编号为素材在 all_materials 中的展示编号；不伪造数据。
+    @staticmethod
+    def _citation_token_in_ref(token, ref_tokens) -> bool:
+        """token 是否出现在引用素材的数值 token 列表中（同量纲同单位，带容差）。"""
+        from shared.claim_ledger import _unit_signature, _UNIT_SCALE
+        cv, cu = token
+        c_dim, c_unit = _unit_signature(cu)
+        if c_dim == "unknown":
+            return False
+        for mv, mu in ref_tokens or []:
+            m_dim, m_unit = _unit_signature(mu)
+            if (c_dim, c_unit) != (m_dim, m_unit):
+                continue
+            c_abs = cv * _UNIT_SCALE.get(str(cu), 1.0)
+            m_abs = mv * _UNIT_SCALE.get(str(mu), 1.0)
+            if c_dim == "percent":
+                tolerance = max(abs(m_abs) * 0.05, 0.5)
+            else:
+                tolerance = max(abs(m_abs) * 0.02, 0.05)
+            if abs(c_abs - m_abs) <= tolerance:
+                return True
+        return False
+
+    def _chapter_ref_tokens(self, limit: int) -> dict:
+        """引用编号 -> 素材数值 token，用于核验继承/补引是否真实可查。"""
+        from shared.claim_ledger import _extract_number_tokens
+        tokens = {}
+        all_materials = list(getattr(self, "all_materials", None) or [])
+        max_ref = len(all_materials) if not limit else min(len(all_materials), limit)
+        for idx in range(1, max_ref + 1):
+            material = all_materials[idx - 1]
+            if isinstance(material, dict):
+                content = " ".join(
+                    str(material.get(k, "") or "") for k in ("title", "content", "fact_card"))
+            else:
+                content = " ".join(
+                    str(getattr(material, k, "") or "") for k in ("title", "content", "fact_card"))
+            tokens[idx] = _extract_number_tokens(content)
+        return tokens
+
+    def _build_chapter_citation_refs(self, text: str, ref_tokens: dict, limit: int) -> dict:
+        """扫描本章已引用内容，建立 数值 token -> 唯一引用编号 的继承映射。
+
+        只记录单个引用编号且能在该引用素材中核验到的数字；多编号组不记录，
+        避免复述继承时产生歧义或传播错误引用。
+        """
+        from shared.claim_ledger import _CITATION_RE, _extract_number_tokens
+        mapping = {}
+
+        def _valid_refs(indices):
+            refs = []
+            for raw in indices:
+                if isinstance(raw, str) and raw.startswith("mat_"):
+                    continue
+                try:
+                    idx = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if idx <= 0 or (limit and idx > limit):
+                    continue
+                refs.append(idx)
+            return sorted(set(refs))
+
+        def _record(clause: str, indices):
+            refs = _valid_refs(indices)
+            if len(refs) != 1:
+                return
+            idx = refs[0]
+            mat_tokens = ref_tokens.get(idx) or []
+            if not mat_tokens:
+                return
+            for token in _extract_number_tokens(clause):
+                if not self._citation_token_in_ref(token, mat_tokens):
+                    continue
+                key = self._citation_token_key(token)
+                mapping.setdefault(key, set()).add(idx)
+
+        for raw_line in (text or "").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or line.startswith(">") \
+                    or "http://" in line or "https://" in line:
+                continue
+            if line.startswith("|"):
+                if re.fullmatch(r"[\s|:-]+", line):
+                    continue
+                all_refs = [m.group(1) for m in _CITATION_RE.finditer(line)]
+                if not all_refs:
+                    continue
+                if len(_valid_refs(all_refs)) == 1:
+                    _record(line, all_refs)
+                else:
+                    for cell in line.split("|"):
+                        cell_refs = [m.group(1) for m in _CITATION_RE.finditer(cell)]
+                        if cell_refs:
+                            _record(cell, cell_refs)
+                continue
+            for sentence in re.split(r"(?<=[。！？!?；;])", line):
+                if not sentence.strip():
+                    continue
+                matches = list(_CITATION_RE.finditer(sentence))
+                if not matches:
+                    continue
+                groups = []
+                current = [matches[0]]
+                for match in matches[1:]:
+                    if not sentence[current[-1].end():match.start()].strip():
+                        current.append(match)
+                    else:
+                        groups.append(current)
+                        current = [match]
+                groups.append(current)
+                if len(groups) == 1:
+                    _record(sentence, [m.group(1) for m in groups[0]])
+                else:
+                    parts = re.split(r"((?:[。！？!?；;，,、]|-\s+))", sentence)
+                    for part in parts:
+                        if not part.strip() or not _CITATION_RE.search(part):
+                            continue
+                        part_refs = [m.group(1) for m in _CITATION_RE.finditer(part)]
+                        _record(part, part_refs)
+        return mapping
+
+    @staticmethod
+    def _refs_from_inherited_tokens(tokens, chapter_refs: dict, limit: int):
+        """复述继承：分句内全部数字都在本章已引用数字中且指向唯一编号时返回该编号。"""
+        refs = set()
+        if not tokens:
+            return None
+        for token in tokens:
+            key = FusionResearchBot._citation_token_key(token)
+            inherited = chapter_refs.get(key)
+            if not inherited:
+                return None
+            refs.update(inherited)
+            if len(refs) > 1:
+                return None
+        if len(refs) != 1:
+            return None
+        idx = next(iter(refs))
+        if idx <= 0 or (limit and idx > limit):
+            return None
+        return idx
+
+    def _backfill_chapter_citations(self, text: str, tm: list) -> str:
+        """对本章含数字但漏标引用的分句/单元格做确定性补引（不伪造数据）。
+
+        支持细粒度分句（逗号/顿号/列表项）与表格单元格：先继承本章已引用
+        的相同数字，再按本章素材唯一匹配补引；已有引用、纯年份、推算/假设句
+        与无法唯一匹配的句子跳过。补引编号为素材在 all_materials 中的展示编号。
         """
         if not text or not tm:
             return text
         try:
-            from shared.claim_ledger import _extract_number_tokens, _numbers_match_tokens
+            from shared.claim_ledger import (
+                _CITATION_RE, _extract_number_tokens, _unit_signature,
+            )
         except Exception:
             return text
         candidates = []
@@ -5962,37 +6111,89 @@ class FusionResearchBot:
                 candidates.append((display, tokens))
         if not candidates:
             return text
+        ref_tokens = self._chapter_ref_tokens(limit)
+        chapter_refs = self._build_chapter_citation_refs(text, ref_tokens, limit)
+        skip_clause_re = re.compile(
+            r"(?:按上述|按前述|据此|据此测算|据此推算|按此推算|按此测算|假设|若按|推算|测算)")
+
+        def _resolve(clause: str):
+            match_text = re.sub(r"(?:19|20)\d{2}\s*年?", " ", clause)
+            # 忽略未知量纲（如温度 -30℃、压力 MPa）对可核验指标匹配的干扰。
+            tokens = [
+                tok for tok in _extract_number_tokens(match_text)
+                if _unit_signature(tok[1])[0] != "unknown"
+            ]
+            if not tokens:
+                return None
+            inherited = self._refs_from_inherited_tokens(tokens, chapter_refs, limit)
+            if inherited:
+                return inherited
+            matched = []
+            for display, mat_tokens in candidates:
+                if all(self._citation_token_in_ref(tok, mat_tokens) for tok in tokens):
+                    matched.append(display)
+                    if len(matched) > 1:
+                        break
+            return matched[0] if len(matched) == 1 else None
+
+        def _append_citation(segment: str, idx: int) -> str:
+            stripped = segment.rstrip()
+            tail = segment[len(stripped):]
+            return f"{stripped}[{idx}]{tail}"
+
         out_lines = []
         changed = False
-        for line in text.splitlines(keepends=True):
+        for raw_line in text.splitlines(keepends=True):
+            newline = ""
+            line = raw_line
+            if line.endswith("\r\n"):
+                newline, line = "\r\n", line[:-2]
+            elif line.endswith("\n") or line.endswith("\r"):
+                newline, line = line[-1], line[:-1]
             stripped = line.strip()
-            if not stripped or stripped.startswith("#") or stripped.startswith("|"):
-                out_lines.append(line)
+            if not stripped or stripped.startswith("#") or stripped.startswith(">") \
+                    or "http://" in line or "https://" in line:
+                out_lines.append(raw_line)
                 continue
-            parts = re.split(r"(?<=[。！？!?；;])", line)
-            for idx, part in enumerate(parts):
-                if not part.strip() or re.search(r"\[\d+\]", part):
+            if stripped.startswith("|"):
+                if re.fullmatch(r"[\s|:-]+", stripped):
+                    out_lines.append(raw_line)
                     continue
-                # 年份不是可核验指标；去掉后再判断是否有数字。
-                match_text = re.sub(r"(?:19|20)\d{2}\s*年?", " ", part)
-                if not _extract_number_tokens(match_text):
+                cells = line.split("|")
+                for i, cell in enumerate(cells):
+                    if not cell.strip() or _CITATION_RE.search(cell) \
+                            or skip_clause_re.search(cell):
+                        continue
+                    match_text = re.sub(r"(?:19|20)\d{2}\s*年?", " ", cell)
+                    if not _extract_number_tokens(match_text):
+                        continue
+                    idx = _resolve(cell)
+                    if idx:
+                        cells[i] = _append_citation(cell, idx)
+                        changed = True
+                out_lines.append("|".join(cells) + newline)
+                continue
+            sentences = re.split(r"((?:[。！？!?；;]))", line)
+            for si, sentence in enumerate(sentences):
+                if not sentence or re.fullmatch(r"[。！？!?；;]", sentence):
                     continue
-                matched = []
-                for display, tokens in candidates:
-                    if _numbers_match_tokens(match_text, tokens):
-                        matched.append(display)
-                        if len(matched) > 1:
-                            break
-                if len(matched) != 1:
+                if skip_clause_re.search(sentence):
                     continue
-                citation = f"[{matched[0]}]"
-                match = re.search(r"([。！？!?；;]?)(\s*)$", part)
-                if match and match.group(1):
-                    parts[idx] = part[:match.start(1)] + citation + part[match.start(1):]
-                else:
-                    parts[idx] = part.rstrip() + citation + ("\n" if part.endswith("\n") else "")
-                changed = True
-            out_lines.append("".join(parts))
+                clauses = re.split(r"((?:[，,、]|-\s+))", sentence)
+                for ci, part in enumerate(clauses):
+                    if not part or re.fullmatch(r"(?:[，,、]|-\s+)", part):
+                        continue
+                    if _CITATION_RE.search(part):
+                        continue
+                    match_text = re.sub(r"(?:19|20)\d{2}\s*年?", " ", part)
+                    if not _extract_number_tokens(match_text):
+                        continue
+                    idx = _resolve(part)
+                    if idx:
+                        clauses[ci] = _append_citation(part, idx)
+                        changed = True
+                sentences[si] = "".join(clauses)
+            out_lines.append("".join(sentences) + newline)
         return "".join(out_lines) if changed else text
 
     def write_chapters(self, final_draft: str):
@@ -6001,6 +6202,7 @@ class FusionResearchBot:
         chapters = self.outline.get("chapters", [])
         # 断点恢复：已落盘的章节不再重写
         existing = self._load_reusable_chapters(chapters) if self._state_store else {}
+        self._chapter_tm_map = {}
 
         def _w1(idx, ch):
             if idx in existing:
@@ -6237,7 +6439,8 @@ class FusionResearchBot:
 【本章目标】约{target_pages}页，正文不少于{target_words}字（不含标题与空白）
 【素材列表】{mt}{resource_hint}
 【铁律】基于素材写，标注编号，每个小节最多1个表格，案例四要素，严禁套话
-【引用规则】每个含数字的句子/表格行/标题都必须带 [n] 引用；表格行在行内或来源列标 [n]；标题/加粗句不得引入正文未出现的新数字；复述已引用数字时须带同一 [n]。
+【引用规则】每个含数字的分句、并列项（逗号/顿号分隔）、列表项（-）和表格单元格都必须在其后紧邻标 [n]；禁止只在整句/整行末尾标一个引用覆盖多个分句。同一分句多个数字来自同一素材时在分句末标 [n]；来自不同素材分别紧邻标各自 [n]。表格每个含数字单元格自带 [n] 或由紧邻来源列标注。复述已引用数字须带同一 [n]。由已引用数据计算/推算的数字须写“据[n]测算”并带 [n]；无法绑定来源的假设/估算改用定性表述（如“数倍”“显著下降”），不得写具体百分比/倍数。标题/加粗句不得引入正文未出现的新数字。
+【资源信源】【本章推荐信源】仅作选材与可信度参考，不是素材；不得把其标题或描述改写成正文数字、比例或结论，正文数字只能来自【素材列表】并标 [n]。
 【自述素材】标[企业自述]的素材只用于描述友商在做什么，不得用于论证市场规模、增速或行业趋势；引用其数字须注明“企业自述”
 {dr}"""
             draft = self._sanitize_chapter_output(self._agent_call("writer", [{"role":"user","content":p}], max_tokens=writer_tokens))
@@ -6363,7 +6566,8 @@ class FusionResearchBot:
                 logger.warning(f"[写作] 第{idx+1}章审稿重写为空、占位或结构残缺，保留审稿前候选")
             # 编造核查改为全篇一次（_step_quality_check → _fabrication_check_all），
             # 不再逐章调用 LLM，避免 N 次调用和“只看前 15 条素材”的假阳性。
-            # 对漏标引用的含数字句子做确定性补引（仅唯一素材匹配，不改写内容）。
+            # 对漏标引用的含数字分句/单元格做确定性补引（仅继承或唯一素材匹配，不改写内容）。
+            self._chapter_tm_map[idx] = tm
             draft = self._backfill_chapter_citations(draft, tm)
             self.global_context.update_from_chapter(draft, ch["title"], self.llm)
             self._persist_chapter(idx, draft)
@@ -6384,6 +6588,12 @@ class FusionResearchBot:
             self.chapters_md = self._editorial_review(self.chapters_md)
         # [DayReview P2-4] 固化正文 [n] 引用可映射的素材编号上限（final_gap 追加的素材不参与旧正文映射）。
         self._chapter_ref_material_limit = len(getattr(self, "all_materials", None) or [])
+        # 统稿可能移动/合并引用，落盘前再补一次（已带引用分句跳过，不会重复补）。
+        tm_map = getattr(self, "_chapter_tm_map", {}) or {}
+        for i, chapter in enumerate(self.chapters_md):
+            tm_i = tm_map.get(i)
+            if tm_i:
+                self.chapters_md[i] = self._backfill_chapter_citations(chapter, tm_i)
 
     def _sanitize_output(self, text: str) -> str:
         if not text:
@@ -6649,7 +6859,8 @@ class FusionResearchBot:
 【约束】
 - 不改变原有章节长度
 - 不添加章节中没有的新论点
-- 数据必须精确引用
+- 数据必须精确引用，新素材数据必须标注对应素材编号 [n]
+- 保留原有 [n] 引用；每个含数字的分句、并列项、列表项和表格单元格都必须紧邻标 [n]，不得只在整句/整行末尾标一个引用
 
 章节原文：
 {chapter_text[:4000]}
@@ -7342,7 +7553,8 @@ class FusionResearchBot:
 3. 补充缺失的引用或数据，标注来源
 4. 修正事实错误和逻辑漏洞
 5. 输出完整重写后的章节内容
-6. 不添加审稿意见中未提及的新内容"""
+6. 不添加审稿意见中未提及的新内容
+7. 保留原有 [n] 引用；每个含数字的分句、并列项、列表项和表格单元格都必须紧邻标 [n]，不得只在整句/整行末尾标一个引用；新增数字必须有素材依据并标 [n]；无法标注来源的推算数字改为定性表述"""
         rewritten = self._agent_call("writer", [{"role": "user", "content": fix_prompt}], max_tokens=4000)
         return rewritten
 
@@ -7449,7 +7661,7 @@ class FusionResearchBot:
 
 【保留清单——绝对不得改动】
 - 所有具体数据、数字、百分比
-- 所有引用标注[1][2][3]
+- 所有引用标注[1][2][3]；引用必须保留在原数字所在分句/单元格内，不得只保留句末一组引用或删除/移动引用编号
 - 所有Markdown表格结构和内容
 - 专业术语和已确认的事实陈述
 

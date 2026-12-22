@@ -140,7 +140,7 @@ def test_backfill_chapter_citations_only_unique_material():
     assert "行业渗透率约4.1%[2]。" in out
     assert "行业平均良率约85%。" in out
     assert "已有引用31.7GWh[1]。" in out
-    assert "| 指标 | 31.7GWh |" in out
+    assert "| 指标 | 31.7GWh[1] |" in out
 
 
 def test_quantity_with_extra_unit_not_truncated_as_currency():
