@@ -4527,6 +4527,23 @@ class FusionResearchBot:
 
         return briefing
 
+    @staticmethod
+    def _normalize_outline_json(parsed):
+        """兼容模型返回 dict 包装（{"chapters":[...]} / 单章对象）与 list。"""
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict):
+            for key in ("chapters", "sections", "outline", "data", "items", "report_outline"):
+                value = parsed.get(key)
+                if isinstance(value, list):
+                    return value
+            if any(k in parsed for k in ("title", "pages", "thesis")):
+                return [parsed]
+            list_values = [value for value in parsed.values() if isinstance(value, list)]
+            if len(list_values) == 1:
+                return list_values[0]
+        return parsed
+
     def assess_materials_and_emerge_outline(self) -> Dict:
         logger.info("[阶段3.5] 素材评估与骨架涌现...")
         # [GPTR信源评估] 恢复/回炉场景从磁盘懒加载信源评估产物。
@@ -4620,6 +4637,9 @@ class FusionResearchBot:
                     "search", [{"role": "user", "content": prompt}],
                     max_tokens=3000, json_mode=True, reasoning_effort="none")
                 parsed = safe_json_loads(raw, None)
+                parsed = self._normalize_outline_json(parsed)
+                if isinstance(parsed, list):
+                    parsed = [ch for ch in parsed if isinstance(ch, dict)]
                 # 增强容错，处理各种返回类型
                 if parsed is None:
                     logger.warning(f"[JSON解析] 返回None，重试...")

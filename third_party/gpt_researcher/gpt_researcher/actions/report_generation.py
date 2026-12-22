@@ -9,6 +9,14 @@ from ..utils.enum import Tone
 logger = get_formatted_logger()
 
 
+def _report_reasoning_effort(cfg) -> str:
+    """报告/资源报告生成沿用任务 reasoning_effort；未配置时维持 GPTR 默认 medium。"""
+    value = getattr(cfg, "reasoning_effort", None)
+    if isinstance(value, str) and value.strip():
+        return value.strip().lower()
+    return "medium"
+
+
 async def write_report_introduction(
     query: str,
     context: str,
@@ -52,6 +60,7 @@ async def write_report_introduction(
             max_tokens=config.smart_token_limit,
             llm_kwargs=config.llm_kwargs,
             cost_callback=cost_callback,
+            reasoning_effort=_report_reasoning_effort(config),
             **kwargs
         )
         return introduction
@@ -104,6 +113,7 @@ async def write_conclusion(
             max_tokens=config.smart_token_limit,
             llm_kwargs=config.llm_kwargs,
             cost_callback=cost_callback,
+            reasoning_effort=_report_reasoning_effort(config),
             **kwargs
         )
         return conclusion
@@ -285,6 +295,7 @@ Place each image on its own line after the relevant section header or paragraph.
             max_tokens=cfg.smart_token_limit,
             llm_kwargs=cfg.llm_kwargs,
             cost_callback=cost_callback,
+            reasoning_effort=_report_reasoning_effort(cfg),
             **kwargs
         )
     except:
@@ -301,6 +312,7 @@ Place each image on its own line after the relevant section header or paragraph.
                 max_tokens=cfg.smart_token_limit,
                 llm_kwargs=cfg.llm_kwargs,
                 cost_callback=cost_callback,
+                reasoning_effort=_report_reasoning_effort(cfg),
                 **kwargs
             )
         except Exception as e:

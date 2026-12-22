@@ -60,7 +60,7 @@ RESEARCH_PARAM_LIMITS = (
     ("total_words", 500, 6000),
 )
 RESEARCH_FLOAT_PARAM_LIMITS = (("temperature", 0.0, 2.0),)
-RESEARCH_ENUM_PARAMS = {"reasoning_effort": ("low", "medium", "high")}
+RESEARCH_ENUM_PARAMS = {"reasoning_effort": ("none", "low", "medium", "high")}
 
 # GPTR ReportType 合法值（gpt_researcher/utils/enum.py）
 REPORT_TYPE_VALUES = (
