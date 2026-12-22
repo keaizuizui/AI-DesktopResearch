@@ -35,6 +35,10 @@ def test_normalize_outline_json_accepts_wrapped_dict_and_single_chapter():
     assert FusionResearchBot._normalize_outline_json(chapters[0]) == [chapters[0]]
     assert FusionResearchBot._normalize_outline_json({"other": chapters}) == chapters
     assert FusionResearchBot._normalize_outline_json("bad") == "bad"
+    # 无 title 的对象/章节不得被接受为章节，交给调用方重试/回退。
+    no_title = {"pages": 2, "thesis": "分析", "material_idxs": [1]}
+    assert FusionResearchBot._normalize_outline_json(no_title) == no_title
+    assert FusionResearchBot._normalize_outline_json({"chapters": [no_title]}) == {"chapters": [no_title]}
 
 
 def test_outline_accepts_dict_wrapped_chapters_without_fallback(tmp_path):
@@ -67,7 +71,11 @@ def test_worker_accepts_reasoning_effort_none():
 
 def test_vendored_gptr_supports_ark_reasoning_effort():
     from gpt_researcher.llm_provider.generic.base import SUPPORT_REASONING_EFFORT_MODELS
+    from gpt_researcher.utils.llm import normalize_reasoning_effort_for_model
     assert "deepseek-v4.1-flash" in SUPPORT_REASONING_EFFORT_MODELS
+    assert normalize_reasoning_effort_for_model("deepseek-v4.1-flash", "none") == "none"
+    assert normalize_reasoning_effort_for_model("o3-mini", "none") == "low"
+    assert normalize_reasoning_effort_for_model("o3-mini", "high") == "high"
 
 
 def test_generate_report_passes_reasoning_effort(monkeypatch):
@@ -100,3 +108,11 @@ def test_generate_report_passes_reasoning_effort(monkeypatch):
         report_type="research_report", tone=Tone.Objective,
         report_source="web", websocket=None, cfg=cfg))
     assert captured["reasoning_effort"] == "medium"
+
+    # 调用方显式传入 reasoning_effort 时优先，且不得触发重复关键字 TypeError。
+    captured.clear()
+    asyncio.run(report_generation.generate_report(
+        query="q", context="ctx", agent_role_prompt="role",
+        report_type="research_report", tone=Tone.Objective,
+        report_source="web", websocket=None, cfg=cfg, reasoning_effort="high"))
+    assert captured["reasoning_effort"] == "high"

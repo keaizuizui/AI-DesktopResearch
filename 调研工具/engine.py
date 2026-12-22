@@ -4529,19 +4529,35 @@ class FusionResearchBot:
 
     @staticmethod
     def _normalize_outline_json(parsed):
-        """兼容模型返回 dict 包装（{"chapters":[...]} / 单章对象）与 list。"""
+        """兼容模型返回 dict 包装（{"chapters":[...]} / 单章对象）与 list。
+
+        仅接受每个章节都含非空 title 的列表；无 title 的对象/章节返回原值，
+        由调用方走重试/回退，避免后续访问 ch["title"] 触发 KeyError。
+        """
+        def _valid_chapters(value):
+            if not isinstance(value, list) or not value:
+                return None
+            if not all(
+                isinstance(ch, dict)
+                and isinstance(ch.get("title"), str)
+                and ch.get("title").strip()
+                for ch in value
+            ):
+                return None
+            return value
+
         if isinstance(parsed, list):
-            return parsed
+            return _valid_chapters(parsed) or parsed
         if isinstance(parsed, dict):
             for key in ("chapters", "sections", "outline", "data", "items", "report_outline"):
-                value = parsed.get(key)
-                if isinstance(value, list):
-                    return value
+                valid = _valid_chapters(parsed.get(key))
+                if valid is not None:
+                    return valid
             if any(k in parsed for k in ("title", "pages", "thesis")):
-                return [parsed]
+                return [parsed] if _valid_chapters([parsed]) else parsed
             list_values = [value for value in parsed.values() if isinstance(value, list)]
             if len(list_values) == 1:
-                return list_values[0]
+                return _valid_chapters(list_values[0]) or parsed
         return parsed
 
     def assess_materials_and_emerge_outline(self) -> Dict:
@@ -4640,6 +4656,11 @@ class FusionResearchBot:
                 parsed = self._normalize_outline_json(parsed)
                 if isinstance(parsed, list):
                     parsed = [ch for ch in parsed if isinstance(ch, dict)]
+                    if not parsed or any(
+                        not isinstance(ch.get("title"), str) or not ch.get("title").strip()
+                        for ch in parsed
+                    ):
+                        parsed = None
                 # 增强容错，处理各种返回类型
                 if parsed is None:
                     logger.warning(f"[JSON解析] 返回None，重试...")

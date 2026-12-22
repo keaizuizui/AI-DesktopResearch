@@ -43,6 +43,8 @@ async def write_report_introduction(
         str: The generated introduction.
     """
     try:
+        call_kwargs = dict(kwargs)
+        call_kwargs.setdefault("reasoning_effort", _report_reasoning_effort(config))
         introduction = await create_chat_completion(
             model=config.smart_llm_model,
             messages=[
@@ -60,8 +62,7 @@ async def write_report_introduction(
             max_tokens=config.smart_token_limit,
             llm_kwargs=config.llm_kwargs,
             cost_callback=cost_callback,
-            reasoning_effort=_report_reasoning_effort(config),
-            **kwargs
+            **call_kwargs
         )
         return introduction
     except Exception as e:
@@ -95,6 +96,8 @@ async def write_conclusion(
         str: The generated conclusion.
     """
     try:
+        call_kwargs = dict(kwargs)
+        call_kwargs.setdefault("reasoning_effort", _report_reasoning_effort(config))
         conclusion = await create_chat_completion(
             model=config.smart_llm_model,
             messages=[
@@ -113,8 +116,7 @@ async def write_conclusion(
             max_tokens=config.smart_token_limit,
             llm_kwargs=config.llm_kwargs,
             cost_callback=cost_callback,
-            reasoning_effort=_report_reasoning_effort(config),
-            **kwargs
+            **call_kwargs
         )
         return conclusion
     except Exception as e:
@@ -281,6 +283,8 @@ You have the following pre-generated images available. Embed them in relevant se
 {images_info}
 
 Place each image on its own line after the relevant section header or paragraph. Use all available images where they add value to the content."""
+    call_kwargs = dict(kwargs)
+    call_kwargs.setdefault("reasoning_effort", _report_reasoning_effort(cfg))
     try:
         report = await create_chat_completion(
             model=cfg.smart_llm_model,
@@ -295,8 +299,7 @@ Place each image on its own line after the relevant section header or paragraph.
             max_tokens=cfg.smart_token_limit,
             llm_kwargs=cfg.llm_kwargs,
             cost_callback=cost_callback,
-            reasoning_effort=_report_reasoning_effort(cfg),
-            **kwargs
+            **call_kwargs
         )
     except:
         try:
@@ -312,8 +315,7 @@ Place each image on its own line after the relevant section header or paragraph.
                 max_tokens=cfg.smart_token_limit,
                 llm_kwargs=cfg.llm_kwargs,
                 cost_callback=cost_callback,
-                reasoning_effort=_report_reasoning_effort(cfg),
-                **kwargs
+                **call_kwargs
             )
         except Exception as e:
             print(f"Error in generate_report: {e}")

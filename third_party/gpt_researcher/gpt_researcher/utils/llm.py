@@ -23,6 +23,21 @@ from .costs import estimate_llm_cost
 from .validators import Subtopics
 
 
+# 仅以下模型支持 reasoning_effort="none"（关闭思考）；o3/o4 等只支持 low/medium/high。
+_NONE_REASONING_EFFORT_MODELS = {
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1214",
+    "deepseek-v4.1-flash-economy",
+}
+
+
+def normalize_reasoning_effort_for_model(model: str, reasoning_effort: str | None) -> str | None:
+    """按模型归一化 reasoning_effort：不支持 none 的模型回退 low，避免请求被拒。"""
+    if reasoning_effort == "none" and model not in _NONE_REASONING_EFFORT_MODELS:
+        return ReasoningEfforts.Low.value
+    return reasoning_effort
+
+
 def get_llm(llm_provider: str, **kwargs):
     """Get an LLM provider instance.
 
@@ -80,7 +95,8 @@ async def create_chat_completion(
         provider_kwargs.update(llm_kwargs)
 
     if model in SUPPORT_REASONING_EFFORT_MODELS:
-        provider_kwargs['reasoning_effort'] = reasoning_effort
+        provider_kwargs['reasoning_effort'] = normalize_reasoning_effort_for_model(
+            model, reasoning_effort)
 
     if model not in NO_SUPPORT_TEMPERATURE_MODELS:
         provider_kwargs['temperature'] = temperature
