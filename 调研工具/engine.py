@@ -3352,11 +3352,11 @@ class FusionResearchBot:
                     recovered_tail_materials.extend(
                         item for item in cached_tail if isinstance(item, dict))
         if reports:
-            raw_path = os.path.join(
-                str(self.cfg.get("output_dir", ".") or "."),
-                "后台调试",
-                "L1_raw_report.md",
-            )
+            raw_path = self._debug_artifact_path("L1_raw_report.md")
+            if not raw_path:
+                raw_path = os.path.join(
+                    str(self.cfg.get("output_dir", ".") or "."),
+                    "后台调试", "L1_raw_report.md")
             os.makedirs(os.path.dirname(raw_path), exist_ok=True)
             with open(raw_path, "w", encoding="utf-8") as fh:
                 fh.write("\n\n".join(reports))
@@ -3571,7 +3571,8 @@ class FusionResearchBot:
             self._gptr_resource_checked = True
             return
 
-        raw_path = os.path.join(self.cfg["output_dir"], "后台调试", "L1_raw_report.md")
+        raw_path = self._debug_artifact_path("L1_raw_report.md") or os.path.join(
+            self.cfg["output_dir"], "后台调试", "L1_raw_report.md")
         os.makedirs(os.path.dirname(raw_path), exist_ok=True)
         os.makedirs(self.cfg["output_dir"], exist_ok=True)
         with open(raw_path, "w", encoding="utf-8") as f:
@@ -3991,6 +3992,49 @@ class FusionResearchBot:
         except Exception as e:
             logger.debug(f"[原文库] 写入失败(非致命): {e}")
             return 0
+
+    def _original_library_materials(self, query: str, limit: int = None):
+        """[原文库检索] 从本地原文库检索当前任务未过期的原文片段，转成素材。"""
+        if not (self.cfg.get("original_library_enabled", True)
+                and self.cfg.get("original_library_retrieval_enabled", True)):
+            return []
+        try:
+            from shared.search.original_library import OriginalLibrary
+            db_path = os.path.join(
+                str(self.cfg.get("output_dir", ".") or "."), "original_library.db")
+            if not os.path.exists(db_path):
+                return []
+            lib = OriginalLibrary(
+                db_path,
+                task_id=str(self.cfg.get("task_id", "") or "desktop_task"),
+                ttl_days=int(self.cfg.get("original_library_ttl_days", 3) or 3),
+            )
+            top_k = int(limit or self.cfg.get("original_library_retrieval_top_k", 3) or 3)
+            rows = lib.search(
+                query, limit=top_k,
+                allow_cross_task=bool(self.cfg.get("original_library_allow_cross_task", False)))
+            materials = []
+            for row in rows:
+                content = str(row.get("content") or "").strip()
+                base_url = str(row.get("url") or "").strip()
+                chunk_id = str(row.get("chunk_id") or "")
+                if not content:
+                    continue
+                url = f"{base_url}#lib-{chunk_id[-8:]}" if base_url else ""
+                item = SearchResult(
+                    title=str(row.get("title") or ""),
+                    url=url,
+                    content=content,
+                    source="original_library",
+                    source_type="original",
+                    claim_nature="未知",
+                )
+                if self._material_relevant(item, getattr(self, "refined_task", "") or ""):
+                    materials.append(item)
+            return materials
+        except Exception as e:
+            logger.debug(f"[原文库检索] 检索失败(非致命): {e}")
+            return []
 
     def _deep_scrape_rerank_terms(self):
         """storm_rerank 策略的证据词：取最近一次 STORM 审稿问题。"""
@@ -4520,12 +4564,25 @@ class FusionResearchBot:
                 chapter["points"] = new_points
         return dropped
 
+    def _debug_artifact_path(self, filename: str) -> str:
+        """后台调试产物路径：有 task_id 时按任务隔离目录，无 task_id 时兼容旧共享路径。"""
+        output_dir = self.cfg.get("output_dir", "") if isinstance(self.cfg, dict) else ""
+        if not output_dir:
+            return ""
+        base = os.path.join(output_dir, "后台调试")
+        task_id = str(
+            (self.cfg.get("task_id") if isinstance(self.cfg, dict) else "") or ""
+        ).strip()
+        if task_id:
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", task_id)
+            return os.path.join(base, safe, filename)
+        return os.path.join(base, filename)
+
     def _write_gptr_skeleton_audit(self, payload: Dict) -> None:
         try:
-            output_dir = self.cfg.get("output_dir", "") if isinstance(self.cfg, dict) else ""
-            if not output_dir:
+            path = self._debug_artifact_path("gptr_skeleton_audit.json")
+            if not path:
                 return
-            path = os.path.join(output_dir, "后台调试", "gptr_skeleton_audit.json")
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -4533,15 +4590,13 @@ class FusionResearchBot:
             logger.debug("[GPTR骨架] 审计写入失败(不影响主流程)", exc_info=True)
 
     def _write_gptr_skeleton_report_file(self, report_text: str) -> None:
-        """[GPTR骨架] 脱敏报告正文落盘到 后台调试/gptr_report.md（常规/超深度共用）。"""
+        """[GPTR骨架] 脱敏报告正文落盘到 后台调试[/task_id]/gptr_report.md。"""
         try:
-            output_dir = self.cfg.get("output_dir", "") if isinstance(self.cfg, dict) else ""
-            if not output_dir or not isinstance(report_text, str) or not report_text.strip():
+            path = self._debug_artifact_path("gptr_report.md")
+            if not path or not isinstance(report_text, str) or not report_text.strip():
                 return
-            debug_dir = os.path.join(output_dir, "后台调试")
-            os.makedirs(debug_dir, exist_ok=True)
-            with open(os.path.join(debug_dir, "gptr_report.md"),
-                      "w", encoding="utf-8") as f:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(report_text)
         except Exception:
             logger.debug("[GPTR骨架] 报告落盘失败(不影响主流程)", exc_info=True)
@@ -4551,26 +4606,23 @@ class FusionResearchBot:
     # ------------------------------------------------------------------
 
     def _write_gptr_resource_report_file(self, report_text: str) -> None:
-        """[GPTR信源评估] 脱敏资源评估报告落盘到 后台调试/gptr_resource_report.md。"""
+        """[GPTR信源评估] 脱敏资源评估报告落盘到 后台调试[/task_id]/gptr_resource_report.md。"""
         try:
-            output_dir = self.cfg.get("output_dir", "") if isinstance(self.cfg, dict) else ""
-            if not output_dir or not isinstance(report_text, str) or not report_text.strip():
+            path = self._debug_artifact_path("gptr_resource_report.md")
+            if not path or not isinstance(report_text, str) or not report_text.strip():
                 return
-            debug_dir = os.path.join(output_dir, "后台调试")
-            os.makedirs(debug_dir, exist_ok=True)
-            with open(os.path.join(debug_dir, "gptr_resource_report.md"),
-                      "w", encoding="utf-8") as f:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(report_text)
         except Exception:
             logger.debug("[GPTR信源评估] 资源报告落盘失败(不影响主流程)", exc_info=True)
 
     def _write_gptr_resource_sources_file(self, payload: Dict) -> None:
-        """[GPTR信源评估] 结构化信源清单落盘到 后台调试/gptr_resource_sources.json。"""
+        """[GPTR信源评估] 结构化信源清单落盘到 后台调试[/task_id]/gptr_resource_sources.json。"""
         try:
-            output_dir = self.cfg.get("output_dir", "") if isinstance(self.cfg, dict) else ""
-            if not output_dir or not isinstance(payload, dict):
+            path = self._debug_artifact_path("gptr_resource_sources.json")
+            if not path or not isinstance(payload, dict):
                 return
-            path = os.path.join(output_dir, "后台调试", "gptr_resource_sources.json")
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -4608,11 +4660,8 @@ class FusionResearchBot:
             return
         self._gptr_resource_checked = True
         try:
-            output_dir = self.cfg.get("output_dir", "") if isinstance(self.cfg, dict) else ""
-            if not output_dir:
-                return
-            path = os.path.join(output_dir, "后台调试", "gptr_resource_report.md")
-            if not os.path.exists(path):
+            path = self._debug_artifact_path("gptr_resource_report.md")
+            if not path or not os.path.exists(path):
                 return
             with open(path, "r", encoding="utf-8") as f:
                 text = f.read()
@@ -6599,6 +6648,21 @@ class FusionResearchBot:
             tm = [m for m in tm if self._material_has_content(m)]
             # 同品牌多篇软文合并为一条信源，避免“多篇即多源”的假象
             tm = self._merge_promo_sources(tm)
+            q = f"{ch['title']} {' '.join(ch.get('points', []))}"
+            # [原文库检索] 素材不足时先用本地原文库片段补面（不耗搜索预算）。
+            try:
+                if len(tm) < int(self.cfg.get("expand_min_materials", 3) or 3):
+                    lib_mats = self._original_library_materials(q)
+                    if lib_mats:
+                        added_lib = self._append_materials(lib_mats) or []
+                        if added_lib:
+                            tm = self.memory.search(q, top_k=10)
+                            tm = [m for m in tm if self._material_has_content(m)]
+                            logger.info(
+                                f"[原文库检索] 第{idx+1}章补充 {len(added_lib)} 条原文片段，"
+                                f"素材增至{len(tm)}条")
+            except Exception as e:
+                logger.debug(f"[原文库检索] 章节补面失败(非致命): {e}")
 
             # EXPAND素材缺口定向补搜（借鉴AgentCPM-Report）
             # 素材不足时，生成补搜查询→执行搜索→匹配新素材→再扩写
@@ -11226,7 +11290,7 @@ class FusionResearchBot:
             restored_gptr_report = ""
             output_dir = str((getattr(self, "cfg", None) or {}).get("output_dir", "") or "")
             report_path = (
-                os.path.join(output_dir, "后台调试", "gptr_report.md")
+                self._debug_artifact_path("gptr_report.md")
                 if output_dir else "")
             try:
                 if report_path and os.path.isfile(report_path):

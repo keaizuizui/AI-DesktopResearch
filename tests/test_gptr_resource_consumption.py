@@ -1019,3 +1019,42 @@ def test_gptr_search_failure_blocks_stale_resource_lazy_load(tmp_path):
     bot._ensure_gptr_resource_sources()
     assert bot._gptr_resource_report == ""
     assert bot._gptr_resource_sources == []
+
+
+def test_resource_report_debug_artifacts_isolated_by_task_id(tmp_path):
+    """共享 output_dir 时，task_id 不同的任务不互相读取资源报告。"""
+    bot_a = _bare_bot(
+        cfg={
+            "output_dir": str(tmp_path),
+            "task_id": "task_a",
+            "gptr_resource_report_enabled": True,
+        },
+        all_materials=[], memory=None,
+        _gptr_resource_report="", _gptr_resource_payload={},
+        _gptr_resource_sources=[], _gptr_resource_weighted_count=0,
+        _gptr_resource_checked=False,
+        _save_materials=lambda: None,
+    )
+    bot_a.searcher = None
+    assert bot_a._adopt_gptr_resource_report(_RESOURCE_REPORT) is True
+    report_file = tmp_path / "后台调试" / "task_a" / "gptr_resource_report.md"
+    sources_file = tmp_path / "后台调试" / "task_a" / "gptr_resource_sources.json"
+    assert report_file.exists() and sources_file.exists()
+    assert not (tmp_path / "后台调试" / "gptr_resource_report.md").exists()
+
+    bot_b = _bare_bot(
+        cfg={
+            "output_dir": str(tmp_path),
+            "task_id": "task_b",
+            "gptr_resource_report_enabled": True,
+        },
+        all_materials=[], memory=None,
+        _gptr_resource_report="", _gptr_resource_payload={},
+        _gptr_resource_sources=[], _gptr_resource_weighted_count=0,
+        _gptr_resource_checked=False,
+        _save_materials=lambda: None,
+    )
+    bot_b.searcher = None
+    bot_b._ensure_gptr_resource_sources()
+    assert bot_b._gptr_resource_report == ""
+    assert bot_b._gptr_resource_sources == []

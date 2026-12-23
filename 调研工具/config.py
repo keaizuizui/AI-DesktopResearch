@@ -480,6 +480,9 @@ DEFAULT_CONFIG = {
     "original_library_enabled": True,
     "original_library_ttl_days": 3,
     "original_library_meili_enabled": False,
+    # [原文库检索] 章节写作/补面时从本地原文库检索原文片段（默认任务内隔离）
+    "original_library_retrieval_enabled": True,
+    "original_library_retrieval_top_k": 3,
     "meili_endpoint": "http://localhost:7700",
     "meili_api_key": "",
     "deep_scrape_provider": "deepseek",      # deepseek / crawl4ai
