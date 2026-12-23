@@ -474,6 +474,8 @@ DEFAULT_CONFIG = {
     # ===== 配置 =====
     # 功能2: DeepScraper 定向深挖（默认开启）
     "enable_deep_scrape": True,
+    # [深爬选页] llm_score=旧行为；need_full_gptr=需补全文+GPTR优先（默认）；storm_rerank=STORM 证据词重排（实验）
+    "deep_scrape_selection_strategy": "need_full_gptr",
     # [原文库] 深爬原文保存到本地原文库（3 天 TTL、默认任务内隔离；Meili 可选）
     "original_library_enabled": True,
     "original_library_ttl_days": 3,

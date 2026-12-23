@@ -1671,10 +1671,12 @@ class _EngineGptrPort:  # [Phase3 Step10]
 class _EngineLocalBatchPort:  # [Phase3 Step10]
     """本地批次端口：委托旧的同步 ``SearchManager.execute_search_batches``。"""
 
-    def __init__(self, searcher, budget_guard=None, enable_batch_search=True):  # [Phase4] budget_guard 可选（默认 None 零变化）
+    def __init__(self, searcher, budget_guard=None, enable_batch_search=True,
+                 batch_filter=None):  # [Phase4] budget_guard 可选（默认 None 零变化）
         self._searcher = searcher
         self._budget_guard = budget_guard
         self._enable_batch_search = bool(enable_batch_search)
+        self._batch_filter = batch_filter
         self.collected_materials = []
 
     async def run(self, batches, rounds, ctx):
@@ -1698,6 +1700,14 @@ class _EngineLocalBatchPort:  # [Phase3 Step10]
                 traced_batches.append(copied)
             else:
                 traced_batches.append(batch)
+        # [批次定向化] ultra 本地批次同样跳过已被 GPTR 覆盖的查询。
+        if callable(self._batch_filter):
+            try:
+                filtered = self._batch_filter(traced_batches)
+                if filtered:
+                    traced_batches = list(filtered)
+            except Exception as exc:
+                logger.debug(f"[批次搜索] ultra 定向化失败(沿用原批次): {exc}")
         exempt = getattr(self._searcher, "supplement_budget_exempt", None)
         batch_ctx = exempt() if callable(exempt) else nullcontext()
         with batch_ctx:
@@ -3121,7 +3131,8 @@ class FusionResearchBot:
                 )
             local_port = override.get("local_port") or _EngineLocalBatchPort(
                 self.searcher, budget_guard=self._hold_supplement_reserve,
-                enable_batch_search=bool(self.cfg.get("enable_batch_search", True)))
+                enable_batch_search=bool(self.cfg.get("enable_batch_search", True)),
+                batch_filter=getattr(self, "_targeted_batches", None))
             sink = override.get("sink") or _EngineTraceSink(
                 getattr(self, "_search_tracer", None)
             )
@@ -3367,8 +3378,12 @@ class FusionResearchBot:
 
         # 2) 本地批次素材经既有去重/锁/快照入口入池（兼容 SearchResult/dict）。
         materials = list(getattr(local_port, "collected_materials", None) or [])
+        added_materials = []
         if materials:
-            self._append_materials(materials)
+            added_materials = self._append_materials(materials) or []
+            # [DeepScraper/原文库] ultra 路径同样做定向深爬并写入原文库。
+            if added_materials:
+                self._deep_scrape_and_store(added_materials)
 
         # [Phase6] 尾巴治理开关开启时：三层 GPTR 结构化尾巴入池 + 翻译审计留痕。
         ultra_tail_enabled = (
@@ -3794,10 +3809,12 @@ class FusionResearchBot:
                     accepts_trace_sink = "trace_sink" in params or accepts_kwargs
                     accepts_browser_fallback = (
                         "browser_fallback" in params or accepts_kwargs)
+                    accepts_rerank = "rerank_terms" in params or accepts_kwargs
                 except (TypeError, ValueError):
                     accepts_reserve = True
                     accepts_trace_sink = True
                     accepts_browser_fallback = True
+                    accepts_rerank = True
                 # [Phase3 F5 修复] 深爬外部搜索桥接主 tracer（字段过滤适配器；
                 # tracer 缺失时保持 None，默认行为零变化）。
                 deep_scrape_tracer = getattr(self, "_search_tracer", None)
@@ -3817,6 +3834,9 @@ class FusionResearchBot:
                     browser_fallback = extract_article
                 if accepts_browser_fallback and browser_fallback is not None:
                     call_kwargs["browser_fallback"] = browser_fallback
+                rerank_terms = self._deep_scrape_rerank_terms()
+                if accepts_rerank and rerank_terms:
+                    call_kwargs["rerank_terms"] = rerank_terms
                 # 深爬属于主搜索增强抓取，不占用补搜预算。
                 exempt = getattr(self.searcher, "supplement_budget_exempt", None)
                 scrape_ctx = exempt() if callable(exempt) else nullcontext()
@@ -3844,39 +3864,7 @@ class FusionResearchBot:
                                 if not str(getattr(m, "content", "") or "").strip():
                                     m.content = str(getattr(m, "snippet", "") or "")
                     logger.info(f"[DeepScraper] 成功抓取 {updated_count} 个URL的全文")
-                    # [原文库] 深爬全文写入本地原文库（默认 3 天 TTL、任务内隔离；Meili 可选）。
-                    try:
-                        if self.cfg.get("original_library_enabled", True):
-                            from shared.search.original_library import OriginalLibrary
-                            lib = OriginalLibrary(
-                                os.path.join(
-                                    str(self.cfg.get("output_dir", ".") or "."),
-                                    "original_library.db"),
-                                task_id=str(self.cfg.get("task_id", "") or "desktop_task"),
-                                ttl_days=int(self.cfg.get("original_library_ttl_days", 3) or 3),
-                                meili_endpoint=(
-                                    self.cfg.get("meili_endpoint", "")
-                                    if self.cfg.get("original_library_meili_enabled", False)
-                                    else None),
-                                meili_api_key=self.cfg.get("meili_api_key", ""),
-                            )
-                            saved = 0
-                            for item in scraped:
-                                if isinstance(item, dict):
-                                    url = str(item.get("url") or "")
-                                    full = str(item.get("full_content") or "")
-                                    title = str(item.get("title") or "")
-                                else:
-                                    url = str(getattr(item, "url", "") or "")
-                                    full = str(getattr(item, "full_content", "") or "")
-                                    title = str(getattr(item, "title", "") or "")
-                                if url and full and lib.save_document(url, title, full):
-                                    saved += 1
-                            if saved:
-                                logger.info(
-                                    f"[原文库] 写入 {saved} 篇深爬原文（3 天 TTL，默认任务内隔离）")
-                    except Exception as e:
-                        logger.debug(f"[原文库] 写入失败(非致命): {e}")
+                    self._save_original_library(scraped)
             except Exception as e:
                 logger.warning(f"[DeepScraper] 深挖失败（非致命）: {e}")
 
@@ -3941,6 +3929,108 @@ class FusionResearchBot:
                 memory.add_fast(list(self.all_materials))
         except Exception:
             logger.debug("[记忆库] 素材删除后的同步失败", exc_info=True)
+
+    def _save_original_library(self, scraped) -> int:
+        """[原文库] 深爬全文写入本地原文库（默认 3 天 TTL、任务内隔离；Meili 可选）。"""
+        try:
+            if not self.cfg.get("original_library_enabled", True) or not scraped:
+                return 0
+            from shared.search.original_library import OriginalLibrary
+            lib = OriginalLibrary(
+                os.path.join(
+                    str(self.cfg.get("output_dir", ".") or "."),
+                    "original_library.db"),
+                task_id=str(self.cfg.get("task_id", "") or "desktop_task"),
+                ttl_days=int(self.cfg.get("original_library_ttl_days", 3) or 3),
+                meili_endpoint=(
+                    self.cfg.get("meili_endpoint", "")
+                    if self.cfg.get("original_library_meili_enabled", False)
+                    else None),
+                meili_api_key=self.cfg.get("meili_api_key", ""),
+            )
+            saved = 0
+            for item in scraped:
+                if isinstance(item, dict):
+                    url = str(item.get("url") or "")
+                    full = str(item.get("full_content") or "")
+                    title = str(item.get("title") or "")
+                else:
+                    url = str(getattr(item, "url", "") or "")
+                    full = str(getattr(item, "full_content", "") or "")
+                    title = str(getattr(item, "title", "") or "")
+                if url and full and lib.save_document(url, title, full):
+                    saved += 1
+            if saved:
+                logger.info(
+                    f"[原文库] 写入 {saved} 篇深爬原文（3 天 TTL，默认任务内隔离）")
+            return saved
+        except Exception as e:
+            logger.debug(f"[原文库] 写入失败(非致命): {e}")
+            return 0
+
+    def _deep_scrape_rerank_terms(self):
+        """storm_rerank 策略的证据词：取最近一次 STORM 审稿问题。"""
+        if str(self.cfg.get("deep_scrape_selection_strategy", "") or "").lower() != "storm_rerank":
+            return None
+        review = getattr(self, "_last_storm_review", None) or {}
+        questions = review.get("questions") if isinstance(review, dict) else None
+        terms = [
+            str(q.get("question") or q.get("target") or "")
+            for q in (questions or []) if isinstance(q, dict)
+        ]
+        return terms or None
+
+    def _deep_scrape_and_store(self, materials) -> int:
+        """[DeepScraper] 对给定素材执行全文抓取并写入原文库（ultra 路径复用）。"""
+        if not self.cfg.get("enable_deep_scrape", False) or not materials:
+            return 0
+        try:
+            from deep_scraper import deep_scrape_results
+            fetched_urls = getattr(self, "_fetched_urls", set())
+            scrape_input = [
+                {"url": m.url, "title": m.title, "content": m.content,
+                 "llm_score": m.llm_score}
+                for m in materials
+                if getattr(m, "url", "") and m.url not in fetched_urls
+            ]
+            if not scrape_input:
+                return 0
+            reserve_search = (
+                getattr(self.searcher, "reserve_search", None)
+                or getattr(self.searcher, "_reserve_external_search", None))
+            call_kwargs = {"reserve_search": reserve_search}
+            enhancer = getattr(self.searcher, "enhancer", None)
+            extract_article = getattr(enhancer, "extract_article", None)
+            if callable(extract_article):
+                call_kwargs["browser_fallback"] = extract_article
+            rerank_terms = self._deep_scrape_rerank_terms()
+            if rerank_terms:
+                call_kwargs["rerank_terms"] = rerank_terms
+            exempt = getattr(self.searcher, "supplement_budget_exempt", None)
+            scrape_ctx = exempt() if callable(exempt) else nullcontext()
+            with scrape_ctx:
+                scraped = deep_scrape_results(scrape_input, self.cfg, **call_kwargs)
+            if not scraped:
+                return 0
+            scraped_map = {
+                s.get("url", ""): s.get("full_content", "")
+                for s in scraped if s.get("full_content")
+            }
+            updated_count = 0
+            for m in materials:
+                if getattr(m, "url", "") in scraped_map:
+                    scraped_text = scraped_map[m.url][:8000]
+                    if _scraped_content_is_trusted(m, scraped_text):
+                        m.content = scraped_text
+                        updated_count += 1
+                    elif not str(getattr(m, "content", "") or "").strip():
+                        m.content = str(getattr(m, "snippet", "") or "")
+            logger.info(f"[DeepScraper] 成功抓取 {updated_count} 个URL的全文")
+            self._save_original_library(scraped)
+            return updated_count
+        except Exception as e:
+            logger.warning(f"[DeepScraper] 深挖失败（非致命）: {e}")
+            return 0
 
     def _enhance_high_score_materials(self):
         """智能全文提取——根据素材质量分层提取，最大化高价值内容获取。

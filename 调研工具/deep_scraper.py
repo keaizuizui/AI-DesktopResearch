@@ -9,6 +9,7 @@ Layer 2 定向深挖模块 —— 对 LLM 打分 Top N 的高价值 URL 做全�
 """
 
 import os
+import re
 import requests
 from typing import List, Optional, Dict, Any, Callable  # [Phase3 Step7] Callable 加法
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
@@ -528,13 +529,14 @@ class DeepScraper:
             logger.debug(f"[DeepScraper OCR] 截图失败: {e}")
             return None
 
-    def scrape_batch(self, results: list, top_n: int = None) -> list:
-        """对搜索结果列表按 llm_score 排序，取 Top N 做全文抓取。
+    def scrape_batch(self, results: list, top_n: int = None, rerank_terms: list = None) -> list:
+        """对搜索结果列表选技 Top N 做全文抓取。
 
         Args:
             results: 搜索结果列表（SearchResult 或 dict）。
                      每个元素需有 url 属性/键 和 llm_score 属性/键。
             top_n:   覆盖默认的 Top N 数量。
+            rerank_terms: 可选 STORM 证据词/审稿问题，仅 storm_rerank 策略使用。
 
         Returns:
             增强后的结果列表。每个元素会新增 full_content 字段（dict 模式）
@@ -544,12 +546,17 @@ class DeepScraper:
             return results
 
         n = top_n if top_n is not None else self.top_n
+        strategy = str(
+            self.cfg.get("deep_scrape_selection_strategy", "need_full_gptr") or ""
+        ).strip().lower()
+        if strategy not in ("llm_score", "need_full_gptr", "storm_rerank"):
+            strategy = "need_full_gptr"
+        self.last_selection_strategy = strategy
 
-        # ---------- 按 llm_score 降序排序，取 Top N ----------
         def _get_score(item: Any) -> float:
             if isinstance(item, dict):
-                return float(item.get("llm_score", 0))
-            return float(getattr(item, "llm_score", 0))
+                return float(item.get("llm_score", 0) or 0)
+            return float(getattr(item, "llm_score", 0) or 0)
 
         def _get_url(item: Any) -> str:
             if isinstance(item, dict):
@@ -561,12 +568,53 @@ class DeepScraper:
                 return len(str(item.get("content") or ""))
             return len(str(getattr(item, "content", "") or ""))
 
+        def _is_gptr(item: Any) -> int:
+            source = (item.get("source") if isinstance(item, dict)
+                      else getattr(item, "source", "")) or ""
+            return 1 if str(source).lower() == "gptr" else 0
+
+        def _text(item: Any) -> str:
+            if isinstance(item, dict):
+                title = str(item.get("title") or "")
+                content = str(item.get("content") or "")
+            else:
+                title = str(getattr(item, "title", "") or "")
+                content = str(getattr(item, "content", "") or "")
+            return f"{title} {content[:2000]}".lower()
+
+        def _rerank_score(item: Any) -> int:
+            terms = [str(t).strip().lower() for t in (rerank_terms or []) if str(t).strip()]
+            if not terms:
+                return 0
+            text = _text(item)
+            hits = 0
+            for term in terms:
+                for token in re.findall(r"[\u4e00-\u9fa5]{2,8}|[A-Za-z0-9]{2,}", term):
+                    if token.lower() in text:
+                        hits += 1
+            return hits
+
         # 同分时优先已有较长正文的 URL（历史可访问/高价值来源），减少无效抓取。
-        sorted_results = sorted(
-            results,
-            key=lambda item: (_get_score(item), _get_content_len(item)),
-            reverse=True,
-        )
+        if strategy == "llm_score":
+            sorted_results = sorted(
+                results,
+                key=lambda item: (_get_score(item), _get_content_len(item)),
+                reverse=True,
+            )
+        else:
+            # need_full_gptr / storm_rerank：优先正文短/摘要级（<2000字）+ GPTR + 数据密度。
+            need_full = [item for item in results if _get_content_len(item) < 2000]
+            pool = need_full or list(results)
+            sorted_results = sorted(
+                pool,
+                key=lambda item: (
+                    _is_gptr(item),
+                    _rerank_score(item) if strategy == "storm_rerank" else 0,
+                    _get_score(item),
+                    -_get_content_len(item),
+                ),
+                reverse=True,
+            )
         top_items = sorted_results[:n]
 
         # 过滤掉没有 URL 的条目
@@ -629,7 +677,8 @@ class DeepScraper:
 
 def deep_scrape_results(results: list, cfg: dict, reserve_search=None,
                         search_fallback=None, url_resolver=None,
-                        trace_sink=None, browser_fallback=None) -> list:
+                        trace_sink=None, browser_fallback=None,
+                        rerank_terms=None) -> list:
     """便捷函数：对搜索结果做 Layer 2 全文深挖。
 
     Args:
@@ -653,4 +702,6 @@ def deep_scrape_results(results: list, cfg: dict, reserve_search=None,
         trace_sink=trace_sink,
         browser_fallback=browser_fallback,
     )
+    if rerank_terms:
+        return scraper.scrape_batch(results, rerank_terms=rerank_terms)
     return scraper.scrape_batch(results)

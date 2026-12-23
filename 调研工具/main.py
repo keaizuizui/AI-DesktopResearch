@@ -501,6 +501,13 @@ class ResearchGUI:
         ttk.Label(sf, text="默认关闭；打开后从支持者/质疑者/旁观者三个视角补充素材，查询计入搜索预算。",
                   style="Hint.TLabel", wraplength=560).pack(anchor=tk.W, padx=20)
 
+        self.storm_review_var = tk.BooleanVar(
+            value=self.config.get("enable_storm_review", False))
+        ttk.Checkbutton(sf, text="STORM 三视角审稿（生成审稿问题报告，不改正文）",
+                        variable=self.storm_review_var).pack(anchor=tk.W, padx=20, pady=6)
+        ttk.Label(sf, text="默认关闭；打开后在质量检查阶段按支持者/质疑者/旁观者生成审稿问题并写入 storm_review.json。",
+                  style="Hint.TLabel", wraplength=560).pack(anchor=tk.W, padx=20)
+
         self.ai_fallback_var = tk.BooleanVar(
             value=self.config.get("enable_ai_knowledge_fallback", True))
         ttk.Checkbutton(sf, text="素材不足时用 AI 训练知识补章（标题标注【AI训练知识】）",
@@ -1215,6 +1222,7 @@ class ResearchGUI:
 
         self.config["enable_deep_scrape"] = self.deep_scrape_var.get()
         self.config["enable_storm_debate"] = self.storm_var.get()
+        self.config["enable_storm_review"] = self.storm_review_var.get()
         self.config["enable_ai_knowledge_fallback"] = self.ai_fallback_var.get()
 
         if save_config(self.config):

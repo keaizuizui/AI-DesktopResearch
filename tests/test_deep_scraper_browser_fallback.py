@@ -85,7 +85,10 @@ def test_deep_scraper_browser_fallback_exception_does_not_raise(monkeypatch):
 
 
 def test_deep_scraper_candidate_sort_prefers_longer_content_on_tie():
-    scraper = DeepScraper({"enable_search_fallback": False})
+    scraper = DeepScraper({
+        "enable_search_fallback": False,
+        "deep_scrape_selection_strategy": "llm_score",
+    })
     items = [
         SearchResult(title="短", url="https://example.com/short", content="短", llm_score=5.0),
         SearchResult(title="长", url="https://example.com/long", content="长正文" * 100, llm_score=5.0),
@@ -100,3 +103,65 @@ def test_deep_scraper_candidate_sort_prefers_longer_content_on_tie():
     scraper.scrape_batch(items, top_n=1)
 
     assert captured == ["https://example.com/long"]
+
+
+def test_deep_scraper_need_full_prefers_short_content_over_long_high_score():
+    scraper = DeepScraper({"enable_search_fallback": False})
+    items = [
+        SearchResult(title="长", url="https://example.com/long", content="长正文" * 800, llm_score=9.0),
+        SearchResult(title="短", url="https://example.com/short", content="短摘要", llm_score=5.0, source="gptr"),
+    ]
+    captured = []
+
+    def fake_scrape(url):
+        captured.append(url)
+        return None
+
+    scraper.scrape_url = fake_scrape
+    scraper.scrape_batch(items, top_n=1)
+
+    assert captured == ["https://example.com/short"]
+    assert scraper.last_selection_strategy == "need_full_gptr"
+
+
+def test_deep_scraper_llm_score_strategy_keeps_old_behavior():
+    scraper = DeepScraper({
+        "enable_search_fallback": False,
+        "deep_scrape_selection_strategy": "llm_score",
+    })
+    items = [
+        SearchResult(title="长", url="https://example.com/long", content="长正文" * 800, llm_score=9.0),
+        SearchResult(title="短", url="https://example.com/short", content="短摘要", llm_score=5.0, source="gptr"),
+    ]
+    captured = []
+
+    def fake_scrape(url):
+        captured.append(url)
+        return None
+
+    scraper.scrape_url = fake_scrape
+    scraper.scrape_batch(items, top_n=1)
+
+    assert captured == ["https://example.com/long"]
+
+
+def test_deep_scraper_storm_rerank_boosts_matching_short_candidate():
+    scraper = DeepScraper({
+        "enable_search_fallback": False,
+        "deep_scrape_selection_strategy": "storm_rerank",
+    })
+    items = [
+        SearchResult(title="无关短摘要", url="https://example.com/a", content="其他内容", llm_score=9.0),
+        SearchResult(title="口径冲突证据", url="https://example.com/b",
+                     content="无糖茶 368.47亿元 31.49% 口径 负增长", llm_score=5.0, source="gptr"),
+    ]
+    captured = []
+
+    def fake_scrape(url):
+        captured.append(url)
+        return None
+
+    scraper.scrape_url = fake_scrape
+    scraper.scrape_batch(items, top_n=1, rerank_terms=["368.47亿元 口径 负增长"])
+
+    assert captured == ["https://example.com/b"]
