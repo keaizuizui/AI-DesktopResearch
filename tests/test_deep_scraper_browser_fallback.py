@@ -165,3 +165,26 @@ def test_deep_scraper_storm_rerank_boosts_matching_short_candidate():
     scraper.scrape_batch(items, top_n=1, rerank_terms=["368.47亿元 口径 负增长"])
 
     assert captured == ["https://example.com/b"]
+
+
+def test_deep_scraper_dedupes_fragment_urls_and_fills_all_duplicates():
+    scraper = DeepScraper({"enable_search_fallback": False})
+    items = [
+        SearchResult(title="短1", url="https://example.com/a#1", content="短摘要", llm_score=1.0),
+        SearchResult(title="短2", url="https://example.com/a#gptr-6", content="短摘要2", llm_score=1.0, source="gptr"),
+        SearchResult(title="另一页", url="https://example.com/b#1", content="其他", llm_score=1.0),
+    ]
+    captured = []
+
+    def fake_scrape(url):
+        captured.append(url)
+        return "抓到的正文" * 300
+
+    scraper.scrape_url = fake_scrape
+    scraper.scrape_batch(items, top_n=2)
+
+    # 同 canonical URL 只抓一次，且两个 fragment 重复条目都写回 full_content。
+    assert captured.count("https://example.com/a") == 1
+    assert len(captured) == 2
+    assert getattr(items[0], "full_content", None)
+    assert getattr(items[1], "full_content", None)

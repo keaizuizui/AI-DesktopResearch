@@ -12473,6 +12473,32 @@ class FusionResearchBot:
                 artifact["error"] = "LLM 输出无法解析为审稿问题 JSON"
                 logger.warning("[STORM审稿] LLM 输出无法解析为审稿问题 JSON，已降级留痕")
 
+        # [STORM审稿] 审稿问题接入缺口账本：仅登记+deferred(advise_only)，不自动搜索/不改正文。
+        gap_recorded = 0
+        try:
+            if artifact.get("status") == "ok" and getattr(self, "_gap_ledger", None) is not None:
+                for item in artifact.get("questions") or []:
+                    question = str(item.get("question") or "").strip()
+                    if not question:
+                        continue
+                    target = str(item.get("target") or "").strip()
+                    suggestion = str(item.get("suggestion") or "").strip()
+                    need = self._record_gap_need(
+                        "storm_review",
+                        gap=question,
+                        suggested_query=question if not suggestion else f"{question} {suggestion}",
+                        chapter_id=target,
+                    )
+                    if need is not None:
+                        self._mark_gap_need(need, "deferred", reason="advise_only")
+                        gap_recorded += 1
+                if gap_recorded:
+                    self._save_gap_ledger()
+                    logger.info(f"[STORM审稿] 已登记 {gap_recorded} 条审稿缺口（deferred/advise_only）")
+        except Exception as e:
+            logger.debug(f"[STORM审稿] 缺口账本登记失败(非致命): {e}")
+        artifact["gap_needs_recorded"] = gap_recorded
+
         self._last_storm_review = artifact
         state_store = getattr(self, "_state_store", None)
         if state_store:

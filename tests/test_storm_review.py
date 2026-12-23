@@ -243,6 +243,44 @@ def test_storm_review_unwraps_json_mode_content_review_questions(tmp_path):
     assert q["severity"] == "high"
 
 
+def test_storm_review_records_gap_needs_as_advise_only(tmp_path):
+    from shared.gap_ledger import GapLedger
+
+    bot, _ = _make_bot(
+        tmp_path,
+        cfg={"enable_storm_review": True},
+        agent_call=lambda role, messages, **kwargs: json.dumps(
+            _storm_questions(2), ensure_ascii=False),
+    )
+    bot._gap_ledger = GapLedger(task_id="t-storm")
+
+    artifact = bot._storm_review()
+
+    assert artifact["status"] == "ok"
+    assert artifact["gap_needs_recorded"] == 2
+    needs = bot._gap_ledger.needs_by_stage("storm_review")
+    assert len(needs) == 2
+    assert all(n.status == "deferred" and n.reason == "advise_only" for n in needs)
+    saved = bot._state_store.load_artifact("gap_ledger")
+    assert saved["needs"][0]["source_stage"] == "storm_review"
+
+
+def test_storm_review_ledger_failure_does_not_block(tmp_path):
+    bot, _ = _make_bot(
+        tmp_path,
+        cfg={"enable_storm_review": True},
+        agent_call=lambda role, messages, **kwargs: json.dumps(
+            _storm_questions(1), ensure_ascii=False),
+    )
+    bot._gap_ledger = None
+    bot._gap_ledger_ref = lambda: None
+
+    artifact = bot._storm_review()
+
+    assert artifact["status"] == "ok"
+    assert artifact["gap_needs_recorded"] == 0
+
+
 def test_storm_review_batches_long_chapters_and_covers_all(tmp_path):
     chapters = [f"### 第{i}章\n" + ("正文内容" * 1200) for i in range(1, 5)]
     calls = []

@@ -228,11 +228,12 @@ output_dir/任务状态/<task_id>/
 `depth_search()` 先尝试 `_maybe_run_ultra_depth()`：启用三层超深度且门通过时由它接管（micro → meso → macro，每层先 GPTR 子研究再本地批次矩阵）；未接管时才走下面的常规路径，顺序是：
 
 1. **GPT Researcher**：用精简 enriched query（任务主体 + 最多 3 个方向标题，上限 150 字）提交研究任务；长 query 会让 GPTR 不拆子查询，召回反而变差。拿回原始报告后按 3000 字分片解析成素材（覆盖最多 30000 字、上限 60 条），调用时关闭推理预算（`reasoning_effort=none`，避免 `reasoning_tokens` 挤占输出配额导致截断）；若 JSON 仍被截断，会从残缺数组中恢复已完整闭合的条目；同一来源页面的多条事实用唯一 URL 片段（`#gptr-N`）保留，避免入库时按 URL 去重被吞掉；过滤文档分享平台，写入当前任务的素材池、检索索引和搜索缓存。软文类素材不再整篇丢弃，而是保留可核验事实并标注 `claim_nature=企业自述`。
-2. **批次搜索**：按 `search_batches` 逐批执行。每批包含若干查询，批内按 `max_iterations` 迭代，每条查询取 `max_search_results` 个结果。实际发往适配器的每条查询在执行前原子预留并扣减 1 次预算；空查询、重复查询、缓存命中和安全拒绝不扣费，预留后无结果或适配器异常不退费。
-3. **STORM 辩论**：默认关闭（`enable_storm_debate=false`），可在【配置 → 功能配置】勾选。打开后模拟支持者/质疑者/旁观者三方，生成 6–8 条多角度查询，每条取 2 个结果；查询数会从搜索预算中扣减。
+2. **批次搜索**：按 `search_batches` 逐批执行。每批包含若干查询，批内按 `max_iterations` 迭代，每条查询取 `max_search_results` 个结果。默认 `batch_search_targeted=true` 时只保留 GPTR 未覆盖的批次查询（全部被覆盖时保留首个批次）；`enable_batch_search=false` 可关闭本地批次。主搜索（GPTR/批次/深爬等）不占用补搜预算，补搜/事实核查才扣减 `max_search_budget`。
+3. **STORM 辩论**：默认关闭（`enable_storm_debate=false`），可在【配置 → 功能配置】勾选。打开后模拟支持者/质疑者/旁观者三方，生成 6–8 条多角度查询，每条取 2 个结果；主搜索阶段不占补搜预算，但会额外消耗搜索调用。
 4. **跨源去重**：按 URL 去重。
-5. **深度抓取**：高评分素材先做 Playwright 增强；开启 `enable_deep_scrape` 时，再对 Top N 高价值 URL 抓全文。
-6. **声明登记**：把搜索素材登记到声明账本，供后续来源附录使用。
+5. **深度抓取**：`enable_deep_scrape=true` 时按 `deep_scrape_selection_strategy` 选 Top N：默认 `need_full_gptr` 优先正文短/摘要级（<2000 字）+ GPTR 素材 + 数据密度，并做同页 fragment 去重；DeepSeek Fetch 失败时可用 Playwright 补抓；抓取全文写入本地原文库（`original_library_enabled=true`，3 天 TTL、默认任务内隔离，Meili 同步由 `original_library_meili_enabled` 控制）。
+6. **STORM 三视角审稿**：默认关闭（`enable_storm_review=false`），可在【配置 → 功能配置】勾选；开启后在质量检查阶段按章节生成审稿问题写入 `storm_review.json`，同时登记缺口账本（`source_stage=storm_review`、`deferred/advise_only`），不自动搜索/不改正文。
+7. **声明登记**：把搜索素材登记到声明账本，供后续来源附录使用。
 
 > **为什么 GPTR 之后还要跑批次搜索？** 常规路径给 GPTR 的只是 150 字富化查询（任务主体 + 最多 3 个方向标题），GPTR 内部子查询既不占桌面 `search_budget`，也不产出逐查询 `search_calls` 追溯；本地批次搜索按计划的方向/核心追问显式执行，受预算、缓存、robots/安全和搜索追溯约束，并作为覆盖度检查与缺口账本的对照基线。这是 Phase 0 已登记的双底座过渡设计（历史遗留），不是不可替代的必需步骤；目标架构是把批次/迭代参数传给 GPTR，收敛为「GPTR 主研究 → 大纲/骨架 → 按缺口补搜」。在完成该改造与 A/B 验证前，常规路径仍保留批次搜索。
 
@@ -374,7 +375,7 @@ GUI 下展示一页**推断摘要确认**：列出系统自行处理的项和理
 
 > 说明：CLI `--mode deep` / eval `mode=deep` 当前仍置 `v15_mode_forced=True`，走遗留 V15 框架涌现管线（与 GUI 分叉）；不传 `--mode deep` 时，CLI 可用 `--ultra-depth auto` 走新三层引擎；同时传 `--mode deep` 时仍由 `v15_mode_forced` 优先触发遗留 V15。
 
-`ResearchState` 统一持有和扣减的是**桌面侧查询预算**：标准路线初始为 20；批次内实际发出的每条 DeepSeek 查询、GPTR 失败后的 DeepSeek 回退、转载搜索及补搜查询都在执行前原子预留并扣减，缓存命中、空查询、重复查询和安全策略拒绝不扣预算。GUI 策略页或 CLI 显式传入的 `max_search_budget` 优先；只有未显式设置时才使用路线默认值，因此配置文件里由默认值补出的 20 不会覆盖路线默认预算。
+`ResearchState` 统一持有和扣减的是**补搜预算**：标准路线初始为 20；主搜索（GPTR、本地批次、实体预处理、STORM 主搜索、DeepScraper、超深度端口）不占用该预算；只有写作期补搜/事实核查（计划缺口、章节补搜、去噪、最终缺口等）在执行前原子预留并扣减，缓存命中、空查询、重复查询和安全策略拒绝不扣预算。GUI 策略页或 CLI 显式传入的 `max_search_budget` 优先；只有未显式设置时才使用路线默认值，因此配置文件里由默认值补出的 20 不会覆盖路线默认预算。
 
 **GPTR 主研究是刻意保留的独立会话成本口径**：提交 GPTR 前不检查、不预留 `ResearchState`，即使桌面查询预算为 0 仍可运行；GPTR 内部的多轮子查询也不逐条计入该计数器。因此这里的“预算硬上限”不覆盖 GPTR 会话及其内部开销，成本应按 GPTR 服务日志/供应商账单单独核算。`deepseek_exhaustive` 路线虽保留 `search_budget=999` 和饱和收敛配置，但当前 GUI/CLI 没有选择该路线的入口，不能视为已开放的“无限搜索”模式。
 

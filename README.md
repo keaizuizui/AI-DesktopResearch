@@ -216,6 +216,13 @@ notepad 调研工具\research_config.json
 | `gptr_service_path` | 否 | GPTR 服务目录；留空时使用仓库内 `gptr_service/` |
 | `gptr_custom_prompt` | 否 | 自定义报告提示词，默认空、限长 2000 字；仅当 `report_type=custom_report` 时由 GPTR 使用，其他报告类型忽略 |
 | `ollama_host` / `ollama_model` | 否 | 本地 embedding；不装 Ollama 会自动回退 BM25 |
+| `batch_search_targeted` | 否 | 默认 `true`；批次搜索只补 GPTR 未覆盖的查询，避免重复搜索 |
+| `deep_scrape_selection_strategy` | 否 | 默认 `need_full_gptr`（正文短/摘要级 + GPTR 优先）；可选 `llm_score` 旧行为或 `storm_rerank` 实验 |
+| `original_library_enabled` / `original_library_ttl_days` | 否 | 默认开启、3 天 TTL；深爬原文写入本地原文库，默认仅当前任务可检索（测试复测或原素材重写才跨任务） |
+| `original_library_meili_enabled` | 否 | 默认 `false`；开启后同步写入 Meilisearch `research_sources` 索引 |
+| `original_library_retrieval_enabled` / `original_library_retrieval_top_k` | 否 | 默认开启、Top 3；章节素材不足时从原文库检索片段补面 |
+| `enable_storm_debate` | 否 | 默认 `false`；STORM 多角度查询（主搜索），会产生额外查询 |
+| `enable_storm_review` | 否 | 默认 `false`；STORM 三视角审稿，质量检查阶段生成审稿问题写入 `storm_review.json`，不自动改正文 |
 
 GUI 的【配置】页与这些字段一一对应。保存后，配置会同步到环境变量，供 GPTR 服务读取。
 

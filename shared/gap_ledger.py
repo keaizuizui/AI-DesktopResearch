@@ -37,6 +37,7 @@ GAP_SOURCE_STAGES = (
     "chapter_expand",
     "denoise",
     "final_gap",
+    "storm_review",
 )
 
 #: 受控 deferred/rejected 原因（加法；调用方也可传自定义短串）。

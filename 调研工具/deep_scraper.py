@@ -595,16 +595,44 @@ class DeepScraper:
             return hits
 
         # 同分时优先已有较长正文的 URL（历史可访问/高价值来源），减少无效抓取。
+        def _canonical_key(url: str) -> str:
+            return str(url or "").split("#", 1)[0]
+
+        groups: Dict[str, List[Any]] = {}
+        for item in results:
+            url = _get_url(item)
+            if not url:
+                continue
+            groups.setdefault(_canonical_key(url), []).append(item)
+
+        def _selection_key(item: Any):
+            if strategy == "llm_score":
+                return (_get_score(item), _get_content_len(item))
+            return (
+                _is_gptr(item),
+                _rerank_score(item) if strategy == "storm_rerank" else 0,
+                _get_score(item),
+                -_get_content_len(item),
+            )
+
+        # 同页 fragment 去重：每个 canonical URL 只选一个代表参与抓取，避免 #1/#gptr-6 重复占名额。
+        representatives = [
+            max(items, key=_selection_key)
+            for items in groups.values() if items
+        ]
         if strategy == "llm_score":
             sorted_results = sorted(
-                results,
+                representatives,
                 key=lambda item: (_get_score(item), _get_content_len(item)),
                 reverse=True,
             )
         else:
             # need_full_gptr / storm_rerank：优先正文短/摘要级（<2000字）+ GPTR + 数据密度。
-            need_full = [item for item in results if _get_content_len(item) < 2000]
-            pool = need_full or list(results)
+            need_full = [
+                item for item in representatives
+                if _get_content_len(item) < 2000
+            ]
+            pool = need_full or list(representatives)
             sorted_results = sorted(
                 pool,
                 key=lambda item: (
@@ -624,11 +652,14 @@ class DeepScraper:
             logger.info("[DeepScraper] 无有效 URL 可抓取")
             return results
 
-        logger.info(f"[DeepScraper] 开始并行抓取 Top {len(candidates)} 条高价值URL...")
+        logger.info(
+            f"[DeepScraper] 开始并行抓取 Top {len(candidates)} 条高价值URL"
+            f"（fragment 去重 {len(results)}→{len(representatives)}）..."
+        )
 
         # ---------- 并行抓取（最多 5 线程） ----------
         def _do_scrape(idx: int, item: Any) -> tuple:
-            url = _get_url(item)
+            url = _canonical_key(_get_url(item))
             text = self.scrape_url(url)
             return idx, item, text
 
@@ -655,14 +686,16 @@ class DeepScraper:
                 fut.cancel()
             executor.shutdown(wait=False, cancel_futures=True)
 
-        # ---------- 将全文写回结果 ----------
+        # ---------- 将全文写回同 canonical URL 的全部重复条目 ----------
         for orig_idx, full_text in scraped_map.items():
             item = top_items[orig_idx]
-            if isinstance(item, dict):
-                item["full_content"] = full_text
-            else:
-                # SearchResult dataclass —— 动态添加属性
-                setattr(item, "full_content", full_text)
+            base = _canonical_key(_get_url(item))
+            for dup in groups.get(base, [item]):
+                if isinstance(dup, dict):
+                    dup["full_content"] = full_text
+                else:
+                    # SearchResult dataclass —— 动态添加属性
+                    setattr(dup, "full_content", full_text)
 
         success_count = len(scraped_map)
         logger.info(
