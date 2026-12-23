@@ -435,6 +435,7 @@ DEFAULT_CONFIG = {
     "search_depth": "b",  # 保留兼容，优先使用下方独立控件值
     "search_batches": 3,     # 搜索批次数 (1=仅宏观, 2=宏观+中观, 3=宏观+中观+微观)
     "enable_batch_search": True,  # 常规/超深度本地批次搜索开关（默认开；关闭后仅 GPTR+补搜）
+    "batch_search_targeted": True,  # 批次搜索定向化：只补 GPTR 未覆盖的查询
     "auto_supplement": True, # 自动补搜开关（默认开启：搜索后按计划缺口继续补搜）
     "deepseek_cost_per_1k": "0.01",  # DeepSeek每1k token费用(CNY) 约0.01元/千字  # 约0.01元/千字
     "user_domain_blacklist": [],  # 用户自定义域名黑名单
@@ -473,6 +474,12 @@ DEFAULT_CONFIG = {
     # ===== 配置 =====
     # 功能2: DeepScraper 定向深挖（默认开启）
     "enable_deep_scrape": True,
+    # [原文库] 深爬原文保存到本地原文库（3 天 TTL、默认任务内隔离；Meili 可选）
+    "original_library_enabled": True,
+    "original_library_ttl_days": 3,
+    "original_library_meili_enabled": False,
+    "meili_endpoint": "http://localhost:7700",
+    "meili_api_key": "",
     "deep_scrape_provider": "deepseek",      # deepseek / crawl4ai
     "deepseek_fetch_endpoint": "https://api.deepseek.com/v1/tools/fetch",
     "crawl4ai_api_url": "",                   # 本地 Crawl4AI 服务地址（可选备用）
@@ -510,9 +517,9 @@ DEFAULT_CONFIG = {
     # [Phase6] GPTR 投喂翻译层与尾巴治理：默认关闭，关闭时行为与旧版一致。
     "gptr_brief_translation_enabled": False,
     "gptr_tail_governance_enabled": False,
-    # [超深度GPTR入池] 超深度路径将三层 GPTR 报告的 tail 信源解析为素材入池（默认开启）；
-    # 常规路径仍由 gptr_tail_governance_enabled 控制，不受此开关影响。
-    "ultra_gptr_tail_enabled": True,
+    # [超深度GPTR入池] 默认关闭：GPTR 降级为骨架/信源评估，不再作为素材/原文来源；
+    # 仅在显式开启时超深度路径才解析 GPTR tail 信源入池。
+    "ultra_gptr_tail_enabled": False,
     "gptr_brief_max_chars": 1500,
     # GPTR 报告/研究参数（默认值与 GPTR 内置默认一致；任务 config 传给服务端按实例覆盖）
     "gptr_report_format": "markdown",

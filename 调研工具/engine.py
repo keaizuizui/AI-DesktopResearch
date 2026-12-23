@@ -1621,7 +1621,7 @@ class _EngineGptrPort:  # [Phase3 Step10]
         tail_materials = []
         ultra_tail_enabled = (
             str(self._cfg.get("ultra_depth_mode", "") or "").strip().lower() in ("auto", "on")
-            and self._cfg.get("ultra_gptr_tail_enabled", True) is not False
+            and bool(self._cfg.get("ultra_gptr_tail_enabled", False))
         )
         if report and (self._cfg.get("gptr_tail_governance_enabled") or ultra_tail_enabled):
             artifacts = meta.get("artifacts") if isinstance(meta, dict) else None
@@ -2781,6 +2781,54 @@ class FusionResearchBot:
             plan = getattr(self, "decomposition_plan", None)
         return build_identity_batch_view(batches, plan=plan)
 
+    def _targeted_batches(self, batches):
+        """[批次定向化] 只保留 GPTR 未覆盖的批次查询；无 GPTR 素材/开关关闭时原样返回。"""
+        if not batches or not self.cfg.get("batch_search_targeted", True):
+            return batches
+        gptr_mats = [
+            m for m in (getattr(self, "all_materials", None) or [])
+            if str(getattr(m, "source", "") or "").lower() == "gptr"
+        ]
+        if not gptr_mats:
+            return batches
+        gptr_text = " ".join(
+            f"{getattr(m, 'title', '')} {str(getattr(m, 'content', '') or '')[:1000]}"
+            for m in gptr_mats
+        ).lower()
+
+        def _terms(query):
+            text = str(query or "")
+            terms = re.findall(r"[\u4e00-\u9fa5]{3,8}", text)
+            terms += re.findall(r"[A-Za-z0-9]{3,}", text)
+            return [t for t in dict.fromkeys(terms) if t]
+
+        targeted = []
+        skipped_queries = 0
+        for batch in batches:
+            if not isinstance(batch, dict):
+                targeted.append(batch)
+                continue
+            kept = []
+            for q in (batch.get("queries") or []):
+                terms = _terms(q)
+                if terms and any(t.lower() in gptr_text for t in terms):
+                    skipped_queries += 1
+                    continue
+                kept.append(q)
+            if kept:
+                item = dict(batch)
+                item["queries"] = kept
+                targeted.append(item)
+        if not targeted:
+            first = dict(batches[0]) if isinstance(batches[0], dict) else batches[0]
+            logger.info("[批次搜索] 定向化：GPTR 已覆盖全部批次查询，保留首个批次")
+            return [first]
+        if skipped_queries:
+            logger.info(
+                f"[批次搜索] 定向化：跳过 {skipped_queries} 条已被 GPTR 覆盖查询，"
+                f"保留 {len(targeted)}/{len(batches)} 批")
+        return targeted
+
     def _load_user_strategy(self) -> str:
         """读取最近一次用户在报告反馈中确认的策略。"""
         try:
@@ -3325,7 +3373,7 @@ class FusionResearchBot:
         # [Phase6] 尾巴治理开关开启时：三层 GPTR 结构化尾巴入池 + 翻译审计留痕。
         ultra_tail_enabled = (
             str(self.cfg.get("ultra_depth_mode", "") or "").strip().lower() in ("auto", "on")
-            and self.cfg.get("ultra_gptr_tail_enabled", True) is not False
+            and bool(self.cfg.get("ultra_gptr_tail_enabled", False))
         )
         if self.cfg.get("gptr_tail_governance_enabled") or ultra_tail_enabled:
             tail_materials = list(
@@ -3632,17 +3680,17 @@ class FusionResearchBot:
         if self.search_batches and not self.cfg.get("enable_batch_search", True):
             logger.info(f"[批次搜索] enable_batch_search=false，跳过{len(self.search_batches)}个批次")
         elif self.search_batches:
-            # 主搜索批次不占用补搜预算（预算仅约束补搜环节）；按批数/迭代完整执行。
-            batch_count = len(self.search_batches)
+            # 主搜索批次不占用补搜预算（预算仅约束补搜环节）；定向化后执行未覆盖查询。
+            targeted_batches = self._targeted_batches(self.search_batches)
+            batch_count = len(targeted_batches)
             batch_results = []
             logger.info(
                 f"[批次搜索] 准备执行{batch_count}个搜索批次（主搜索不占用补搜预算，"
                 f"补搜预算剩{self.state.search_budget}）..."
             )
             # [Phase3 Step5] 执行批经身份化视图传入：无 decomposition_plan
-            # 时视图原样返回 self.search_batches（同一对象，零变化）；有 plan
-            # 时仅浅拷贝并加法 batch_id/layer 键，queries/顺序/数量不变。
-            identity_batches = self._identity_view_for_batches(self.search_batches)
+            # 时视图原样返回 targeted_batches；有 plan 时仅浅拷贝并加法 batch_id/layer 键。
+            identity_batches = self._identity_view_for_batches(targeted_batches)
             exempt = getattr(self.searcher, "supplement_budget_exempt", None)
             batch_ctx = exempt() if callable(exempt) else nullcontext()
             with batch_ctx:
@@ -3796,6 +3844,39 @@ class FusionResearchBot:
                                 if not str(getattr(m, "content", "") or "").strip():
                                     m.content = str(getattr(m, "snippet", "") or "")
                     logger.info(f"[DeepScraper] 成功抓取 {updated_count} 个URL的全文")
+                    # [原文库] 深爬全文写入本地原文库（默认 3 天 TTL、任务内隔离；Meili 可选）。
+                    try:
+                        if self.cfg.get("original_library_enabled", True):
+                            from shared.search.original_library import OriginalLibrary
+                            lib = OriginalLibrary(
+                                os.path.join(
+                                    str(self.cfg.get("output_dir", ".") or "."),
+                                    "original_library.db"),
+                                task_id=str(self.cfg.get("task_id", "") or "desktop_task"),
+                                ttl_days=int(self.cfg.get("original_library_ttl_days", 3) or 3),
+                                meili_endpoint=(
+                                    self.cfg.get("meili_endpoint", "")
+                                    if self.cfg.get("original_library_meili_enabled", False)
+                                    else None),
+                                meili_api_key=self.cfg.get("meili_api_key", ""),
+                            )
+                            saved = 0
+                            for item in scraped:
+                                if isinstance(item, dict):
+                                    url = str(item.get("url") or "")
+                                    full = str(item.get("full_content") or "")
+                                    title = str(item.get("title") or "")
+                                else:
+                                    url = str(getattr(item, "url", "") or "")
+                                    full = str(getattr(item, "full_content", "") or "")
+                                    title = str(getattr(item, "title", "") or "")
+                                if url and full and lib.save_document(url, title, full):
+                                    saved += 1
+                            if saved:
+                                logger.info(
+                                    f"[原文库] 写入 {saved} 篇深爬原文（3 天 TTL，默认任务内隔离）")
+                    except Exception as e:
+                        logger.debug(f"[原文库] 写入失败(非致命): {e}")
             except Exception as e:
                 logger.warning(f"[DeepScraper] 深挖失败（非致命）: {e}")
 

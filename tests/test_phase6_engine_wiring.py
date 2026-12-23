@@ -241,6 +241,7 @@ def test_adopt_ultra_result_ultra_tail_enabled_appends_without_global_flag(tmp_p
     bot = _make_bot(tmp_path, {
         "output_dir": str(tmp_path),
         "ultra_depth_mode": "on",
+        "ultra_gptr_tail_enabled": True,
         "gptr_tail_governance_enabled": False,
     })
     bot.refined_task = "无糖茶渠道研究"
@@ -283,6 +284,7 @@ def test_adopt_ultra_result_ultra_tail_can_be_disabled(tmp_path):
 def test_gptr_port_ultra_tail_enabled_collects_when_global_off(tmp_path):
     cfg = {
         "ultra_depth_mode": "on",
+        "ultra_gptr_tail_enabled": True,
         "gptr_tail_governance_enabled": False,
     }
     searcher = FakeSearcher(_tail_meta())
