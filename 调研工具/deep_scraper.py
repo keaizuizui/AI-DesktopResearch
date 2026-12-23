@@ -150,7 +150,8 @@ class DeepScraper:
 
     def __init__(self, cfg: dict, reserve_search=None, search_fallback=None,
                  url_resolver=None, allow_independent_fallback: bool = True,
-                 trace_sink: Optional[Callable[[Dict[str, Any]], None]] = None):  # [Phase3 Step7]
+                 trace_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+                 browser_fallback: Optional[Callable[[str], str]] = None):  # [Phase3 Step7]
         """
         Args:
             cfg: 配置字典。
@@ -169,6 +170,7 @@ class DeepScraper:
         self.reserve_search = reserve_search
         self.search_fallback = search_fallback
         self.url_resolver = url_resolver
+        self.browser_fallback = browser_fallback
         self.blocked_domains = cfg.get("user_domain_blacklist", []) or []
         self.allow_independent_fallback = bool(allow_independent_fallback)
         # [Phase3 Step7] 深爬追溯桥（默认 None，搜索路径行为逐字不变）。
@@ -254,6 +256,17 @@ class DeepScraper:
             if text is not None:
                 return text
             logger.debug(f"[DeepScraper] 备用 {self._fallback.name} 也失败")
+
+        # 浏览器补抓（如 PlaywrightEnhancer）：安全与 robots 校验已在上方通过。
+        if callable(self.browser_fallback):
+            try:
+                text = self.browser_fallback(url)
+            except Exception as e:
+                logger.debug(f"[DeepScraper] 浏览器补抓失败: {e}")
+                text = None
+            if text and len(str(text).strip()) >= 200:
+                logger.debug(f"[DeepScraper] 浏览器补抓成功: {url[:80]}")
+                return text
 
         # →搜索合法转载来源（替代 OCR 兜底）
         if self.cfg.get("enable_search_fallback", True):
@@ -543,7 +556,17 @@ class DeepScraper:
                 return item.get("url", "")
             return getattr(item, "url", "")
 
-        sorted_results = sorted(results, key=_get_score, reverse=True)
+        def _get_content_len(item: Any) -> int:
+            if isinstance(item, dict):
+                return len(str(item.get("content") or ""))
+            return len(str(getattr(item, "content", "") or ""))
+
+        # 同分时优先已有较长正文的 URL（历史可访问/高价值来源），减少无效抓取。
+        sorted_results = sorted(
+            results,
+            key=lambda item: (_get_score(item), _get_content_len(item)),
+            reverse=True,
+        )
         top_items = sorted_results[:n]
 
         # 过滤掉没有 URL 的条目
@@ -606,7 +629,7 @@ class DeepScraper:
 
 def deep_scrape_results(results: list, cfg: dict, reserve_search=None,
                         search_fallback=None, url_resolver=None,
-                        trace_sink=None) -> list:
+                        trace_sink=None, browser_fallback=None) -> list:
     """便捷函数：对搜索结果做 Layer 2 全文深挖。
 
     Args:
@@ -628,5 +651,6 @@ def deep_scrape_results(results: list, cfg: dict, reserve_search=None,
         url_resolver=url_resolver,
         allow_independent_fallback=False,
         trace_sink=trace_sink,
+        browser_fallback=browser_fallback,
     )
     return scraper.scrape_batch(results)

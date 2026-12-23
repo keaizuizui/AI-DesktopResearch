@@ -1619,7 +1619,11 @@ class _EngineGptrPort:  # [Phase3 Step10]
                     "report_text": resource_report_text,
                 })
         tail_materials = []
-        if report and self._cfg.get("gptr_tail_governance_enabled"):
+        ultra_tail_enabled = (
+            str(self._cfg.get("ultra_depth_mode", "") or "").strip().lower() in ("auto", "on")
+            and self._cfg.get("ultra_gptr_tail_enabled", True) is not False
+        )
+        if report and (self._cfg.get("gptr_tail_governance_enabled") or ultra_tail_enabled):
             artifacts = meta.get("artifacts") if isinstance(meta, dict) else None
             raw = (
                 {"result": report or "", "artifacts": artifacts}
@@ -3319,7 +3323,11 @@ class FusionResearchBot:
             self._append_materials(materials)
 
         # [Phase6] 尾巴治理开关开启时：三层 GPTR 结构化尾巴入池 + 翻译审计留痕。
-        if self.cfg.get("gptr_tail_governance_enabled"):
+        ultra_tail_enabled = (
+            str(self.cfg.get("ultra_depth_mode", "") or "").strip().lower() in ("auto", "on")
+            and self.cfg.get("ultra_gptr_tail_enabled", True) is not False
+        )
+        if self.cfg.get("gptr_tail_governance_enabled") or ultra_tail_enabled:
             tail_materials = list(
                 getattr(gptr_port, "collected_tail_materials", None) or [])
             if recovered_tail_materials:
@@ -3480,6 +3488,8 @@ class FusionResearchBot:
         if self.searcher.search_failure:
             logger.warning("[L1] GPTR+DDG搜索彻底失败，跳过深度搜索后续步骤")
             self.state.search_failure = True
+            # 失败提前返回时关闭资源报告懒加载，避免读取同 output_dir 旧任务残留。
+            self._gptr_resource_checked = True
             return
 
         raw_path = os.path.join(self.cfg["output_dir"], "后台调试", "L1_raw_report.md")
@@ -3734,9 +3744,12 @@ class FusionResearchBot:
                         for p in params.values())
                     accepts_reserve = "reserve_search" in params or accepts_kwargs
                     accepts_trace_sink = "trace_sink" in params or accepts_kwargs
+                    accepts_browser_fallback = (
+                        "browser_fallback" in params or accepts_kwargs)
                 except (TypeError, ValueError):
                     accepts_reserve = True
                     accepts_trace_sink = True
+                    accepts_browser_fallback = True
                 # [Phase3 F5 修复] 深爬外部搜索桥接主 tracer（字段过滤适配器；
                 # tracer 缺失时保持 None，默认行为零变化）。
                 deep_scrape_tracer = getattr(self, "_search_tracer", None)
@@ -3748,6 +3761,14 @@ class FusionResearchBot:
                     call_kwargs["reserve_search"] = reserve_search
                 if accepts_trace_sink and deep_scrape_sink is not None:
                     call_kwargs["trace_sink"] = deep_scrape_sink
+                # DeepSeek Fetch 失败时用浏览器补抓（安全/robots 已在 DeepScraper 通过）。
+                browser_fallback = None
+                enhancer = getattr(self.searcher, "enhancer", None)
+                extract_article = getattr(enhancer, "extract_article", None)
+                if callable(extract_article):
+                    browser_fallback = extract_article
+                if accepts_browser_fallback and browser_fallback is not None:
+                    call_kwargs["browser_fallback"] = browser_fallback
                 # 深爬属于主搜索增强抓取，不占用补搜预算。
                 exempt = getattr(self.searcher, "supplement_budget_exempt", None)
                 scrape_ctx = exempt() if callable(exempt) else nullcontext()
@@ -12028,6 +12049,178 @@ class FusionResearchBot:
                 getattr(gate, "unsupported_reason_counts", None) or {}),
         }
 
+    @staticmethod
+    def _parse_storm_review_questions(raw) -> List[Dict]:
+        """解析三视角审稿问题 JSON；兼容 json_mode 外层包装与坏输出，不抛异常。"""
+        data = safe_json_loads(raw, {})
+        # 兼容 {"type":"json_object","content":{"review_questions":[...]}}
+        # 与 {"questions":[...]}/{"issues":[...]} 等包装。
+        for _ in range(4):
+            if not isinstance(data, dict):
+                break
+            content = data.get("content")
+            if isinstance(content, (dict, list)):
+                data = content
+                continue
+            if isinstance(content, str) and content.strip().startswith(("[", "{")):
+                inner = safe_json_loads(content, None)
+                if isinstance(inner, (dict, list)):
+                    data = inner
+                    continue
+            picked = None
+            for key in ("questions", "issues", "review_questions"):
+                if isinstance(data.get(key), list):
+                    picked = data[key]
+                    break
+            if picked is None:
+                return []
+            data = picked
+        if not isinstance(data, list):
+            return []
+        questions = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            question = str(item.get("question") or item.get("issue") or "").strip()
+            if not question:
+                continue
+            perspective = str(item.get("perspective") or "").strip()[:20] or "旁观者"
+            questions.append({
+                "perspective": perspective,
+                "question": question[:200],
+                "target": str(item.get("target") or item.get("location") or "").strip()[:160],
+                "rationale": str(item.get("rationale") or "").strip()[:200],
+                "suggestion": str(
+                    item.get("suggestion") or item.get("recommendation")
+                    or item.get("fix") or "").strip()[:200],
+                "severity": str(item.get("severity") or item.get("priority") or "").strip()[:20],
+            })
+            if len(questions) >= 8:
+                break
+        return questions
+
+    def _storm_review(self) -> Optional[Dict]:
+        """[STORM审稿实验] 支持者/质疑者/旁观者三视角生成审稿问题。
+
+        默认关闭；开启时按章节分批送审并写 storm_review.json，不写 all_materials、
+        不触发搜索、不改章节正文，异常/解析失败降级留痕且不阻塞主流程。
+        """
+        if not self.cfg.get("enable_storm_review", False):
+            return None
+
+        artifact: Dict = {
+            "status": "error",
+            "perspectives": ["支持者", "质疑者", "旁观者"],
+            "questions": [],
+            "question_count": 0,
+            "batch_count": 0,
+            "covered_chapters": 0,
+            "errors": [],
+            "error": "",
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        chapters = [
+            str(ch) for ch in (getattr(self, "chapters_md", None) or [])
+            if str(ch or "").strip()
+        ]
+        if not chapters:
+            artifact["status"] = "empty_report"
+            logger.warning("[STORM审稿] 报告正文为空，跳过三视角审稿问题生成")
+        else:
+            # 按章节边界分批，单批最多 6000 字，避免 8000 字总截断漏掉后半本报告。
+            batches = []
+            current = []
+            current_len = 0
+            for idx, chapter in enumerate(chapters, 1):
+                text = smart_truncate(chapter, 6000)
+                if current and current_len + len(text) > 6000:
+                    batches.append((current[0][0], current[-1][0],
+                                    "\n\n".join(t for _, t in current)))
+                    current = []
+                    current_len = 0
+                current.append((idx, text))
+                current_len += len(text)
+            if current:
+                batches.append((current[0][0], current[-1][0],
+                                "\n\n".join(t for _, t in current)))
+            batches = batches[:12]
+            artifact["batch_count"] = len(batches)
+            artifact["covered_chapters"] = len(chapters)
+
+            topic = getattr(self, "refined_task", None) or getattr(self, "raw_task", "") or ""
+            batch_questions = []
+            exception_errors = []
+            batch_errors = []
+            for start, end, batch_text in batches:
+                prompt = f"""【任务】模拟支持者、质疑者、旁观者三视角审阅调研报告章节，生成审稿问题
+【调研主题】"{topic}"
+【章节范围】第{start}-{end}章
+【报告内容】{batch_text}
+
+【三视角要求】
+【支持者角度】：哪些结论证据充分、值得保留，哪些亮点可进一步强化？
+【质疑者角度】：哪些结论缺乏证据、存在逻辑跳跃、数据冲突或过度推断？
+【旁观者角度】：哪些关键角度、反例或利益相关方被忽略？
+
+【输出要求】
+1. 本批次生成2-3条审稿问题，全篇目标6-8条，覆盖三个视角
+2. 只输出纯JSON数组，不要解释文字
+3. 标准格式：
+[{{"perspective":"支持者/质疑者/旁观者","question":"具体审稿问题","target":"涉及的章节或原文位置","rationale":"为什么问这个问题","suggestion":"修正建议","severity":"high/medium/low"}}]"""
+                try:
+                    raw = self._agent_call(
+                        "factcheck", [{"role": "user", "content": prompt}],
+                        max_tokens=1500, json_mode=True,
+                    )
+                    parsed = self._parse_storm_review_questions(raw)
+                    if parsed:
+                        batch_questions.append(parsed)
+                    else:
+                        batch_errors.append(f"ch{start}-{end}:parse_error")
+                except Exception as e:
+                    msg = f"{type(e).__name__}: {e}"
+                    exception_errors.append(msg)
+                    batch_errors.append(f"ch{start}-{end}:{msg}")
+
+            # 按批次轮转取问题，保证各章节都有覆盖，最多保留 8 条。
+            questions = []
+            seen = set()
+            while len(questions) < 8 and any(batch_questions):
+                for parsed in batch_questions:
+                    if not parsed or len(questions) >= 8:
+                        continue
+                    item = parsed.pop(0)
+                    key = str(item.get("question") or "")
+                    if key and key not in seen:
+                        seen.add(key)
+                        questions.append(item)
+
+            artifact["errors"] = batch_errors
+            if questions:
+                artifact["status"] = "ok"
+                artifact["questions"] = questions
+                artifact["question_count"] = len(questions)
+                logger.info(
+                    f"[STORM审稿] 生成 {len(questions)} 条三视角审稿问题"
+                    f"（{len(batches)} 批，覆盖 {len(chapters)} 章）")
+            elif exception_errors:
+                artifact["status"] = "error"
+                artifact["error"] = "; ".join(exception_errors)[:300]
+                logger.warning(f"[STORM审稿] 生成失败，已降级留痕: {artifact['error']}")
+            else:
+                artifact["status"] = "parse_error"
+                artifact["error"] = "LLM 输出无法解析为审稿问题 JSON"
+                logger.warning("[STORM审稿] LLM 输出无法解析为审稿问题 JSON，已降级留痕")
+
+        self._last_storm_review = artifact
+        state_store = getattr(self, "_state_store", None)
+        if state_store:
+            try:
+                state_store.save_artifact("storm_review", artifact)
+            except Exception as save_err:
+                logger.warning(f"[STORM审稿] storm_review 落盘失败(不影响主流程): {save_err}")
+        return artifact
+
     def _step_quality_check(self):
         """步骤14: 质量检查 —— 报告后自检 + 数据防坑 + 来源多样性 + 质量自动评分"""
         # 报告后自检
@@ -12152,6 +12345,9 @@ class FusionResearchBot:
                         logger.warning(f"[质量门禁] quality_gate 落盘失败(不影响主流程): {save_err}")
             except Exception as e:
                 logger.warning(f"[质量门禁] 执行失败: {e}")
+
+        # [STORM审稿实验] 默认关闭；开启时仅生成三视角审稿问题 artifact
+        self._storm_review()
 
         # [Phase4] 质量阶段收尾刷新用量台账（仅开关开启时落盘）
         self._save_usage_ledger()

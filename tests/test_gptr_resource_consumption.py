@@ -979,3 +979,43 @@ def test_ultra_adopt_merges_resource_reports_and_writes_files(tmp_path):
     payload = json.loads(sources_file.read_text(encoding="utf-8"))
     assert len(payload["sources"]) == 3
     assert bot._gptr_resource_checked is True
+
+
+def test_gptr_search_failure_blocks_stale_resource_lazy_load(tmp_path):
+    """GPTR 搜索失败提前返回时关闭懒加载，避免读取同 output_dir 旧任务资源报告。"""
+    debug_dir = tmp_path / "后台调试"
+    debug_dir.mkdir(parents=True)
+    (debug_dir / "gptr_resource_report.md").write_text(
+        "【宏观层·信源评估】固态电池旧任务残留\n"
+        "### 4.1 旧信源\n"
+        "**来源**：[https://old.example/x](https://old.example/x)\n"
+        "**推荐等级**：★★★★★\n",
+        encoding="utf-8",
+    )
+
+    async def _empty_deep_research(*args, **kwargs):
+        return ""
+
+    async def _no_ultra():
+        return None
+
+    bot = _bare_bot(
+        cfg={"output_dir": str(tmp_path), "gptr_resource_report_enabled": True},
+        raw_task="无糖茶", refined_task="无糖茶", plan_text="",
+        state=SimpleNamespace(search_failure=False, search_budget=1, search_spent=0),
+        all_materials=[], memory=None,
+        _gptr_resource_report="", _gptr_resource_payload={},
+        _gptr_resource_sources=[], _gptr_resource_weighted_count=0,
+        _gptr_resource_checked=False,
+    )
+    bot.searcher = SimpleNamespace(
+        search_failure=True, last_meta={}, deep_research=_empty_deep_research)
+    bot._maybe_run_ultra_depth = _no_ultra
+    bot._record_gptr_session = lambda *a, **k: None
+
+    asyncio.run(bot.depth_search())
+
+    assert bot._gptr_resource_checked is True
+    bot._ensure_gptr_resource_sources()
+    assert bot._gptr_resource_report == ""
+    assert bot._gptr_resource_sources == []

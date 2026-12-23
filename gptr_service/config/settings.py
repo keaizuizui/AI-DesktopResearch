@@ -104,6 +104,7 @@ class OllamaConfig:
     host: str = "http://localhost:11434"
     model: str = "EntropyYue/jina-embeddings-v2-base-zh"
     enabled: bool = True  # 关闭后压缩改用词面筛选，不再调用 embedding
+    embed_max_chunks: int = 20  # 每个子查询参与 embedding 精排的候选块上限
 
 
 @dataclass
@@ -134,7 +135,7 @@ _MANAGED_ENV_KEYS = {
     "MAX_CONCURRENT_TASKS", "GPTR_MAX_PENDING_TASKS", "GPTR_MAX_BATCH_TASKS",
     "GPTR_QUEUE_TIMEOUT", "GPTR_LLM_ALLOWED_BASE_URLS", "GPTR_LLM_ALLOW_LOOPBACK",
     "OLLAMA_BASE_URL", "OLLAMA_HOST", "OLLAMA_MODEL", "OLLAMA_ENABLED",
-    "GPTR_DISABLE_EMBEDDING", "EMBEDDING", "LANGUAGE", "REPORT_TYPE",
+    "GPTR_DISABLE_EMBEDDING", "EMBED_MAX_CHUNKS", "EMBEDDING", "LANGUAGE", "REPORT_TYPE",
     "REPORT_TONE", "DOC_PATH",
 }
 
@@ -330,6 +331,8 @@ class ConfigManager:
             host = "http://" + host
         self.ollama.host = host
         self.ollama.model = os.getenv("OLLAMA_MODEL", self.ollama.model)
+        self.ollama.embed_max_chunks = max(1, int(os.getenv(
+            "EMBED_MAX_CHUNKS", self.ollama.embed_max_chunks)))
         enabled = os.getenv("OLLAMA_ENABLED")
         if enabled is not None:
             self.ollama.enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
@@ -356,6 +359,7 @@ class ConfigManager:
             # GPTR 需要一个 embedding provider 才能初始化 Memory；
             # 关闭本地 embedding 时仅停用压缩调用，不影响对象创建。
             "EMBEDDING": f"ollama:{self.ollama.model}",
+            "EMBED_MAX_CHUNKS": str(self.ollama.embed_max_chunks),
             "GPTR_DISABLE_EMBEDDING": "0" if self.ollama.enabled else "1",
             "MAX_SEARCH_RESULTS_PER_QUERY": str(self.search.max_results_per_query),
             "MAX_SCRAPER_WORKERS": str(self.search.max_scraper_workers),

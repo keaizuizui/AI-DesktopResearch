@@ -271,7 +271,7 @@ def _adapter(**overrides):
 
 def test_default_config_skeleton_enabled():
     assert desktop_config.DEFAULT_CONFIG["gptr_skeleton_enabled"] is True
-    assert desktop_config.DEFAULT_CONFIG["gptr_skeleton_timeout"] == 1200
+    assert desktop_config.DEFAULT_CONFIG["gptr_skeleton_timeout"] == 1800
 
 
 def test_gptr_task_timeout_boosted_when_skeleton_enabled():

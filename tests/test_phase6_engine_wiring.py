@@ -237,6 +237,64 @@ def test_adopt_ultra_result_tail_on_appends_materials_and_audit(tmp_path):
     assert bot.state.search_failure is False
 
 
+def test_adopt_ultra_result_ultra_tail_enabled_appends_without_global_flag(tmp_path):
+    bot = _make_bot(tmp_path, {
+        "output_dir": str(tmp_path),
+        "ultra_depth_mode": "on",
+        "gptr_tail_governance_enabled": False,
+    })
+    bot.refined_task = "无糖茶渠道研究"
+    bot.topic_keywords = ["无糖茶"]
+    gptr_port = SimpleNamespace(
+        collected_reports=["GPTR report"],
+        collected_briefs=[],
+        collected_tail_materials=[{
+            "material_id": "gptr_ultra",
+            "title": "无糖茶渠道数据",
+            "url": "https://a.example/ultra",
+            "content": "无糖茶渠道动销数据",
+        }],
+    )
+    _adopt(tmp_path, bot, gptr_port)
+    assert [m.material_id for m in bot.all_materials] == ["gptr_ultra"]
+
+
+def test_adopt_ultra_result_ultra_tail_can_be_disabled(tmp_path):
+    bot = _make_bot(tmp_path, {
+        "output_dir": str(tmp_path),
+        "ultra_depth_mode": "on",
+        "ultra_gptr_tail_enabled": False,
+        "gptr_tail_governance_enabled": False,
+    })
+    gptr_port = SimpleNamespace(
+        collected_reports=["GPTR report"],
+        collected_briefs=[],
+        collected_tail_materials=[{
+            "material_id": "gptr_ultra",
+            "title": "无糖茶渠道数据",
+            "url": "https://a.example/ultra",
+            "content": "无糖茶渠道动销数据",
+        }],
+    )
+    _adopt(tmp_path, bot, gptr_port)
+    assert bot.all_materials == []
+
+
+def test_gptr_port_ultra_tail_enabled_collects_when_global_off(tmp_path):
+    cfg = {
+        "ultra_depth_mode": "on",
+        "gptr_tail_governance_enabled": False,
+    }
+    searcher = FakeSearcher(_tail_meta())
+    port = desktop_engine._EngineGptrPort(
+        searcher, llm=None, cfg=cfg, task_text="无糖茶渠道研究",
+        artifact_dir=str(tmp_path),
+    )
+    layer_run = _layer_run()
+    asyncio.run(port.submit(layer_run, {"task_id": "t1"}))
+    assert port.collected_tail_materials
+
+
 def test_adopt_ultra_result_tail_off_keeps_legacy_behavior(tmp_path):
     bot = _make_bot(tmp_path, {
         "output_dir": str(tmp_path),

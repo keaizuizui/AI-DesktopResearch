@@ -466,6 +466,8 @@ DEFAULT_CONFIG = {
     "enable_self_check_writing": True,
     "search_density_top_k": 10,
     "enable_storm_debate": False,
+    # [STORM审稿实验] 三视角审稿问题生成：默认关闭，仅写 storm_review.json，不改主搜索/正文
+    "enable_storm_review": False,
     "aggressive_filter_top_k": 3,
     
     # ===== 配置 =====
@@ -508,21 +510,24 @@ DEFAULT_CONFIG = {
     # [Phase6] GPTR 投喂翻译层与尾巴治理：默认关闭，关闭时行为与旧版一致。
     "gptr_brief_translation_enabled": False,
     "gptr_tail_governance_enabled": False,
+    # [超深度GPTR入池] 超深度路径将三层 GPTR 报告的 tail 信源解析为素材入池（默认开启）；
+    # 常规路径仍由 gptr_tail_governance_enabled 控制，不受此开关影响。
+    "ultra_gptr_tail_enabled": True,
     "gptr_brief_max_chars": 1500,
     # GPTR 报告/研究参数（默认值与 GPTR 内置默认一致；任务 config 传给服务端按实例覆盖）
     "gptr_report_format": "markdown",
     "gptr_report_source": "web",
-    "gptr_max_iterations": 3,
+    "gptr_max_iterations": 2,
     "gptr_max_subtopics": 3,
-    "gptr_deep_research_breadth": 3,
-    "gptr_deep_research_depth": 2,
+    "gptr_deep_research_breadth": 2,
+    "gptr_deep_research_depth": 1,
     "gptr_deep_research_concurrency": 4,
     "gptr_temperature": 0.4,
     "gptr_reasoning_effort": "medium",
     "gptr_write_report_enabled": False,
     "gptr_total_words": 3000,
     "gptr_skeleton_enabled": True,
-    "gptr_skeleton_timeout": 1200,
+    "gptr_skeleton_timeout": 1800,
     # [GPTR信源评估] 同会话额外生成 resource_report 并注入大纲/章节/素材加权
     "gptr_resource_report_enabled": True,
     "gptr_resource_report_words": 1200,

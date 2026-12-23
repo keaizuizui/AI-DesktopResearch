@@ -47,10 +47,10 @@ def test_default_config_gptr_report_and_research_params():
     assert desktop_config.DEFAULT_CONFIG["report_tone"] == "Objective"
     assert desktop_config.DEFAULT_CONFIG["gptr_report_format"] == "markdown"
     assert desktop_config.DEFAULT_CONFIG["gptr_report_source"] == "web"
-    assert desktop_config.DEFAULT_CONFIG["gptr_max_iterations"] == 3
+    assert desktop_config.DEFAULT_CONFIG["gptr_max_iterations"] == 2
     assert desktop_config.DEFAULT_CONFIG["gptr_max_subtopics"] == 3
-    assert desktop_config.DEFAULT_CONFIG["gptr_deep_research_breadth"] == 3
-    assert desktop_config.DEFAULT_CONFIG["gptr_deep_research_depth"] == 2
+    assert desktop_config.DEFAULT_CONFIG["gptr_deep_research_breadth"] == 2
+    assert desktop_config.DEFAULT_CONFIG["gptr_deep_research_depth"] == 1
     assert desktop_config.DEFAULT_CONFIG["gptr_deep_research_concurrency"] == 4
     assert desktop_config.DEFAULT_CONFIG["gptr_temperature"] == 0.4
     assert desktop_config.DEFAULT_CONFIG["gptr_reasoning_effort"] == "medium"

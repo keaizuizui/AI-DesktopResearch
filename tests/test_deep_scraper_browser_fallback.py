@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""DeepScraper 浏览器补抓与候选排序离线测试。"""
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RESEARCH_DIR = ROOT / "调研工具"
+for path in (str(ROOT), str(RESEARCH_DIR)):
+    if path not in sys.path:
+        sys.path.insert(0, path)
+
+from config import SearchResult  # noqa: E402
+from deep_scraper import DeepScraper  # noqa: E402
+
+
+class _NoneAdapter:
+    name = "none"
+
+    def scrape(self, url):
+        return None
+
+
+def _allow_network(monkeypatch):
+    monkeypatch.setattr(
+        "shared.agent_security.check_fetch_url",
+        lambda url, **kwargs: (True, ""),
+    )
+    monkeypatch.setattr("shared.robots_checker.can_fetch", lambda url: True)
+
+
+def test_deep_scraper_uses_browser_fallback_after_primary_failure(monkeypatch):
+    _allow_network(monkeypatch)
+    calls = []
+
+    def browser_fallback(url):
+        calls.append(url)
+        return "浏览器补抓正文" * 80
+
+    scraper = DeepScraper(
+        {"enable_search_fallback": False},
+        browser_fallback=browser_fallback,
+    )
+    scraper._primary = _NoneAdapter()
+    scraper._fallback = None
+
+    text = scraper.scrape_url("https://example.com/article")
+
+    assert text == "浏览器补抓正文" * 80
+    assert calls == ["https://example.com/article"]
+
+
+def test_deep_scraper_does_not_call_browser_fallback_when_robots_blocked(monkeypatch):
+    monkeypatch.setattr(
+        "shared.agent_security.check_fetch_url",
+        lambda url, **kwargs: (True, ""),
+    )
+    monkeypatch.setattr("shared.robots_checker.can_fetch", lambda url: False)
+    calls = []
+    scraper = DeepScraper(
+        {"enable_search_fallback": False},
+        browser_fallback=lambda url: calls.append(url) or "正文" * 200,
+    )
+    scraper._primary = _NoneAdapter()
+    scraper._fallback = None
+
+    assert scraper.scrape_url("https://example.com/blocked") is None
+    assert calls == []
+
+
+def test_deep_scraper_browser_fallback_exception_does_not_raise(monkeypatch):
+    _allow_network(monkeypatch)
+
+    def browser_fallback(url):
+        raise RuntimeError("browser down")
+
+    scraper = DeepScraper(
+        {"enable_search_fallback": False},
+        browser_fallback=browser_fallback,
+    )
+    scraper._primary = _NoneAdapter()
+    scraper._fallback = None
+
+    assert scraper.scrape_url("https://example.com/error") is None
+
+
+def test_deep_scraper_candidate_sort_prefers_longer_content_on_tie():
+    scraper = DeepScraper({"enable_search_fallback": False})
+    items = [
+        SearchResult(title="短", url="https://example.com/short", content="短", llm_score=5.0),
+        SearchResult(title="长", url="https://example.com/long", content="长正文" * 100, llm_score=5.0),
+    ]
+    captured = []
+
+    def fake_scrape(url):
+        captured.append(url)
+        return None
+
+    scraper.scrape_url = fake_scrape
+    scraper.scrape_batch(items, top_n=1)
+
+    assert captured == ["https://example.com/long"]
