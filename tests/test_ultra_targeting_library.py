@@ -35,6 +35,37 @@ def test_engine_local_batch_port_applies_batch_filter():
     assert calls[0][1] == 2
 
 
+def test_targeted_batches_uses_gptr_report_text_and_port_provider():
+    bot = object.__new__(desktop_engine.FusionResearchBot)
+    bot.cfg = {"batch_search_targeted": True}
+    bot.all_materials = []
+    batches = [
+        {"queries": ["无糖茶 市场规模 2025", "固态电池 产能 2025"]},
+        {"queries": ["无糖茶 竞争格局"]},
+    ]
+    targeted = bot._targeted_batches(
+        batches, gptr_text="无糖茶 市场规模 竞争格局 研究")
+    assert targeted and targeted[0]["queries"] == ["固态电池 产能 2025"]
+    assert len(targeted) == 1
+
+    calls = []
+
+    class FakeSearcher:
+        def execute_search_batches(self, batches, max_iterations=1):
+            calls.append(batches)
+            return []
+
+    port = desktop_engine._EngineLocalBatchPort(
+        FakeSearcher(),
+        enable_batch_search=True,
+        batch_filter=bot._targeted_batches,
+        gptr_text_provider=lambda: "无糖茶 市场规模 竞争格局 研究",
+    )
+    import asyncio
+    asyncio.run(port.run(batches, 1, {}))
+    assert calls and calls[0][0]["queries"] == ["固态电池 产能 2025"]
+
+
 def test_deep_scrape_and_store_writes_original_library(tmp_path, monkeypatch):
     bot = object.__new__(desktop_engine.FusionResearchBot)
     bot.cfg = {

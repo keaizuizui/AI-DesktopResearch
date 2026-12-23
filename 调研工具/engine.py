@@ -1672,11 +1672,12 @@ class _EngineLocalBatchPort:  # [Phase3 Step10]
     """本地批次端口：委托旧的同步 ``SearchManager.execute_search_batches``。"""
 
     def __init__(self, searcher, budget_guard=None, enable_batch_search=True,
-                 batch_filter=None):  # [Phase4] budget_guard 可选（默认 None 零变化）
+                 batch_filter=None, gptr_text_provider=None):  # [Phase4] budget_guard 可选（默认 None 零变化）
         self._searcher = searcher
         self._budget_guard = budget_guard
         self._enable_batch_search = bool(enable_batch_search)
         self._batch_filter = batch_filter
+        self._gptr_text_provider = gptr_text_provider
         self.collected_materials = []
 
     async def run(self, batches, rounds, ctx):
@@ -1703,7 +1704,17 @@ class _EngineLocalBatchPort:  # [Phase3 Step10]
         # [批次定向化] ultra 本地批次同样跳过已被 GPTR 覆盖的查询。
         if callable(self._batch_filter):
             try:
-                filtered = self._batch_filter(traced_batches)
+                gptr_text = ""
+                if callable(self._gptr_text_provider):
+                    try:
+                        gptr_text = str(self._gptr_text_provider() or "")
+                    except Exception:
+                        gptr_text = ""
+                if gptr_text:
+                    filtered = self._batch_filter(
+                        traced_batches, gptr_text=gptr_text)
+                else:
+                    filtered = self._batch_filter(traced_batches)
                 if filtered:
                     traced_batches = list(filtered)
             except Exception as exc:
@@ -2791,20 +2802,22 @@ class FusionResearchBot:
             plan = getattr(self, "decomposition_plan", None)
         return build_identity_batch_view(batches, plan=plan)
 
-    def _targeted_batches(self, batches):
-        """[批次定向化] 只保留 GPTR 未覆盖的批次查询；无 GPTR 素材/开关关闭时原样返回。"""
+    def _targeted_batches(self, batches, gptr_text: str = ""):
+        """[批次定向化] 只保留 GPTR 未覆盖的批次查询；无 GPTR 素材/报告文本或开关关闭时原样返回。"""
         if not batches or not self.cfg.get("batch_search_targeted", True):
             return batches
-        gptr_mats = [
-            m for m in (getattr(self, "all_materials", None) or [])
-            if str(getattr(m, "source", "") or "").lower() == "gptr"
-        ]
-        if not gptr_mats:
-            return batches
-        gptr_text = " ".join(
-            f"{getattr(m, 'title', '')} {str(getattr(m, 'content', '') or '')[:1000]}"
-            for m in gptr_mats
-        ).lower()
+        gptr_text = str(gptr_text or "").strip().lower()
+        if not gptr_text:
+            gptr_mats = [
+                m for m in (getattr(self, "all_materials", None) or [])
+                if str(getattr(m, "source", "") or "").lower() == "gptr"
+            ]
+            if not gptr_mats:
+                return batches
+            gptr_text = " ".join(
+                f"{getattr(m, 'title', '')} {str(getattr(m, 'content', '') or '')[:1000]}"
+                for m in gptr_mats
+            ).lower()
 
         def _terms(query):
             text = str(query or "")
@@ -3132,7 +3145,10 @@ class FusionResearchBot:
             local_port = override.get("local_port") or _EngineLocalBatchPort(
                 self.searcher, budget_guard=self._hold_supplement_reserve,
                 enable_batch_search=bool(self.cfg.get("enable_batch_search", True)),
-                batch_filter=getattr(self, "_targeted_batches", None))
+                batch_filter=getattr(self, "_targeted_batches", None),
+                gptr_text_provider=lambda: "\n".join(
+                    str(r) for r in (getattr(gptr_port, "collected_reports", None) or [])
+                    if str(r or "").strip()))
             sink = override.get("sink") or _EngineTraceSink(
                 getattr(self, "_search_tracer", None)
             )
@@ -3851,12 +3867,14 @@ class FusionResearchBot:
                     # 将抓取到的全文更新到对应素材
                     scraped_map = {s.get("url", ""): s.get("full_content", "") for s in scraped if s.get("full_content")}
                     updated_count = 0
+                    trusted_urls = set()
                     for m in self.all_materials:
                         if m.url in scraped_map:
                             scraped_text = scraped_map[m.url][:8000]
                             if _scraped_content_is_trusted(m, scraped_text):
                                 m.content = scraped_text
                                 updated_count += 1
+                                trusted_urls.add(m.url)
                             else:
                                 logger.info(
                                     f"[主题守卫] 深挖正文与标题/摘要不匹配，保留原素材: {(m.title or '')[:40]}"
@@ -3864,7 +3882,7 @@ class FusionResearchBot:
                                 if not str(getattr(m, "content", "") or "").strip():
                                     m.content = str(getattr(m, "snippet", "") or "")
                     logger.info(f"[DeepScraper] 成功抓取 {updated_count} 个URL的全文")
-                    self._save_original_library(scraped)
+                    self._save_original_library(scraped, allowed_urls=trusted_urls)
             except Exception as e:
                 logger.warning(f"[DeepScraper] 深挖失败（非致命）: {e}")
 
@@ -3930,11 +3948,15 @@ class FusionResearchBot:
         except Exception:
             logger.debug("[记忆库] 素材删除后的同步失败", exc_info=True)
 
-    def _save_original_library(self, scraped) -> int:
-        """[原文库] 深爬全文写入本地原文库（默认 3 天 TTL、任务内隔离；Meili 可选）。"""
+    def _save_original_library(self, scraped, allowed_urls=None) -> int:
+        """[原文库] 深爬全文写入本地原文库（默认 3 天 TTL、任务内隔离；Meili 可选）。
+
+        allowed_urls 非 None 时只保存通过主题守卫的 URL，避免偏题原文入库。
+        """
         try:
             if not self.cfg.get("original_library_enabled", True) or not scraped:
                 return 0
+            allowed = set(allowed_urls) if allowed_urls is not None else None
             from shared.search.original_library import OriginalLibrary
             lib = OriginalLibrary(
                 os.path.join(
@@ -3958,6 +3980,8 @@ class FusionResearchBot:
                     url = str(getattr(item, "url", "") or "")
                     full = str(getattr(item, "full_content", "") or "")
                     title = str(getattr(item, "title", "") or "")
+                if allowed is not None and url not in allowed:
+                    continue
                 if url and full and lib.save_document(url, title, full):
                     saved += 1
             if saved:
@@ -4017,16 +4041,18 @@ class FusionResearchBot:
                 for s in scraped if s.get("full_content")
             }
             updated_count = 0
+            trusted_urls = set()
             for m in materials:
                 if getattr(m, "url", "") in scraped_map:
                     scraped_text = scraped_map[m.url][:8000]
                     if _scraped_content_is_trusted(m, scraped_text):
                         m.content = scraped_text
                         updated_count += 1
+                        trusted_urls.add(m.url)
                     elif not str(getattr(m, "content", "") or "").strip():
                         m.content = str(getattr(m, "snippet", "") or "")
             logger.info(f"[DeepScraper] 成功抓取 {updated_count} 个URL的全文")
-            self._save_original_library(scraped)
+            self._save_original_library(scraped, allowed_urls=trusted_urls)
             return updated_count
         except Exception as e:
             logger.warning(f"[DeepScraper] 深挖失败（非致命）: {e}")
