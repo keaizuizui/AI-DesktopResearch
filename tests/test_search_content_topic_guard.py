@@ -368,6 +368,22 @@ def test_content_matches_topic_rejects_latin_text_with_only_incidental_numbers()
     assert search_module.content_matches_topic(TEA_TITLE, TEA_SNIPPET, incidental) is False
 
 
+def test_content_matches_topic_rejects_english_paper_with_timestamp_number_coincidence():
+    title = "华泰 无糖茶：需求韧性，赛道扩容，格局强化"
+    snippet = (
+        "# 华泰 | 无糖茶：需求韧性，赛道扩容，格局强化\n"
+        "2026-08-03 07:46:13 来源: 新浪财经 北京 举报"
+    )
+    unrelated = (
+        "# Migraine beyond attacks: Insights on the interictal phase\n"
+        "Cephalalgia 2026, Vol. 46(11) 1–13\n"
+        "© International Headache Society 2026\n"
+        "Article reuse guidelines: DOI: 10.1177/03331024261502429"
+    )
+    # 页面时间戳 07:46:13 中的 46/13 不能作为跨语言主题匹配证据
+    assert search_module.content_matches_topic(title, snippet, unrelated) is False
+
+
 def test_engine_scraped_content_guard_blocks_mismatch_and_allows_match():
     import engine as engine_module
 

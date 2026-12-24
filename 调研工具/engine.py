@@ -3827,11 +3827,13 @@ class FusionResearchBot:
                     accepts_browser_fallback = (
                         "browser_fallback" in params or accepts_kwargs)
                     accepts_rerank = "rerank_terms" in params or accepts_kwargs
+                    accepts_url_precheck = "url_precheck" in params or accepts_kwargs
                 except (TypeError, ValueError):
                     accepts_reserve = True
                     accepts_trace_sink = True
                     accepts_browser_fallback = True
                     accepts_rerank = True
+                    accepts_url_precheck = True
                 # [Phase3 F5 修复] 深爬外部搜索桥接主 tracer（字段过滤适配器；
                 # tracer 缺失时保持 None，默认行为零变化）。
                 deep_scrape_tracer = getattr(self, "_search_tracer", None)
@@ -3854,6 +3856,9 @@ class FusionResearchBot:
                 rerank_terms = self._deep_scrape_rerank_terms()
                 if accepts_rerank and rerank_terms:
                     call_kwargs["rerank_terms"] = rerank_terms
+                if (accepts_url_precheck
+                        and self.cfg.get("deep_scrape_precheck_robots", True)):
+                    call_kwargs["url_precheck"] = self._deep_scrape_url_precheck
                 # 深爬属于主搜索增强抓取，不占用补搜预算。
                 exempt = getattr(self.searcher, "supplement_budget_exempt", None)
                 scrape_ctx = exempt() if callable(exempt) else nullcontext()
@@ -4036,6 +4041,18 @@ class FusionResearchBot:
             logger.debug(f"[原文库检索] 检索失败(非致命): {e}")
             return []
 
+    def _deep_scrape_url_precheck(self, url: str) -> bool:
+        """[深爬选前预检] 复用公共安全+robots 检查，拒绝内网/黑名单/robots 禁止页。"""
+        try:
+            from shared.robots_checker import can_fetch
+            return bool(can_fetch(
+                url,
+                blocked_domains=self.cfg.get("user_domain_blacklist", []) or [],
+                url_resolver=getattr(self.searcher, "url_resolver", None),
+            ))
+        except Exception:
+            return False
+
     def _deep_scrape_rerank_terms(self):
         """storm_rerank 策略的证据词：取最近一次 STORM 审稿问题。"""
         if str(self.cfg.get("deep_scrape_selection_strategy", "") or "").lower() != "storm_rerank":
@@ -4074,6 +4091,8 @@ class FusionResearchBot:
             rerank_terms = self._deep_scrape_rerank_terms()
             if rerank_terms:
                 call_kwargs["rerank_terms"] = rerank_terms
+            if self.cfg.get("deep_scrape_precheck_robots", True):
+                call_kwargs["url_precheck"] = self._deep_scrape_url_precheck
             exempt = getattr(self.searcher, "supplement_budget_exempt", None)
             scrape_ctx = exempt() if callable(exempt) else nullcontext()
             with scrape_ctx:
@@ -6536,6 +6555,20 @@ class FusionResearchBot:
                 if same_tokens and all(
                         self._citation_token_in_ref(tok, same_tokens) for tok in tokens):
                     return same_ref
+            # 先按精确数值 token 找唯一素材；精确命中唯一时优先采用，避免
+            # 宽容差（如 0.5% 与 0%/1%）把唯一来源误判成多候选而漏补引。
+            exact_matched = []
+            for display, mat_tokens in candidates:
+                if all(
+                    any(self._citation_token_key(tok) == self._citation_token_key(mtok)
+                        for mtok in mat_tokens)
+                    for tok in tokens
+                ):
+                    exact_matched.append(display)
+                    if len(exact_matched) > 1:
+                        break
+            if len(exact_matched) == 1:
+                return exact_matched[0]
             matched = []
             for display, mat_tokens in candidates:
                 if all(self._citation_token_in_ref(tok, mat_tokens) for tok in tokens):
@@ -6611,6 +6644,210 @@ class FusionResearchBot:
                         clauses[ci] = _append_citation(part, idx)
                         changed = True
                 sentences[si] = "".join(clauses)
+            out_lines.append("".join(sentences) + newline)
+        return "".join(out_lines) if changed else text
+
+    def _rebind_chapter_citations(self, text: str, tm: list) -> str:
+        """把数值与所引素材明显不符的引用改绑到唯一可核验的本章素材。
+
+        仅当所引编号素材无法核验分句全部数值、且本章候选素材中存在唯一精确
+        覆盖全部数值的素材时才改绑；归因词可进一步消歧。推算值/虚构数值、
+        多候选冲突或无法消歧时保持原样，交由质量门禁继续暴露。
+        """
+        if not text or not tm:
+            return text
+        try:
+            from shared.claim_ledger import (
+                _CITATION_RE, _extract_number_tokens, _unit_signature,
+            )
+        except Exception:
+            return text
+        all_materials = list(getattr(self, "all_materials", None) or [])
+        limit = int(getattr(self, "_chapter_ref_material_limit", 0) or 0)
+        candidates = []
+        for item in tm or []:
+            meta = item.get("meta", {}) if isinstance(item, dict) else {}
+            material_id = str(meta.get("material_id", "") or "")
+            if not material_id:
+                continue
+            display = 0
+            for pos, material in enumerate(all_materials, 1):
+                if str(getattr(material, "material_id", "") or "") == material_id:
+                    display = pos
+                    break
+            if not display or (limit and display > limit):
+                continue
+            content = " ".join(
+                str(meta.get(k, "") or "") for k in ("title", "content", "fact_card"))
+            tokens = _extract_number_tokens(content)
+            if not tokens:
+                continue
+            candidates.append((
+                display,
+                {self._citation_token_key(tok) for tok in tokens},
+                content,
+            ))
+        if not candidates:
+            return text
+        ref_tokens = self._chapter_ref_tokens(limit)
+        stop_cues = {
+            "测算", "估算", "预测", "预计", "统计", "报告", "数据", "研究",
+            "分析", "显示", "披露", "监测", "指出", "认为", "表明",
+        }
+
+        def _tokens_of(segment):
+            match_text = re.sub(r"(?:19|20)\d{2}\s*年?", " ", segment)
+            return [
+                tok for tok in _extract_number_tokens(match_text)
+                if _unit_signature(tok[1])[0] != "unknown"
+            ]
+
+        def _cited_ok(indices, tokens):
+            for idx in indices:
+                mat_tokens = ref_tokens.get(int(idx)) or []
+                if mat_tokens and all(
+                        self._citation_token_in_ref(tok, mat_tokens) for tok in tokens):
+                    return True
+            return False
+
+        def _attribution_cues(segment):
+            cues = set(re.findall(r"《([^》]{2,40})》", segment))
+            for cue in re.findall(
+                    r"据\s*([\u4e00-\u9fffA-Za-z]{2,10}?)"
+                    r"(?=监测|数据|显示|披露|统计|报告|预计|测算|研究|指出|"
+                    r"认为|分析|表明|，|,|《|$)", segment):
+                if cue not in stop_cues:
+                    cues.add(cue)
+            return {cue for cue in cues if cue}
+
+        def _number_phrases(segment):
+            phrases = set()
+            for match in re.finditer(
+                    r"(?:超过|超|不足|约|近|达到|达|突破|低于|高于|接近|逾)?"
+                    r"\d+(?:\.\d+)?\s*(?:%|个百分点|亿元|万元|元|亿|万|家|名|个|瓶|箱|天)",
+                    segment):
+                phrase = re.sub(r"\s+", "", match.group(0))
+                if phrase:
+                    phrases.add(phrase)
+            return phrases
+
+        def _pick_candidate(segment, tokens):
+            keys = [self._citation_token_key(tok) for tok in tokens]
+            matched = [
+                cand for cand in candidates
+                if all(key in cand[1] for key in keys)
+            ]
+            if not matched:
+                return None
+            phrases = _number_phrases(segment)
+            if phrases:
+                by_phrase = [
+                    cand for cand in matched
+                    if all(phrase in re.sub(r"\s+", "", cand[2]) for phrase in phrases)
+                ]
+                if not by_phrase:
+                    return None
+                matched = by_phrase
+            cues = _attribution_cues(segment)
+            if len(matched) > 1 and cues:
+                by_cue = [cand for cand in matched if any(cue in cand[2] for cue in cues)]
+                if by_cue:
+                    matched = by_cue
+            if len(matched) == 1:
+                if cues and not any(cue in matched[0][2] for cue in cues):
+                    return None
+                return matched[0][0]
+            return None
+
+        def _replace_refs(segment, old_indices, new_idx):
+            def repl(match):
+                if match.group(1) in old_indices:
+                    return f"[{new_idx}]"
+                return match.group(0)
+            return _CITATION_RE.sub(repl, segment)
+
+        def _repair_segment(segment):
+            matches = [
+                m for m in _CITATION_RE.finditer(segment)
+                if m.group(1).isdigit()
+            ]
+            if not matches:
+                return segment
+            indices = sorted({m.group(1) for m in matches})
+            if len(indices) != 1:
+                return segment
+            tokens = _tokens_of(segment)
+            if not tokens or _cited_ok(indices, tokens):
+                return segment
+            new_idx = _pick_candidate(segment, tokens)
+            if not new_idx or str(new_idx) in indices:
+                return segment
+            return _replace_refs(segment, set(indices), new_idx)
+
+        out_lines = []
+        changed = False
+        for raw_line in text.splitlines(keepends=True):
+            newline = ""
+            line = raw_line
+            if line.endswith("\r\n"):
+                newline, line = "\r\n", line[:-2]
+            elif line.endswith("\n") or line.endswith("\r"):
+                newline, line = line[-1], line[:-1]
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith(">") \
+                    or "http://" in line or "https://" in line:
+                out_lines.append(raw_line)
+                continue
+            if stripped.startswith("|"):
+                if re.fullmatch(r"[\s|:-]+", stripped):
+                    out_lines.append(raw_line)
+                    continue
+                row_indices = sorted({
+                    m.group(1) for m in _CITATION_RE.finditer(line)
+                    if m.group(1).isdigit()
+                })
+                if len(row_indices) == 1:
+                    new_line = _repair_segment(line)
+                else:
+                    cells = line.split("|")
+                    for i, cell in enumerate(cells):
+                        if not cell.strip() or not _CITATION_RE.search(cell):
+                            continue
+                        cells[i] = _repair_segment(cell)
+                    new_line = "|".join(cells)
+                if new_line != line:
+                    changed = True
+                out_lines.append(new_line + newline)
+                continue
+            sentences = re.split(r"((?:[。！？!?；;]))", line)
+            for si, sentence in enumerate(sentences):
+                if not sentence or re.fullmatch(r"[。！？!?；;]", sentence):
+                    continue
+                sentence_indices = sorted({
+                    m.group(1) for m in _CITATION_RE.finditer(sentence)
+                    if m.group(1).isdigit()
+                })
+                if len(sentence_indices) == 1:
+                    new_sentence = _repair_segment(sentence)
+                    if new_sentence != sentence:
+                        changed = True
+                        sentences[si] = new_sentence
+                elif len(sentence_indices) > 1:
+                    clauses = self._split_citation_clauses(sentence)
+                    for ci, part in enumerate(clauses):
+                        if not part or re.fullmatch(r"(?:[，,、]|-\s+)", part):
+                            continue
+                        part_indices = sorted({
+                            m.group(1) for m in _CITATION_RE.finditer(part)
+                            if m.group(1).isdigit()
+                        })
+                        if len(part_indices) != 1:
+                            continue
+                        new_part = _repair_segment(part)
+                        if new_part != part:
+                            changed = True
+                            clauses[ci] = new_part
+                    sentences[si] = "".join(clauses)
             out_lines.append("".join(sentences) + newline)
         return "".join(out_lines) if changed else text
 
@@ -6873,7 +7110,7 @@ class FusionResearchBot:
 【本章目标】约{target_pages}页，正文不少于{target_words}字（不含标题与空白）
 【素材列表】{mt}{resource_hint}
 【铁律】基于素材写，标注编号，每个小节最多1个表格，案例四要素，严禁套话
-【引用规则】每个含数字的分句、并列项（逗号/顿号分隔）、列表项（-）和表格单元格都必须在其后紧邻标 [n]；禁止只在整句/整行末尾标一个引用覆盖多个分句。同一分句多个数字来自同一素材时在分句末标 [n]；来自不同素材分别紧邻标各自 [n]。表格每个含数字单元格自带 [n] 或由紧邻来源列标注。复述已引用数字须带同一 [n]。由已引用数据计算/推算的数字须写“据[n]测算”并带 [n]；无法绑定来源的假设/估算改用定性表述（如“数倍”“显著下降”），不得写具体百分比/倍数。标题/加粗句不得引入正文未出现的新数字。
+【引用规则】每个含数字的分句、并列项（逗号/顿号分隔）、列表项（-）和表格单元格都必须在其后紧邻标 [n]；禁止只在整句/整行末尾标一个引用覆盖多个分句。每个数值必须能在其后紧邻 [n] 对应的素材正文/摘要中找到，禁止把其他素材的数字标成无关编号；无法确定唯一来源时改用定性表述。同一分句多个数字来自同一素材时在分句末标 [n]；来自不同素材分别紧邻标各自 [n]。表格每个含数字单元格自带 [n] 或由紧邻来源列标注。复述已引用数字须带同一 [n]。由已引用数据计算/推算的数字须写“据[n]测算”并带 [n]；无法绑定来源的假设/估算改用定性表述（如“数倍”“显著下降”），不得写具体百分比/倍数。标题/加粗句不得引入正文未出现的新数字。
 【资源信源】【本章推荐信源】仅作选材与可信度参考，不是素材；不得把其标题或描述改写成正文数字、比例或结论，正文数字只能来自【素材列表】并标 [n]。
 【自述素材】标[企业自述]的素材只用于描述友商在做什么，不得用于论证市场规模、增速或行业趋势；引用其数字须注明“企业自述”
 {dr}"""
@@ -7002,6 +7239,7 @@ class FusionResearchBot:
             # 不再逐章调用 LLM，避免 N 次调用和“只看前 15 条素材”的假阳性。
             # 对漏标引用的含数字分句/单元格做确定性补引（仅继承或唯一素材匹配，不改写内容）。
             self._chapter_tm_map[idx] = tm
+            draft = self._rebind_chapter_citations(draft, tm)
             draft = self._backfill_chapter_citations(draft, tm)
             self.global_context.update_from_chapter(draft, ch["title"], self.llm)
             self._persist_chapter(idx, draft)
@@ -7028,7 +7266,8 @@ class FusionResearchBot:
         for i, chapter in enumerate(self.chapters_md):
             tm_i = tm_map.get(i)
             if tm_i:
-                self.chapters_md[i] = self._backfill_chapter_citations(chapter, tm_i)
+                chapter_fixed = self._rebind_chapter_citations(chapter, tm_i)
+                self.chapters_md[i] = self._backfill_chapter_citations(chapter_fixed, tm_i)
 
     def _sanitize_output(self, text: str) -> str:
         if not text:

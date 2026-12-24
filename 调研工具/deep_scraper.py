@@ -152,7 +152,8 @@ class DeepScraper:
     def __init__(self, cfg: dict, reserve_search=None, search_fallback=None,
                  url_resolver=None, allow_independent_fallback: bool = True,
                  trace_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
-                 browser_fallback: Optional[Callable[[str], str]] = None):  # [Phase3 Step7]
+                 browser_fallback: Optional[Callable[[str], str]] = None,  # [Phase3 Step7]
+                 url_precheck: Optional[Callable[[str], bool]] = None):
         """
         Args:
             cfg: 配置字典。
@@ -166,12 +167,17 @@ class DeepScraper:
             trace_sink: [Phase3 Step7] 可选事件回调 ``trace_sink(event_dict)``，把
                 深爬外部搜索（托管回调或第二套 shared.search.SearchManager 兜底）的
                 最小事件桥接给主 tracer。默认 None = 零变化；本期不合并两套管理器。
+            url_precheck: 可选选前预检回调 ``url_precheck(url) -> bool``，在 Top N
+                选择阶段按排序顺序对 canonical URL 预检；返回 False（或抛异常，默认
+                保守跳过）的 URL 不占 Top N 名额，继续取下一个可用候选。
+                默认 None = 不预检，行为与旧实现一致。
         """
         self.cfg = cfg
         self.reserve_search = reserve_search
         self.search_fallback = search_fallback
         self.url_resolver = url_resolver
         self.browser_fallback = browser_fallback
+        self.url_precheck = url_precheck
         self.blocked_domains = cfg.get("user_domain_blacklist", []) or []
         self.allow_independent_fallback = bool(allow_independent_fallback)
         # [Phase3 Step7] 深爬追溯桥（默认 None，搜索路径行为逐字不变）。
@@ -529,7 +535,8 @@ class DeepScraper:
             logger.debug(f"[DeepScraper OCR] 截图失败: {e}")
             return None
 
-    def scrape_batch(self, results: list, top_n: int = None, rerank_terms: list = None) -> list:
+    def scrape_batch(self, results: list, top_n: int = None, rerank_terms: list = None,
+                     url_precheck: Optional[Callable[[str], bool]] = None) -> list:
         """对搜索结果列表选技 Top N 做全文抓取。
 
         Args:
@@ -537,6 +544,9 @@ class DeepScraper:
                      每个元素需有 url 属性/键 和 llm_score 属性/键。
             top_n:   覆盖默认的 Top N 数量。
             rerank_terms: 可选 STORM 证据词/审稿问题，仅 storm_rerank 策略使用。
+            url_precheck: 可选选前预检回调 ``(canonical_url) -> bool``，覆盖构造时
+                注入的回调；返回 False（或抛异常，默认保守跳过）的 URL 不占 Top N
+                名额。默认 None 且构造时未注入 = 不预检，与旧行为一致。
 
         Returns:
             增强后的结果列表。每个元素会新增 full_content 字段（dict 模式）
@@ -643,7 +653,31 @@ class DeepScraper:
                 ),
                 reverse=True,
             )
-        top_items = sorted_results[:n]
+        precheck = url_precheck if url_precheck is not None else self.url_precheck
+        precheck_fail_open = bool(self.cfg.get("deep_scrape_precheck_fail_open", False))
+
+        def _precheck_ok(canonical_url: str) -> bool:
+            if not callable(precheck):
+                return True
+            try:
+                return bool(precheck(canonical_url))
+            except Exception as e:
+                logger.debug(f"[DeepScraper] 选前预检异常，按保守跳过处理: {e} | {canonical_url[:120]}")
+                return precheck_fail_open
+
+        # 选前预检：拒绝的候选不占 Top N 名额，继续按排序取下一个可用候选。
+        top_items: List[Any] = []
+        precheck_skipped = 0
+        for item in sorted_results:
+            if len(top_items) >= n:
+                break
+            canonical_url = _canonical_key(_get_url(item))
+            if not canonical_url:
+                continue
+            if not _precheck_ok(canonical_url):
+                precheck_skipped += 1
+                continue
+            top_items.append(item)
 
         # 过滤掉没有 URL 的条目
         candidates = [(i, item) for i, item in enumerate(top_items) if _get_url(item)]
@@ -652,9 +686,10 @@ class DeepScraper:
             logger.info("[DeepScraper] 无有效 URL 可抓取")
             return results
 
+        skipped_note = f"，选前预检跳过 {precheck_skipped} 条" if precheck_skipped else ""
         logger.info(
             f"[DeepScraper] 开始并行抓取 Top {len(candidates)} 条高价值URL"
-            f"（fragment 去重 {len(results)}→{len(representatives)}）..."
+            f"（fragment 去重 {len(results)}→{len(representatives)}{skipped_note}）..."
         )
 
         # ---------- 并行抓取（最多 5 线程） ----------
@@ -711,7 +746,7 @@ class DeepScraper:
 def deep_scrape_results(results: list, cfg: dict, reserve_search=None,
                         search_fallback=None, url_resolver=None,
                         trace_sink=None, browser_fallback=None,
-                        rerank_terms=None) -> list:
+                        rerank_terms=None, url_precheck=None) -> list:
     """便捷函数：对搜索结果做 Layer 2 全文深挖。
 
     Args:
@@ -722,6 +757,8 @@ def deep_scrape_results(results: list, cfg: dict, reserve_search=None,
         url_resolver: 可选 DNS 注入点（测试用）。
         trace_sink: [Phase3 F5] 可选深爬外部搜索事件回调，透传给 ``DeepScraper``；
             默认 None 保持零变化。
+        url_precheck: 可选选前预检回调 ``(canonical_url) -> bool``，透传给
+            ``DeepScraper``；拒绝的 URL 不占 Top N 名额。默认 None 保持旧行为。
 
     未传 ``reserve_search`` 时关闭转载搜索，但仍允许不产生新查询的直接抓取；
     这样 engine 旧调用不会另建 shared SearchManager 绕过预算。
@@ -734,6 +771,7 @@ def deep_scrape_results(results: list, cfg: dict, reserve_search=None,
         allow_independent_fallback=False,
         trace_sink=trace_sink,
         browser_fallback=browser_fallback,
+        url_precheck=url_precheck,
     )
     if rerank_terms:
         return scraper.scrape_batch(results, rerank_terms=rerank_terms)

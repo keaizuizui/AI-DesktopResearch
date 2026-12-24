@@ -231,7 +231,7 @@ output_dir/任务状态/<task_id>/
 2. **批次搜索**：按 `search_batches` 逐批执行。每批包含若干查询，批内按 `max_iterations` 迭代，每条查询取 `max_search_results` 个结果。默认 `batch_search_targeted=true` 时只保留 GPTR 未覆盖的批次查询（全部被覆盖时保留首个批次）；`enable_batch_search=false` 可关闭本地批次。主搜索（GPTR/批次/深爬等）不占用补搜预算，补搜/事实核查才扣减 `max_search_budget`。
 3. **STORM 辩论**：默认关闭（`enable_storm_debate=false`），可在【配置 → 功能配置】勾选。打开后模拟支持者/质疑者/旁观者三方，生成 6–8 条多角度查询，每条取 2 个结果；主搜索阶段不占补搜预算，但会额外消耗搜索调用。
 4. **跨源去重**：按 URL 去重。
-5. **深度抓取**：`enable_deep_scrape=true` 时按 `deep_scrape_selection_strategy` 选 Top N：默认 `need_full_gptr` 优先正文短/摘要级（<2000 字）+ GPTR 素材 + 数据密度，并做同页 fragment 去重；DeepSeek Fetch 失败时可用 Playwright 补抓；抓取全文写入本地原文库（`original_library_enabled=true`，3 天 TTL、默认任务内隔离，Meili 同步由 `original_library_meili_enabled` 控制）。
+5. **深度抓取**：`enable_deep_scrape=true` 时按 `deep_scrape_selection_strategy` 选 Top N：默认 `need_full_gptr` 优先正文短/摘要级（<2000 字）+ GPTR 素材 + 数据密度，并做同页 fragment 去重、选前安全+robots 预检（`deep_scrape_precheck_robots=true`，拒绝页不占 Top N）；DeepSeek Fetch 失败时可用 Playwright 补抓；抓取全文写入本地原文库（`original_library_enabled=true`，3 天 TTL、默认任务内隔离，Meili 同步由 `original_library_meili_enabled` 控制）。
 6. **STORM 三视角审稿**：默认关闭（`enable_storm_review=false`），可在【配置 → 功能配置】勾选；开启后在质量检查阶段按章节生成审稿问题写入 `storm_review.json`，同时登记缺口账本（`source_stage=storm_review`、`deferred/advise_only`），不自动搜索/不改正文。
 7. **声明登记**：把搜索素材登记到声明账本，供后续来源附录使用。
 

@@ -124,6 +124,12 @@ def _url_identity_key(url: str) -> str:
 _TOPIC_STOP_CHARS = set("的了是在和与及为将中上下年月日等对把被由从向到以于而之其这那也就都还又或但并很更最")
 _TOPIC_MIN_REF_TOKENS = 20
 _TOPIC_MIN_OVERLAP = 0.15
+# 日期/时间串（如 2026-08-03 07:46:13）里的数字不是主题事实证据，
+# 跨语言主题判定前剔除，避免页面时间戳偶合无关论文数字而放行错配正文。
+_TEMPORAL_NOISE_RE = re.compile(
+    r"(?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}\s*(?:[-/.月]\s*\d{1,2}\s*日?)?"
+    r"|\d{1,2}:\d{2}(?::\d{2})?"
+)
 
 
 def _topic_tokens(text: str) -> set:
@@ -160,8 +166,8 @@ def content_matches_topic(title: str, snippet: str, content: str) -> bool:
     reference = f"{title or ''} {snippet or ''}".strip()
     if not candidate or not reference:
         return True
-    cand_head = candidate[:2000]
-    ref_head = reference[:1200]
+    cand_head = _TEMPORAL_NOISE_RE.sub(" ", candidate[:2000])
+    ref_head = _TEMPORAL_NOISE_RE.sub(" ", reference[:1200])
     ref_tokens = _topic_tokens(ref_head)
     is_latin_candidate = _cjk_ratio(cand_head) < 0.05
     if len(ref_tokens) < _TOPIC_MIN_REF_TOKENS and not is_latin_candidate:

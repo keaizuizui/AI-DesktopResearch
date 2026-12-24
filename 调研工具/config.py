@@ -476,6 +476,9 @@ DEFAULT_CONFIG = {
     "enable_deep_scrape": True,
     # [深爬选页] llm_score=旧行为；need_full_gptr=需补全文+GPTR优先（默认）；storm_rerank=STORM 证据词重排（实验）
     "deep_scrape_selection_strategy": "need_full_gptr",
+    # [深爬选前预检] 选择 Top N 前先做安全+robots 检查，被拒绝的候选不占名额
+    "deep_scrape_precheck_robots": True,
+    "deep_scrape_precheck_fail_open": False,
     # [原文库] 深爬原文保存到本地原文库（3 天 TTL、默认任务内隔离；Meili 可选）
     "original_library_enabled": True,
     "original_library_ttl_days": 3,

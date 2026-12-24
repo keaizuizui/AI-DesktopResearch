@@ -11,6 +11,7 @@ for path in (str(ROOT), str(RESEARCH_DIR)):
         sys.path.insert(0, path)
 
 from config import SearchResult  # noqa: E402
+import deep_scraper as deep_scraper_module  # noqa: E402
 from deep_scraper import DeepScraper  # noqa: E402
 
 
@@ -188,3 +189,121 @@ def test_deep_scraper_dedupes_fragment_urls_and_fills_all_duplicates():
     assert len(captured) == 2
     assert getattr(items[0], "full_content", None)
     assert getattr(items[1], "full_content", None)
+
+
+def test_deep_scraper_precheck_rejected_candidates_do_not_consume_top_n():
+    scraper = DeepScraper({"enable_search_fallback": False})
+    items = [
+        SearchResult(title="a", url="https://example.com/a", content="短", llm_score=9.0),
+        SearchResult(title="b", url="https://example.com/b", content="短", llm_score=8.0),
+        SearchResult(title="c", url="https://example.com/c", content="短", llm_score=7.0),
+        SearchResult(title="d", url="https://example.com/d", content="短", llm_score=6.0),
+    ]
+    captured = []
+
+    def fake_scrape(url):
+        captured.append(url)
+        return None
+
+    scraper.scrape_url = fake_scrape
+    scraper.scrape_batch(
+        items, top_n=2,
+        url_precheck=lambda url: url not in ("https://example.com/a", "https://example.com/d"),
+    )
+
+    # a 被预检拒绝后不占名额，顺延取 b、c；d 被拒绝不会被选入。
+    assert sorted(captured) == ["https://example.com/b", "https://example.com/c"]
+
+
+def test_deep_scraper_precheck_exception_conservatively_skips_by_default():
+    scraper = DeepScraper({"enable_search_fallback": False})
+    items = [
+        SearchResult(title="a", url="https://example.com/a", content="短", llm_score=9.0),
+        SearchResult(title="b", url="https://example.com/b", content="短", llm_score=8.0),
+    ]
+    captured = []
+
+    def fake_scrape(url):
+        captured.append(url)
+        return None
+
+    def precheck(url):
+        if url == "https://example.com/a":
+            raise RuntimeError("precheck boom")
+        return True
+
+    scraper.scrape_url = fake_scrape
+    scraper.scrape_batch(items, top_n=1, url_precheck=precheck)
+
+    assert captured == ["https://example.com/b"]
+
+
+def test_deep_scraper_precheck_exception_fail_open_when_configured():
+    scraper = DeepScraper({
+        "enable_search_fallback": False,
+        "deep_scrape_precheck_fail_open": True,
+    })
+    items = [
+        SearchResult(title="a", url="https://example.com/a", content="短", llm_score=9.0),
+        SearchResult(title="b", url="https://example.com/b", content="短", llm_score=8.0),
+    ]
+    captured = []
+
+    def fake_scrape(url):
+        captured.append(url)
+        return None
+
+    def precheck(url):
+        if url == "https://example.com/a":
+            raise RuntimeError("precheck boom")
+        return True
+
+    scraper.scrape_url = fake_scrape
+    scraper.scrape_batch(items, top_n=1, url_precheck=precheck)
+
+    assert captured == ["https://example.com/a"]
+
+
+def test_deep_scraper_precheck_runs_on_canonical_url_after_fragment_dedup():
+    scraper = DeepScraper({"enable_search_fallback": False})
+    items = [
+        SearchResult(title="a1", url="https://example.com/a#1", content="短", llm_score=9.0),
+        SearchResult(title="a2", url="https://example.com/a#gptr-6", content="短2", llm_score=8.0, source="gptr"),
+        SearchResult(title="b", url="https://example.com/b#x", content="短", llm_score=5.0),
+    ]
+    captured = []
+    precheck_calls = []
+
+    def fake_scrape(url):
+        captured.append(url)
+        return "正文" * 300
+
+    def precheck(url):
+        precheck_calls.append(url)
+        return url != "https://example.com/a"
+
+    scraper.scrape_url = fake_scrape
+    scraper.scrape_batch(items, top_n=1, url_precheck=precheck)
+
+    # 预检只按 canonical URL 调用一次，fragment 重复不会多次预检。
+    assert precheck_calls == ["https://example.com/a", "https://example.com/b"]
+    assert captured == ["https://example.com/b"]
+    assert getattr(items[0], "full_content", None) is None
+    assert getattr(items[1], "full_content", None) is None
+
+
+def test_deep_scrape_results_forwards_url_precheck(monkeypatch):
+    captured = {}
+
+    class _Recorder:
+        def __init__(self, cfg, **kwargs):
+            captured["kwargs"] = kwargs
+
+        def scrape_batch(self, results, rerank_terms=None):
+            return results
+
+    monkeypatch.setattr(deep_scraper_module, "DeepScraper", _Recorder)
+    precheck = lambda url: True
+    deep_scraper_module.deep_scrape_results([], {}, url_precheck=precheck)
+
+    assert captured["kwargs"]["url_precheck"] is precheck

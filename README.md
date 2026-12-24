@@ -218,6 +218,7 @@ notepad 调研工具\research_config.json
 | `ollama_host` / `ollama_model` | 否 | 本地 embedding；不装 Ollama 会自动回退 BM25 |
 | `batch_search_targeted` | 否 | 默认 `true`；批次搜索只补 GPTR 未覆盖的查询，避免重复搜索 |
 | `deep_scrape_selection_strategy` | 否 | 默认 `need_full_gptr`（正文短/摘要级 + GPTR 优先）；可选 `llm_score` 旧行为或 `storm_rerank` 实验 |
+| `deep_scrape_precheck_robots` | 否 | 默认 `true`；深爬选 Top N 前先做安全+robots 预检，拒绝页不占名额 |
 | `original_library_enabled` / `original_library_ttl_days` | 否 | 默认开启、3 天 TTL；深爬原文写入本地原文库，默认仅当前任务可检索（测试复测或原素材重写才跨任务） |
 | `original_library_meili_enabled` | 否 | 默认 `false`；开启后同步写入 Meilisearch `research_sources` 索引 |
 | `original_library_retrieval_enabled` / `original_library_retrieval_top_k` | 否 | 默认开启、Top 3；章节素材不足时从原文库检索片段补面 |

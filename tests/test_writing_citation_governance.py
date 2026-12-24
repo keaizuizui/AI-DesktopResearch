@@ -248,3 +248,84 @@ def test_writer_chapter_prompt_contains_citation_governance_rules():
     assert "列表项（-）" in prompt
     assert "据[n]测算" in prompt
     assert "【本章推荐信源】仅作选材与可信度参考" in prompt
+
+
+def test_rebind_fixes_mischosen_citation_by_unique_number_and_attribution():
+    from shared.claim_ledger import ClaimLedger, extract_claims_from_llm
+    wrong = SearchResult(title="东方树叶绿茶商品页", url="https://w", content="东方树叶绿茶 0糖0脂0卡。")
+    correct = SearchResult(
+        title="饮料夏日旺销季收官", url="https://c",
+        content=(
+            "数据来源：中金《食品饮料行业终端渠道月度洞察》。"
+            "大盘全线承压的环境下，只有无糖即饮茶稳住了约10%的正向增长。"
+            "2024年旺季，无糖即饮茶在即饮茶整体销售额占比28.2%，有糖茶占59.3%。"
+            "到2026年同期，无糖份额抬到38.4%，有糖茶下滑至51.5%。"))
+    decoy = SearchResult(
+        title="其他行业增速", url="https://d",
+        content="某细分行业今年增长约10%，无糖被误写成其他比例。")
+    bot = _bare_bot(
+        all_materials=[wrong, correct, decoy], _chapter_ref_material_limit=3)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (wrong, correct, decoy)]
+    text = (
+        "据中金《食品饮料行业终端渠道月度洞察》，只有无糖即饮茶稳住了约10%的正向增长[1]。"
+        "2024年旺季，无糖即饮茶在即饮茶整体销售额占比28.2%，有糖茶占59.3%[1]。"
+        "到2026年同期，无糖份额抬到38.4%，有糖茶下滑至51.5%[1]。\n"
+        "| 2026年Q3即饮茶品类无糖占比 | 41.3%[1] | [1] |\n"
+    )
+    fixed = bot._rebind_chapter_citations(text, tm)
+    fixed = bot._backfill_chapter_citations(fixed, tm)
+    assert "约10%的正向增长[2]" in fixed
+    assert "占比28.2%[2]" in fixed
+    assert "有糖茶占59.3%[2]" in fixed
+    assert "抬到38.4%[2]" in fixed
+    assert "下滑至51.5%[2]" in fixed
+    # 表格行 41.3% 不在候选素材中，不得乱绑
+    assert "41.3%[1]" in fixed
+    claims = extract_claims_from_llm(
+        text=fixed, writer="test.rebind", ledger=ClaimLedger(),
+        materials=[wrong, correct, decoy], max_claims=30)
+    for value in ("10%", "28.2%", "59.3%", "38.4%", "51.5%"):
+        claim = next(c for c in claims if c.value == value)
+        assert claim.status.value == "supported", (value, claim.meta)
+
+
+def test_rebind_keeps_derived_and_ambiguous_numbers_flagged():
+    wrong = SearchResult(title="价格页", url="https://w", content="售价500ml*15瓶/89元。")
+    decoy1 = SearchResult(title="行业观察", url="https://d1", content="行业整体增长约10%。")
+    decoy2 = SearchResult(title="另一观察", url="https://d2", content="某赛道约10%的正增长。")
+    bot = _bare_bot(
+        all_materials=[wrong, decoy1, decoy2], _chapter_ref_material_limit=3)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (wrong, decoy1, decoy2)]
+    text = (
+        "桃香乌龙500ml*15瓶/89元，折合约5.9元/瓶[1]。\n"
+        "行业整体仍保持约10%的增长[1]。\n"
+    )
+    fixed = bot._rebind_chapter_citations(text, tm)
+    # 推算值（5.9元）与多候选冲突（10%）都不改绑，继续交给质量门禁暴露
+    assert "折合约5.9元/瓶[1]" in fixed
+    assert "约10%的增长[1]" in fixed
+
+
+def test_backfill_prefers_exact_match_over_fuzzy_tolerance_ambiguity():
+    from shared.claim_ledger import ClaimLedger, extract_claims_from_llm
+    m1 = SearchResult(
+        title="旺季观察", url="https://a",
+        content="据马上赢全量门店模型，2026年1-8月乌龙茶种新品的平均数值铺市率约为0.5%，三得利新品则达到1%以上。")
+    m2 = SearchResult(
+        title="干扰素材", url="https://b",
+        content="2026年1-8月行业增速约1%，部分品类下滑0%。")
+    bot = _bare_bot(all_materials=[m1, m2], _chapter_ref_material_limit=2,
+                    _cited_value_refs={})
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (m1, m2)]
+    text = "据马上赢全量门店模型，2026年1-8月乌龙茶种新品的平均数值铺市率约为0.5%，三得利新品则达到1%以上。\n"
+    out = bot._backfill_chapter_citations(text, tm)
+    assert "约为0.5%[1]" in out
+    claims = extract_claims_from_llm(
+        text=out, writer="test.exact", ledger=ClaimLedger(),
+        materials=[m1, m2], max_claims=20)
+    claim = next(c for c in claims if c.value == "0.5%")
+    assert claim.status.value == "supported"
+    assert claim.meta["number_miss"] is False
