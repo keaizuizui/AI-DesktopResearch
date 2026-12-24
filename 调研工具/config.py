@@ -641,6 +641,32 @@ CONFIG_FILENAME = "research_config.json"
 # [DayReview P1-1] 一次性运行时确认键：不读配置文件、不写配置文件。
 RUNTIME_ONLY_CONFIG_KEYS = ("confirm_ultra_spend",)
 
+def _default_output_dir(home: str = "", platform_name: str = "") -> str:
+    """跨平台默认输出目录：Linux 优先本地化 XDG 桌面目录，否则 ~/Desktop/docs。"""
+    home_dir = home or os.path.expanduser("~")
+    plat = platform_name or sys.platform
+    if plat.startswith("linux"):
+        desktop = os.environ.get("XDG_DESKTOP_DIR", "").strip()
+        if not desktop:
+            xdg_config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home_dir, ".config")
+            dirs_file = os.path.join(xdg_config, "user-dirs.dirs")
+            try:
+                with open(dirs_file, encoding="utf-8") as fh:
+                    for line in fh:
+                        stripped = line.strip()
+                        if stripped.startswith("XDG_DESKTOP_DIR="):
+                            desktop = stripped.split("=", 1)[1].strip().strip('"').strip("'")
+                            break
+            except OSError:
+                desktop = ""
+        if desktop:
+            desktop = desktop.replace("${HOME}", home_dir).replace("$HOME", home_dir)
+            desktop = os.path.expanduser(desktop)
+            if os.path.isdir(desktop):
+                return os.path.join(desktop, "docs")
+    return os.path.join(home_dir, "Desktop", "docs")
+
+
 def get_config_path() -> str:
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), CONFIG_FILENAME)
 
@@ -688,7 +714,7 @@ def load_config(preset: str = None) -> dict:
         failure["fallback"] = cfg.get(key, "")
     _CONFIG_DECRYPTION_FAILURES[os.path.abspath(path)] = decryption_failures
     if not cfg["output_dir"]:
-        cfg["output_dir"] = os.path.join(os.path.expanduser("~"), "Desktop", "docs")
+        cfg["output_dir"] = _default_output_dir()
     # 内部来源标记：区分 DEFAULT_CONFIG 补出的预算和用户在配置文件中显式设置的值。
     # save_config 会剔除所有下划线开头的内部字段，不把它写入用户配置。
     cfg["_user_set_keys"] = user_set_keys
@@ -771,7 +797,7 @@ def apply_config_to_env(cfg: dict):
     os.environ["MAX_SEARCH_RESULTS_PER_QUERY"] = str(cfg.get("max_search_results", 10))
     os.environ["MAX_SCRAPER_WORKERS"] = str(cfg.get("max_scraper_workers", 15))
     os.environ["MAX_ITERATIONS"] = str(cfg.get("max_iterations", 1))
-    os.environ["DOC_PATH"] = cfg.get("output_dir", "") or os.path.join(os.path.expanduser("~"), "Desktop", "docs")
+    os.environ["DOC_PATH"] = cfg.get("output_dir", "") or _default_output_dir()
     os.environ["TEMPERATURE"] = str(cfg.get("temperature_write", 0.7))
 
 # 从shared模块导入safe_json_loads工具函数

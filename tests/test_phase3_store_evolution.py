@@ -15,8 +15,8 @@
 9. 崩溃窗口：未 flush 内存事件允许丢、flush 后持久、layer JSON 原子不半写；
 10. root 子目录方案 + ../ 穿越拒绝；单写者文件锁协议（不启动多进程）。
 
-全程 tmp_path 离线；另含一个对真实 P2EVD search_calls.json 的只读条件测试
-（机器目录不存在时 skip，不把机器依赖作为 CI 硬门）。
+全程 tmp_path 离线；另含一个基于合成夹具的旧版 search_calls.v1 seed 只读合并测试，
+不依赖本机绝对路径或外部实验产物。
 """
 
 import hashlib
@@ -37,11 +37,6 @@ from shared.orchestration.store import (  # noqa: E402
     STRATEGY_SKIP_COMPLETED,
     JsonlLayerStore,
     WriterLockHeld,
-)
-
-P2EVD_SEED = (
-    Path(r"C:\deepsearch\experiment_runs\phase2_decomposition_trace_20261218")
-    / "sample_output" / "任务状态" / "demo-task" / "artifacts" / "search_calls.json"
 )
 
 
@@ -471,23 +466,34 @@ def test_single_writer_lock_protocol_second_claim_rejected(tmp_path):
     lock2.release()
 
 
-# ---- 附：真实 P2EVD 只读 seed 兼容性（机器目录缺失则 skip） ------------------
+# ---- 附：旧版 P2EVD search_calls.v1 seed 只读合并（自包含合成夹具） --------
 
-def test_real_p2evd_search_calls_seed_readonly_merge(tmp_path):
-    if not P2EVD_SEED.exists():
-        pytest.skip(f"真实 P2EVD 产物不存在（CI 环境）：{P2EVD_SEED}")
-    seed_bytes_before = P2EVD_SEED.read_bytes()  # 只读证据：前后字节必须不变
+def test_legacy_p2evd_search_calls_seed_readonly_merge(tmp_path):
+    seed = tmp_path / "search_calls.json"
+    seed.write_text(json.dumps({
+        "schema": "search_calls.v1",
+        "task_id": "demo-task",
+        "plan_id": "plan-demo-0001",
+        "generated_at": "2026-12-18T08:30:00",
+        "record_count": 3,
+        "records": [
+            _record("sc_seed_1", "2026-12-18T08:00:00", "旧版记录甲", batch_id=""),
+            _record("sc_seed_2", "2026-12-18T08:01:00", "旧版记录乙", batch_id=""),
+            _record("sc_seed_3", "2026-12-18T08:02:00", "旧版记录丙", batch_id=""),
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+    seed_bytes_before = seed.read_bytes()  # 只读证据：前后字节必须不变
 
     store = JsonlLayerStore(tmp_path / "store",
                             task_id="demo-task", plan_id="plan-demo-0001")
-    outcome = store.merge_search_calls([P2EVD_SEED])
+    outcome = store.merge_search_calls([seed])
     env = outcome.envelope
 
     assert env["schema"] == "search_calls.v1"
     assert env["record_count"] == 3
     ids = [r["call_id"] for r in env["records"]]
     assert len(ids) == len(set(ids)) == 3
-    # 真实记录的空 batch_id 不得被合并器伪造填充。
+    # 旧版记录的空 batch_id 不得被合并器伪造填充。
     assert all(r.get("batch_id", "") == "" for r in env["records"])
     # 源文件全程只读。
-    assert P2EVD_SEED.read_bytes() == seed_bytes_before
+    assert seed.read_bytes() == seed_bytes_before
