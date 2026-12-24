@@ -141,7 +141,7 @@ def test_usage_ledger_aggregates_prompt_cache_hits_and_ratio():
     assert planner["prompt_cache_hit_ratio"] == "not_recorded"
 
 
-def test_chapter_writer_sends_stable_rules_in_system():
+def test_chapter_writer_prompt_keeps_stable_rules_in_user_message():
     import engine as engine_module
     from config import AGENT_PROMPTS, SearchResult
 
@@ -195,19 +195,14 @@ def test_chapter_writer_sends_stable_rules_in_system():
     bot.write_chapters("")
 
     assert captured
-    system = captured[0]["system"] or ""
+    assert captured[0]["system"] is None
     user = captured[0]["messages"][-1]["content"]
-    # 稳定规则前缀全部进 system，与通用 writer 人设合并为同一可复用前缀
-    assert "资深商业报告撰稿人" in system
-    assert "【铁律】" in system
-    assert "【引用规则】" in system
-    assert "【资源信源】" in system
-    assert "【自述素材】" in system
-    assert "严禁在正文和表格中自行做算术" in system
-    # user 仅保留章节变化内容
+    assert "【铁律】" in user
+    assert "【引用规则】" in user
+    assert "【资源信源】" in user
+    assert "【自述素材】" in user
+    assert "严禁在正文和表格中自行做算术" in user
     assert "【章节标题】【市场规模】" in user
     assert "【素材列表】" in user
     assert "【本章目标】" in user
-    assert "【引用规则】" not in user
-    assert "【自述素材】" not in user
-    assert AGENT_PROMPTS["writer"].splitlines()[0] in system
+    assert AGENT_PROMPTS["writer"].splitlines()[0] not in user
