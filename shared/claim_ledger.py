@@ -797,12 +797,20 @@ def _citation_source_at_index(idx: int, materials: List[Any]):
         nature = mat.get("claim_nature", "")
         title = mat.get("title", "")
         content = mat.get("content", "") or ""
+        fact_card = mat.get("fact_card", "") or ""
     else:
         url = getattr(mat, "url", "") or getattr(mat, "title", "")
         tier = getattr(mat, "tier", "") or getattr(mat, "grade", "")
         nature = getattr(mat, "claim_nature", "")
         title = getattr(mat, "title", "")
         content = getattr(mat, "content", "") or ""
+        fact_card = getattr(mat, "fact_card", "") or ""
+    content = str(content or "")
+    fact_card = str(fact_card or "")
+    # 事实卡片是同一素材的已核验摘要；正文被截断/污染时仍可从这里核验数值，
+    # 与写作层同时使用 content/fact_card 的口径保持一致。
+    if fact_card and fact_card not in content:
+        content = f"{content}\n{fact_card}" if content else fact_card
     return (idx, str(url or ""), str(getattr(tier, "value", tier) or ""),
             str(nature or ""), str(title or ""), str(content or ""))
 

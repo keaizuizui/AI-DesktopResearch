@@ -754,3 +754,26 @@ def test_energy_and_ton_units_are_recognized():
     assert _numbers_match("31.7吉瓦时", "装车31.7吉瓦时。") is True
     assert _numbers_match("31.7GWh", "装车31.7吉瓦时。") is True
     assert _numbers_match("90吨", "2025年产量为80吨。") is False
+
+
+def test_fact_card_numbers_are_verified_when_content_is_polluted():
+    material = SearchResult(
+        title="华泰无糖茶研报",
+        url="https://example.com/fact-card",
+        content="无关英文论文摘要 Migraine beyond attacks。",
+        fact_card="据马上赢，东方树叶以超80%的份额稳居无糖茶龙头，市场规模将达500亿元。",
+    )
+    ledger = ClaimLedger()
+
+    claims = extract_claims_from_llm(
+        "东方树叶份额超80%[1]，无糖茶规模达500亿元[1]。",
+        writer="test.fact_card",
+        ledger=ledger,
+        materials=[material],
+    )
+
+    by_value = _claims_by_value(claims)
+    assert by_value["80%"].status == ClaimStatus.SUPPORTED
+    assert by_value["80%"].meta["number_miss"] is False
+    assert by_value["500亿元"].status == ClaimStatus.SUPPORTED
+    assert by_value["500亿元"].meta["number_miss"] is False

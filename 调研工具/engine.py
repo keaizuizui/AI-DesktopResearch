@@ -6664,7 +6664,32 @@ class FusionResearchBot:
             return text
         all_materials = list(getattr(self, "all_materials", None) or [])
         limit = int(getattr(self, "_chapter_ref_material_limit", 0) or 0)
-        candidates = []
+
+        def _candidate_of(display, title, content, fact_card):
+            merged = " ".join(str(x or "") for x in (title, content, fact_card))
+            tokens = _extract_number_tokens(merged)
+            if not tokens:
+                return None
+            return (
+                display,
+                {self._citation_token_key(tok) for tok in tokens},
+                merged,
+            )
+
+        # 候选池：先放本章 tm（内容以章节素材快照为准），再补全池内编号素材，
+        # 避免唯一可核验素材因未进入本章 tm 而无法改绑。
+        cand_by_display = {}
+        for pos, material in enumerate(all_materials, 1):
+            if limit and pos > limit:
+                break
+            cand = _candidate_of(
+                pos,
+                getattr(material, "title", ""),
+                getattr(material, "content", ""),
+                getattr(material, "fact_card", ""),
+            )
+            if cand:
+                cand_by_display[pos] = cand
         for item in tm or []:
             meta = item.get("meta", {}) if isinstance(item, dict) else {}
             material_id = str(meta.get("material_id", "") or "")
@@ -6677,16 +6702,15 @@ class FusionResearchBot:
                     break
             if not display or (limit and display > limit):
                 continue
-            content = " ".join(
-                str(meta.get(k, "") or "") for k in ("title", "content", "fact_card"))
-            tokens = _extract_number_tokens(content)
-            if not tokens:
-                continue
-            candidates.append((
+            cand = _candidate_of(
                 display,
-                {self._citation_token_key(tok) for tok in tokens},
-                content,
-            ))
+                meta.get("title", ""),
+                meta.get("content", ""),
+                meta.get("fact_card", ""),
+            )
+            if cand:
+                cand_by_display[display] = cand
+        candidates = list(cand_by_display.values())
         if not candidates:
             return text
         ref_tokens = self._chapter_ref_tokens(limit)
@@ -6757,6 +6781,12 @@ class FusionResearchBot:
                 if cues and not any(cue in matched[0][2] for cue in cues):
                     return None
                 return matched[0][0]
+            if len(matched) > 1 and len(
+                    {re.sub(r"\s+", "", cand[2]) for cand in matched}) == 1:
+                # 同一素材的重复条目（同文）不构成冲突，取最小编号。
+                if cues and not any(cue in matched[0][2] for cue in cues):
+                    return None
+                return min(cand[0] for cand in matched)
             return None
 
         def _replace_refs(segment, old_indices, new_idx):
@@ -6766,7 +6796,7 @@ class FusionResearchBot:
                 return match.group(0)
             return _CITATION_RE.sub(repl, segment)
 
-        def _repair_segment(segment):
+        def _repair_segment(segment, row_indices=None):
             matches = [
                 m for m in _CITATION_RE.finditer(segment)
                 if m.group(1).isdigit()
@@ -6780,9 +6810,52 @@ class FusionResearchBot:
             if not tokens or _cited_ok(indices, tokens):
                 return segment
             new_idx = _pick_candidate(segment, tokens)
+            if not new_idx and row_indices:
+                # 表格单元格数值多候选冲突时，若同一行其他单元格已引用且
+                # 唯一能核验该数值的编号，则按行内一致改绑。
+                row_matches = [
+                    idx for idx in row_indices
+                    if str(idx) not in indices and _cited_ok([idx], tokens)
+                ]
+                if len(row_matches) == 1:
+                    new_idx = row_matches[0]
             if not new_idx or str(new_idx) in indices:
                 return segment
             return _replace_refs(segment, set(indices), new_idx)
+
+        def _singular_indices(segment):
+            return sorted({
+                m.group(1) for m in _CITATION_RE.finditer(segment)
+                if m.group(1).isdigit()
+            })
+
+        def _repair_multi(sentence):
+            """多引用组：先按分号分组，再按分句逐段修复；同组共享同一引用编号。"""
+            local_changed = False
+            groups = re.split(r"((?:[；;]))", sentence)
+            for gi, group in enumerate(groups):
+                if not group or re.fullmatch(r"[；;]", group):
+                    continue
+                group_indices = _singular_indices(group)
+                if len(group_indices) == 1:
+                    new_group = _repair_segment(group)
+                    if new_group != group:
+                        local_changed = True
+                        groups[gi] = new_group
+                elif len(group_indices) > 1:
+                    clauses = self._split_citation_clauses(group)
+                    for ci, part in enumerate(clauses):
+                        if not part or re.fullmatch(r"(?:[，,、]|-\s+)", part):
+                            continue
+                        part_indices = _singular_indices(part)
+                        if len(part_indices) != 1:
+                            continue
+                        new_part = _repair_segment(part)
+                        if new_part != part:
+                            local_changed = True
+                            clauses[ci] = new_part
+                    groups[gi] = "".join(clauses)
+            return "".join(groups), local_changed
 
         out_lines = []
         changed = False
@@ -6809,45 +6882,38 @@ class FusionResearchBot:
                 if len(row_indices) == 1:
                     new_line = _repair_segment(line)
                 else:
+                    row_hint = [int(x) for x in row_indices]
                     cells = line.split("|")
                     for i, cell in enumerate(cells):
                         if not cell.strip() or not _CITATION_RE.search(cell):
                             continue
-                        cells[i] = _repair_segment(cell)
+                        cells[i] = _repair_segment(cell, row_indices=row_hint)
                     new_line = "|".join(cells)
                 if new_line != line:
                     changed = True
                 out_lines.append(new_line + newline)
                 continue
-            sentences = re.split(r"((?:[。！？!?；;]))", line)
+            # 分号不切断句子：同一句内多个数字共享同一引用编号时，联合约束
+            # 才能唯一定位素材；若整句无法修复再按分号/分句降级逐段处理。
+            sentences = re.split(r"((?:[。！？!?]))", line)
             for si, sentence in enumerate(sentences):
-                if not sentence or re.fullmatch(r"[。！？!?；;]", sentence):
+                if not sentence or re.fullmatch(r"[。！？!?]", sentence):
                     continue
-                sentence_indices = sorted({
-                    m.group(1) for m in _CITATION_RE.finditer(sentence)
-                    if m.group(1).isdigit()
-                })
+                sentence_indices = _singular_indices(sentence)
                 if len(sentence_indices) == 1:
                     new_sentence = _repair_segment(sentence)
-                    if new_sentence != sentence:
+                    if new_sentence == sentence and re.search(r"[；;]", sentence):
+                        new_sentence, local_changed = _repair_multi(sentence)
+                    else:
+                        local_changed = new_sentence != sentence
+                    if local_changed:
                         changed = True
                         sentences[si] = new_sentence
                 elif len(sentence_indices) > 1:
-                    clauses = self._split_citation_clauses(sentence)
-                    for ci, part in enumerate(clauses):
-                        if not part or re.fullmatch(r"(?:[，,、]|-\s+)", part):
-                            continue
-                        part_indices = sorted({
-                            m.group(1) for m in _CITATION_RE.finditer(part)
-                            if m.group(1).isdigit()
-                        })
-                        if len(part_indices) != 1:
-                            continue
-                        new_part = _repair_segment(part)
-                        if new_part != part:
-                            changed = True
-                            clauses[ci] = new_part
-                    sentences[si] = "".join(clauses)
+                    new_sentence, local_changed = _repair_multi(sentence)
+                    if local_changed:
+                        changed = True
+                        sentences[si] = new_sentence
             out_lines.append("".join(sentences) + newline)
         return "".join(out_lines) if changed else text
 
@@ -7110,7 +7176,7 @@ class FusionResearchBot:
 【本章目标】约{target_pages}页，正文不少于{target_words}字（不含标题与空白）
 【素材列表】{mt}{resource_hint}
 【铁律】基于素材写，标注编号，每个小节最多1个表格，案例四要素，严禁套话
-【引用规则】每个含数字的分句、并列项（逗号/顿号分隔）、列表项（-）和表格单元格都必须在其后紧邻标 [n]；禁止只在整句/整行末尾标一个引用覆盖多个分句。每个数值必须能在其后紧邻 [n] 对应的素材正文/摘要中找到，禁止把其他素材的数字标成无关编号；无法确定唯一来源时改用定性表述。同一分句多个数字来自同一素材时在分句末标 [n]；来自不同素材分别紧邻标各自 [n]。表格每个含数字单元格自带 [n] 或由紧邻来源列标注。复述已引用数字须带同一 [n]。由已引用数据计算/推算的数字须写“据[n]测算”并带 [n]；无法绑定来源的假设/估算改用定性表述（如“数倍”“显著下降”），不得写具体百分比/倍数。标题/加粗句不得引入正文未出现的新数字。
+【引用规则】每个含数字的分句、并列项（逗号/顿号分隔）、列表项（-）和表格单元格都必须在其后紧邻标 [n]；禁止只在整句/整行末尾标一个引用覆盖多个分句。每个数值必须能在其后紧邻 [n] 对应的素材正文/摘要中找到，禁止把其他素材的数字标成无关编号；无法确定唯一来源时改用定性表述。同一分句多个数字来自同一素材时在分句末标 [n]；来自不同素材分别紧邻标各自 [n]。表格每个含数字单元格自带 [n] 或由紧邻来源列标注。复述已引用数字须带同一 [n]。严禁在正文和表格中自行做算术、换算、求差、求和、乘除、倍数或派生百分比（如用售价与规格折算单瓶价格、用两个百分比相减得到差距、用两年数值相除算增速），只能引用素材原文出现的字面数值及其单位；素材已明确给出的测算结果才可写“据[n]测算”并带 [n]；无法绑定来源或需自行推算的假设/估算改用定性表述（如“数倍”“显著下降”），不得写具体百分比/倍数。标题/加粗句不得引入正文未出现的新数字。
 【资源信源】【本章推荐信源】仅作选材与可信度参考，不是素材；不得把其标题或描述改写成正文数字、比例或结论，正文数字只能来自【素材列表】并标 [n]。
 【自述素材】标[企业自述]的素材只用于描述友商在做什么，不得用于论证市场规模、增速或行业趋势；引用其数字须注明“企业自述”
 {dr}"""

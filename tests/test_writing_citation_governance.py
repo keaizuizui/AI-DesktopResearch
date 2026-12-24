@@ -329,3 +329,80 @@ def test_backfill_prefers_exact_match_over_fuzzy_tolerance_ambiguity():
     claim = next(c for c in claims if c.value == "0.5%")
     assert claim.status.value == "supported"
     assert claim.meta["number_miss"] is False
+
+
+def test_prompt_forbids_in_body_arithmetic_and_conversion():
+    writer = AGENT_PROMPTS["writer"]
+    assert "严禁在正文和表格中自行做算术" in writer
+    assert "只能引用素材原文出现的字面数值" in writer
+    engine_src = (ROOT / "调研工具" / "engine.py").read_text(encoding="utf-8")
+    assert "严禁在正文和表格中自行做算术" in engine_src
+
+
+def test_rebind_uses_joint_constraint_across_semicolons():
+    wrong = SearchResult(title="东方树叶绿茶商品页", url="https://w", content="东方树叶绿茶 0糖0脂0卡。")
+    correct = SearchResult(
+        title="中金研报", url="https://c",
+        content=("2024年旺季，无糖即饮茶在即饮茶整体销售额占比28.2%，有糖茶占59.3%；"
+                 "到2026年同期，无糖份额抬到38.4%，有糖茶下滑至51.5%。"))
+    decoy = SearchResult(title="其他报告", url="https://d", content="某品类占比28.2%，头部集中。")
+    bot = _bare_bot(
+        all_materials=[wrong, correct, decoy], _chapter_ref_material_limit=3)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (wrong, correct, decoy)]
+    text = (
+        "2024年旺季，无糖即饮茶在即饮茶整体销售额占比28.2%，有糖茶占59.3%[1]；"
+        "到2026年同期，无糖份额抬到38.4%，有糖茶下滑至51.5%[1]。\n"
+    )
+    fixed = bot._rebind_chapter_citations(text, tm)
+    # 分号两侧同属一句且同一引用编号，联合约束唯一命中 [2]
+    assert "有糖茶占59.3%[2]" in fixed
+    assert "有糖茶下滑至51.5%[2]" in fixed
+
+
+def test_rebind_expands_candidates_beyond_chapter_tm():
+    wrong = SearchResult(title="商品页", url="https://w", content="东方树叶绿茶 0糖0脂0卡。")
+    correct = SearchResult(
+        title="马上赢监测", url="https://c",
+        content="2026年1-8月乌龙茶种新品铺市率约为0.5%。")
+    bot = _bare_bot(
+        all_materials=[wrong, correct], _chapter_ref_material_limit=2)
+    tm = [{"meta": {"material_id": wrong.material_id, "title": wrong.title, "content": wrong.content}}]
+    text = "据马上赢监测，乌龙茶种新品铺市率约为0.5%[1]。\n"
+    fixed = bot._rebind_chapter_citations(text, tm)
+    assert "约为0.5%[2]" in fixed
+
+
+def test_rebind_picks_smallest_index_for_identical_duplicate_materials():
+    wrong = SearchResult(title="商品页", url="https://w", content="无糖茶商品页。")
+    dup = SearchResult(
+        title="马上赢监测", url="https://c1",
+        content="2026年1-8月乌龙茶种新品铺市率约为0.5%。")
+    dup_again = SearchResult(
+        title="马上赢监测", url="https://c2",
+        content="2026年1-8月乌龙茶种新品铺市率约为0.5%。")
+    bot = _bare_bot(
+        all_materials=[wrong, dup, dup_again], _chapter_ref_material_limit=3)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (wrong, dup, dup_again)]
+    text = "乌龙茶种新品铺市率约为0.5%[1]。\n"
+    fixed = bot._rebind_chapter_citations(text, tm)
+    assert "约为0.5%[2]" in fixed
+
+
+def test_rebind_table_cell_uses_row_citation_consistency():
+    wrong = SearchResult(title="商品页", url="https://w", content="东方树叶绿茶 0糖0脂0卡。")
+    ambiguous = SearchResult(title="某行业观察", url="https://o", content="某新品份额约1%左右。")
+    right = SearchResult(
+        title="马上赢旺季观察", url="https://r",
+        content="2026年1-8月三得利乌龙茶种新品数值铺市率达1%以上，加权铺市率约5.5%。")
+    bot = _bare_bot(
+        all_materials=[wrong, ambiguous, right], _chapter_ref_material_limit=3)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (wrong, ambiguous, right)]
+    text = (
+        "| 三得利 | 乌龙茶种新品数值铺市率（2026年1-8月）[3] | 1%以上[1] | 马上赢全量门店模型[1] | [1] |\n"
+    )
+    fixed = bot._rebind_chapter_citations(text, tm)
+    # 单元格数值 1% 有多候选，行内已引用的 [3] 唯一核验，改绑 [3]
+    assert "1%以上[3]" in fixed
