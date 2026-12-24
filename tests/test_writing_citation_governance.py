@@ -429,3 +429,140 @@ def test_rebind_matches_number_phrase_without_qualifier_prefix():
     assert "突破20%[2]" in fixed
     assert "下滑10%-20%[2]" in fixed
     assert "约10%的正向增长[2]" in fixed
+
+
+def test_rebind_table_cell_splits_clauses_with_multiple_citations():
+    wrong = SearchResult(title="商品页", url="https://w", content="东方树叶绿茶 0糖0脂0卡。")
+    trend = SearchResult(
+        title="无糖即饮茶趋势", url="https://c",
+        content="三得利份额同比降1.04个百分点、销售额同比降17.45%；"
+                "康师傅份额同比降1.45个百分点、销售额同比降34.49%。")
+    other = SearchResult(
+        title="三得利研究", url="https://o",
+        content="三得利在乌龙茶线上占据心智，与农夫山泉合计占乌龙茶86.3%份额。")
+    bot = _bare_bot(
+        all_materials=[wrong, trend, other], _chapter_ref_material_limit=3)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (wrong, trend, other)]
+    text = (
+        "| 第二梯队 | 三得利、康师傅 | 三得利份额同比降1.04个百分点[1]、"
+        "销售额同比降17.45%[1]；康师傅份额同比降1.45个百分点[1]、"
+        "销售额同比降34.49%[1]；三得利在乌龙茶细分赛道保有核心阵地[3]，"
+        "与农夫山泉合计占乌龙茶86.3%份额[3] | [1] |\n"
+    )
+    fixed = bot._rebind_chapter_citations(text, tm)
+    assert "份额同比降1.04个百分点[2]" in fixed
+    assert "销售额同比降17.45%[2]" in fixed
+    assert "份额同比降1.45个百分点[2]" in fixed
+    assert "销售额同比降34.49%[2]" in fixed
+    # 原正确引用与无数字定性分句不改坏
+    assert "占乌龙茶86.3%份额[3]" in fixed
+    assert "保有核心阵地[3]" in fixed
+
+
+def test_rebind_table_cell_uses_unique_phrase_candidate_with_row_context():
+    source = SearchResult(
+        title="品类占比来源", url="https://1",
+        content="2026年Q3无糖即饮茶占比从5.60%升至7.15%，销售额增长12.16%。")
+    wrong = SearchResult(title="新品页", url="https://2", content="让茶联合八马推出无糖茶新品。")
+    decoy = SearchResult(title="其他观察", url="https://3", content="某类目同比增长16.1%。")
+    right = SearchResult(
+        title="冷柜里的中国饮料重构", url="https://4",
+        content="同期无糖即饮茶同比增长16.10%，是唯一两位数增长的主流品类。")
+    bot = _bare_bot(
+        all_materials=[source, wrong, decoy, right], _chapter_ref_material_limit=4)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (source, wrong, decoy, right)]
+    text = (
+        "| 品类占比 | 2026年Q3无糖即饮茶占比从5.60%升至7.15%[1]，"
+        "销售额增长12.16%[1]；同期同比增长16.10%[2] | "
+        "消费者报道[1]、冷柜里的中国饮料重构[2] |\n"
+    )
+    fixed = bot._rebind_chapter_citations(text, tm)
+    assert "同期同比增长16.10%[4]" in fixed
+    assert "销售额增长12.16%[1]" in fixed
+    assert "消费者报道[1]、冷柜里的中国饮料重构[2]" in fixed
+
+
+def test_rebind_table_cell_keeps_derived_value_and_correct_refs():
+    wrong = SearchResult(title="商品页", url="https://w", content="售价500ml*15瓶/89元。")
+    right = SearchResult(title="行业观察", url="https://r", content="该龙头份额86.3%。")
+    bot = _bare_bot(
+        all_materials=[wrong, right], _chapter_ref_material_limit=2)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (wrong, right)]
+    text = "| 梯队 | 5.9元/瓶[1] | 86.3%[2] |\n"
+    fixed = bot._rebind_chapter_citations(text, tm)
+    assert "5.9元/瓶[1]" in fixed
+    assert "86.3%[2]" in fixed
+
+
+def test_rebind_multi_uses_same_sentence_citation_when_candidates_ambiguous():
+    source = SearchResult(
+        title="无糖即饮茶趋势", url="https://a",
+        content="无糖即饮茶占比从5.60%升至7.15%，销售额增长12.16%。")
+    decoy = SearchResult(
+        title="果汁观察", url="https://b",
+        content="果汁品类销售额增长12.16%。")
+    unrelated = SearchResult(
+        title="新品发布", url="https://c", content="让茶联合八马推出无糖茶新品。")
+    bot = _bare_bot(
+        all_materials=[source, decoy, unrelated], _chapter_ref_material_limit=3)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (source, decoy, unrelated)]
+    text = (
+        "无糖即饮茶占比从5.60%升至7.15%[1]，是涨幅最突出的一个，"
+        "也是唯一实现同比增长的类目，销售额增长12.16%[3]。\n"
+    )
+    fixed = bot._rebind_chapter_citations(text, tm)
+    assert "销售额增长12.16%[1]" in fixed
+
+
+def test_rebind_multi_uses_same_sentence_citation_for_30_percent():
+    wrong = SearchResult(title="饮料行业上半年", url="https://a", content="某行业增速约20%。")
+    decoy = SearchResult(title="另一观察", url="https://b", content="某公司增速30.1%。")
+    right = SearchResult(
+        title="券商聚焦华泰证券", url="https://c",
+        content="农夫山泉26H1茶饮收入131.2亿元，同比增长30.1%。")
+    bot = _bare_bot(
+        all_materials=[wrong, decoy, right], _chapter_ref_material_limit=3)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (wrong, decoy, right)]
+    text = (
+        "从财务表现看，农夫山泉2026年上半年茶饮收入131.2亿元[3]，"
+        "同比+30.1%[1]，东方树叶持续领跑无糖茶行业[1]。\n"
+    )
+    fixed = bot._rebind_chapter_citations(text, tm)
+    assert "同比+30.1%[3]" in fixed
+
+
+def test_rebind_multi_does_not_borrow_unrelated_same_sentence_citation():
+    first = SearchResult(title="甲资料", url="https://a", content="甲为100亿元。")
+    second = SearchResult(title="丙资料", url="https://b", content="丙为30亿元。")
+    bot = _bare_bot(
+        all_materials=[first, second], _chapter_ref_material_limit=2)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (first, second)]
+    text = "甲为100亿元[1]，乙为20亿元[2]。\n"
+    fixed = bot._rebind_chapter_citations(text, tm)
+    assert "甲为100亿元[1]" in fixed
+    assert "乙为20亿元[2]" in fixed
+
+
+def test_rebind_composite_unit_source_rebinds_whole_sentence():
+    wrong = SearchResult(title="商品页", url="https://w", content="东方树叶绿茶 0糖0脂0卡。")
+    right = SearchResult(
+        title="券商聚焦", url="https://r",
+        content="农夫山泉26H1收入/归母净利润297.2/88.9亿元，同比+16.0%/+16.6%。")
+    bot = _bare_bot(
+        all_materials=[wrong, right], _chapter_ref_material_limit=2)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (wrong, right)]
+    text = (
+        "华泰证券研报显示，农夫山泉26H1收入297.2亿元、归母净利润88.9亿元，"
+        "同比分别增长16.0%和16.6%[1]。\n"
+    )
+    fixed = bot._rebind_chapter_citations(text, tm)
+    assert "收入297.2亿元" in fixed
+    assert "16.0%和16.6%[2]" in fixed
+    assert "[1]" not in fixed

@@ -624,14 +624,30 @@ def _extract_number_tokens(text: str) -> List[tuple]:
     # JSON 字段值常保留“100亿元[1]”；引用编号不是声明中的裸数值。
     # _CITATION_RE 在模块后部定义，运行调用时已完成初始化。
     normalized = _CITATION_RE.sub(" ", _normalize_numeric_text(text))
+    matched = []
     for m in _NUM_TOKEN_RE.finditer(normalized):
         try:
             value = float(m.group(1))
         except ValueError:
             continue
-        magnitude = m.group(2) or ""
+        matched.append([m, value, m.group(2) or "", m.group(3) or ""])
+    # “297.2/88.9亿元”这类 A/B 共用右侧单位的写法：让 A 继承 B 的量级与
+    # 单位；时间单位（2024/2025年）与无单位纯数不继承，避免日期误判。
+    for i in range(1, len(matched)):
+        prev_match, _, prev_magnitude, prev_unit = matched[i - 1]
+        cur_match, _, magnitude, raw_unit = matched[i]
+        if prev_magnitude or prev_unit:
+            continue
+        if normalized[prev_match.end():cur_match.start()].strip() not in ("/", "／"):
+            continue
+        if not (magnitude or raw_unit) or raw_unit in _TIME_SIGNATURES \
+                or raw_unit == "个月":
+            continue
+        matched[i - 1][2] = magnitude
+        matched[i - 1][3] = raw_unit
+    for m, value, magnitude, raw_unit in matched:
         compatible_unit, dimension, unit = _classify_numeric_unit(
-            m.group(3) or "", magnitude, normalized, m
+            raw_unit, magnitude, normalized, m
         )
         tokens.append((value, _NumericUnit(compatible_unit, dimension, unit)))
     return tokens
@@ -1035,6 +1051,95 @@ def _citation_indices_for_claim(
     )
     # 注意：此处不得提前按新边界返回。下面的局部片段、句末标点兼容和
     # 句首归因均为 HEAD 既有行为；严格边界只约束新增的全句末组回退。
+
+    def _indices_of(group):
+        return [
+            m.group(1) if m.group(1).startswith("mat_") else int(m.group(1))
+            for m in group
+        ]
+
+    # 数值后紧跟“括注+引用组”（如 88.7%（Q3线下零售口径）[1]）时，
+    # 该组直接修饰当前数值，优先于字符距离更近的前一组。
+    paren = re.match(r"\s*([（(〔])", text[anchor_end:])
+    if paren:
+        opener = paren.group(1)
+        opener_pos = anchor_end + paren.start(1)
+        closer = {"（": "）", "(": ")", "〔": "〕"}[opener]
+        close_pos = text.find(closer, opener_pos + 1)
+        if close_pos != -1:
+            inside = text[opener_pos + 1:close_pos]
+            if (len(inside) <= 60 and not _CITATION_RE.search(inside)
+                    and not re.search(r"[。！？!?；;\n|]", inside)):
+                pos = close_pos + 1
+                while pos < len(text) and text[pos].isspace():
+                    pos += 1
+                cite = _CITATION_RE.match(text, pos)
+                if cite:
+                    group = [cite]
+                    cur = cite
+                    for nxt in _CITATION_RE.finditer(text, cite.end()):
+                        if text[cur.end():nxt.start()].strip():
+                            break
+                        group.append(nxt)
+                        cur = nxt
+                    return _indices_of(group)
+
+    # 数值前有归因前缀（如 [5]所载“…” / 据[5]…）时，优先绑定归因引用组，
+    # 不让字符距离更近的后一事实引用抢占。
+    all_groups = []
+    current_group = [matches[0]]
+    for match in matches[1:]:
+        if not text[current_group[-1].end():match.start()].strip():
+            current_group.append(match)
+        else:
+            all_groups.append(current_group)
+            current_group = [match]
+    all_groups.append(current_group)
+    anchor_quote = next(
+        ((qs, qe) for qs, qe in _quoted_spans(text)
+         if qs <= anchor_start and anchor_end <= qe),
+        None,
+    )
+    attribution_group = None
+    for group in all_groups:
+        if group[-1].end() > anchor_start:
+            break
+        if any(m.start() >= group[-1].end() and m.end() <= anchor_start
+               for m in matches if m not in group):
+            continue
+        between = text[group[-1].end():anchor_start]
+        if re.search(r"[。！？!?；;\n|]", between):
+            continue
+        tail = text[anchor_end:]
+        if _CITATION_RE.match(text, anchor_end + len(tail) - len(tail.lstrip())):
+            # 数值后紧跟显式引用组时，由相邻组直接绑定。
+            continue
+        qualifies = False
+        if anchor_quote is not None:
+            qs, qe = anchor_quote
+            inner = [m for m in matches if qs <= m.start() and m.end() <= qe]
+            if not inner and group[-1].end() <= qs:
+                lead = text[group[-1].end():qs].strip()
+                if re.fullmatch(
+                        r"(?:的)?(?:所载|显示|披露|指出|称|表示|认为|发布|报告|"
+                        r"写明|标注|明确|统计|测算|估算|预测|预计|监测|研究|分析|"
+                        r"表明|数据)\s*[：:]?", lead):
+                    qualifies = True
+        if not qualifies:
+            prefix = text[:group[0].start()]
+            if re.search(r"(?:据|根据|依据|按照|援引|引自|综合)\s*$", prefix):
+                qualifies = True
+        if not qualifies:
+            after = text[group[-1].end():]
+            if re.match(
+                    r"^\s*[：:]?\s*(?:所载|显示|披露|指出|称|表示|认为|发布|报告|"
+                    r"写明|标注|明确|统计|测算|估算|预测|预计|监测|研究|分析|表明)",
+                    after):
+                qualifies = True
+        if qualifies:
+            attribution_group = group
+    if attribution_group is not None:
+        return _indices_of(attribution_group)
 
     previous_clause_start, clause_start, clause_end = _claim_clause_bounds(
         text, anchor_start, anchor_end

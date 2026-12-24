@@ -6750,6 +6750,18 @@ class FusionResearchBot:
                     phrases.add(phrase)
             return phrases
 
+        def _phrase_in_candidate(phrase, content_norm):
+            if phrase in content_norm:
+                return True
+            # “297.2/88.9亿元”这类共用单位写法：A 侧短语同样视为命中。
+            split = re.fullmatch(r"(\d+(?:\.\d+)?)(\D+)", phrase)
+            if not split:
+                return False
+            number, unit = split.groups()
+            return bool(re.search(
+                re.escape(number) + r"[/／]\d+(?:\.\d+)?"
+                + re.escape(unit), content_norm))
+
         def _pick_candidate(segment, tokens):
             keys = [self._citation_token_key(tok) for tok in tokens]
             matched = [
@@ -6762,7 +6774,8 @@ class FusionResearchBot:
             if phrases:
                 by_phrase = [
                     cand for cand in matched
-                    if all(phrase in re.sub(r"\s+", "", cand[2]) for phrase in phrases)
+                    if all(_phrase_in_candidate(
+                        phrase, re.sub(r"\s+", "", cand[2])) for phrase in phrases)
                 ]
                 if not by_phrase:
                     return None
@@ -6791,7 +6804,7 @@ class FusionResearchBot:
                 return match.group(0)
             return _CITATION_RE.sub(repl, segment)
 
-        def _repair_segment(segment, row_indices=None):
+        def _repair_segment(segment, row_indices=None, sentence_indices=None):
             matches = [
                 m for m in _CITATION_RE.finditer(segment)
                 if m.group(1).isdigit()
@@ -6805,15 +6818,18 @@ class FusionResearchBot:
             if not tokens or _cited_ok(indices, tokens):
                 return segment
             new_idx = _pick_candidate(segment, tokens)
-            if not new_idx and row_indices:
-                # 表格单元格数值多候选冲突时，若同一行其他单元格已引用且
-                # 唯一能核验该数值的编号，则按行内一致改绑。
-                row_matches = [
-                    idx for idx in row_indices
+            context_indices = row_indices or sentence_indices
+            has_metric_token = any(
+                _unit_signature(tok[1])[0] != "time" for tok in tokens)
+            if not new_idx and context_indices and has_metric_token:
+                # 多候选冲突时，若同句/同行已引用的编号唯一能核验本子句
+                # 全部数值，则按上下文一致改绑；纯日期子句不借上下文改绑。
+                context_matches = [
+                    idx for idx in context_indices
                     if str(idx) not in indices and _cited_ok([idx], tokens)
                 ]
-                if len(row_matches) == 1:
-                    new_idx = row_matches[0]
+                if len(context_matches) == 1:
+                    new_idx = context_matches[0]
             if not new_idx or str(new_idx) in indices:
                 return segment
             return _replace_refs(segment, set(indices), new_idx)
@@ -6824,8 +6840,13 @@ class FusionResearchBot:
                 if m.group(1).isdigit()
             })
 
-        def _repair_multi(sentence):
+        def _repair_multi(sentence, used_indices=None):
             """多引用组：先按分号分组，再按分句逐段修复；同组共享同一引用编号。"""
+            if used_indices is None:
+                used_indices = sorted({
+                    int(m.group(1)) for m in _CITATION_RE.finditer(sentence)
+                    if m.group(1).isdigit()
+                })
             local_changed = False
             groups = re.split(r"((?:[；;]))", sentence)
             for gi, group in enumerate(groups):
@@ -6833,7 +6854,8 @@ class FusionResearchBot:
                     continue
                 group_indices = _singular_indices(group)
                 if len(group_indices) == 1:
-                    new_group = _repair_segment(group)
+                    new_group = _repair_segment(
+                        group, sentence_indices=used_indices)
                     if new_group != group:
                         local_changed = True
                         groups[gi] = new_group
@@ -6845,12 +6867,43 @@ class FusionResearchBot:
                         part_indices = _singular_indices(part)
                         if len(part_indices) != 1:
                             continue
-                        new_part = _repair_segment(part)
+                        new_part = _repair_segment(
+                            part, sentence_indices=used_indices)
                         if new_part != part:
                             local_changed = True
                             clauses[ci] = new_part
                     groups[gi] = "".join(clauses)
             return "".join(groups), local_changed
+
+        def _repair_cell(cell, row_indices):
+            """表格单元格按分号/分句拆解，逐子句联合约束修复。"""
+            if len(_singular_indices(cell)) == 1:
+                repaired = _repair_segment(cell, row_indices=row_indices)
+                if repaired != cell:
+                    return repaired
+            pieces = re.split(r"((?:[；;]))", cell)
+            for gi, piece in enumerate(pieces):
+                if not piece or re.fullmatch(r"[；;]", piece):
+                    continue
+                piece_indices = _singular_indices(piece)
+                if not piece_indices:
+                    continue
+                if len(piece_indices) == 1:
+                    repaired = _repair_segment(piece, row_indices=row_indices)
+                    if repaired != piece:
+                        pieces[gi] = repaired
+                        continue
+                clauses = self._split_citation_clauses(piece)
+                for ci, part in enumerate(clauses):
+                    if not part or re.fullmatch(r"(?:[，,、]|-\s+)", part):
+                        continue
+                    if len(_singular_indices(part)) != 1:
+                        continue
+                    repaired = _repair_segment(part, row_indices=row_indices)
+                    if repaired != part:
+                        clauses[ci] = repaired
+                pieces[gi] = "".join(clauses)
+            return "".join(pieces)
 
         out_lines = []
         changed = False
@@ -6882,7 +6935,7 @@ class FusionResearchBot:
                     for i, cell in enumerate(cells):
                         if not cell.strip() or not _CITATION_RE.search(cell):
                             continue
-                        cells[i] = _repair_segment(cell, row_indices=row_hint)
+                        cells[i] = _repair_cell(cell, row_hint)
                     new_line = "|".join(cells)
                 if new_line != line:
                     changed = True

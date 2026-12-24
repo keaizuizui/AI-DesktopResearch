@@ -777,3 +777,78 @@ def test_fact_card_numbers_are_verified_when_content_is_polluted():
     assert by_value["80%"].meta["number_miss"] is False
     assert by_value["500亿元"].status == ClaimStatus.SUPPORTED
     assert by_value["500亿元"].meta["number_miss"] is False
+
+
+def test_composite_unit_shares_unit_across_slash_and_keeps_dates_unknown():
+    from shared.claim_ledger import (
+        _extract_number_tokens,
+        _numbers_match_tokens,
+        _unit_signature,
+    )
+
+    tokens = _extract_number_tokens(
+        "农夫山泉26H1收入/归母净利润297.2/88.9亿元，同比+16.0%/+16.6%。")
+    assert _numbers_match_tokens("297.2亿元", tokens) is True
+    assert _numbers_match_tokens("88.9亿元", tokens) is True
+    assert _numbers_match_tokens("297.2%", tokens) is False
+
+    year_tokens = _extract_number_tokens("2024/2025年行业规模持续扩容。")
+    assert _numbers_match_tokens("2024亿元", year_tokens) is False
+    assert _numbers_match_tokens("2025年", year_tokens) is True
+    assert not any(
+        _unit_signature(unit) == ("currency", "CNY")
+        for _, unit in year_tokens
+    )
+
+    plain_tokens = _extract_number_tokens("抽样比例1/2。")
+    assert all(_unit_signature(unit)[0] == "unknown"
+               for _, unit in plain_tokens)
+
+
+def test_citation_priority_for_attribution_prefix_and_parenthetical_note():
+    from shared.claim_ledger import _citation_indices_for_claim
+
+    sentence = (
+        "[5]所载“26H1份额超80%”与[1]所载“2026年Q3份额88.7%”"
+        "分属不同时间口径。"
+    )
+    assert _citation_indices_for_claim(sentence, "80%") == [5]
+    assert _citation_indices_for_claim(sentence, "88.7%") == [1]
+
+    annotated = (
+        "80%以上（上半年口径）[5]与87.8%（Q2口径）[16]、"
+        "88.7%（Q3线下零售口径）[1]之间差异源于统计口径不同。"
+    )
+    assert _citation_indices_for_claim(annotated, "80%") == [5]
+    assert _citation_indices_for_claim(annotated, "87.8%") == [16]
+    assert _citation_indices_for_claim(annotated, "88.7%") == [1]
+
+    assert _citation_indices_for_claim(
+        "据[5]披露，26H1份额超80%，其余品牌低于20%[1]。", "80%") == [5]
+    # 反向：跨事实/多引用组仍保持原安全边界，不误借后一事实引用。
+    assert _citation_indices_for_claim(
+        "甲为100亿元，乙为20亿元[2]，丙为30亿元[3]。", "100亿元") == []
+
+
+def test_extraction_prefers_attribution_and_parenthetical_citation_groups():
+    materials = [
+        _material("2026年Q3份额88.7%。", url="https://example.com/1"),
+        _material("无关来源。", url="https://example.com/2"),
+        _material("无关来源二。", url="https://example.com/3"),
+        _material("无关来源三。", url="https://example.com/4"),
+        _material("26H1份额超80%。", url="https://example.com/5"),
+    ]
+    claims = extract_claims_from_llm(
+        "[5]所载“26H1份额超80%”与[1]所载“2026年Q3份额88.7%”"
+        "分属不同时间口径。",
+        writer="test.attribution.priority",
+        ledger=ClaimLedger(),
+        materials=materials,
+    )
+    by_value = _claims_by_value(claims)
+    assert by_value["80%"].status == ClaimStatus.SUPPORTED
+    assert by_value["80%"].meta["citation_indices"] == [5]
+    assert by_value["80%"].meta["number_miss"] is False
+    assert by_value["88.7%"].status == ClaimStatus.SUPPORTED
+    assert by_value["88.7%"].meta["citation_indices"] == [1]
+    assert by_value["88.7%"].meta["number_miss"] is False
