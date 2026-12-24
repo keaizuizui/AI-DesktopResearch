@@ -221,14 +221,27 @@ class ResearchGUI:
         canvas = tk.Canvas(parent, bg=self.colors["bg"], highlightthickness=0, borderwidth=0)
         scrollbar = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=canvas.yview)
         frame = ttk.Frame(canvas)
-        frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+
+        def _sync_scrollregion(event=None):
+            width = canvas.winfo_width()
+            height = max(frame.winfo_reqheight(), frame.winfo_height())
+            if width > 1 and height > 1:
+                # 显式从 (0, 0) 起算，避免内容重排后滚动区域残留空白偏移
+                canvas.configure(scrollregion=(0, 0, width, height))
+            top, bottom = canvas.yview()
+            if top < 0 or bottom > 1:
+                canvas.yview_moveto(0.0)
+
+        frame.bind("<Configure>", _sync_scrollregion)
         window = canvas.create_window((0, 0), window=frame, anchor="nw")
         canvas._inner_window = window
+        canvas._inner_frame = frame
 
         def _sync_width(event=None):
             width = canvas.winfo_width()
             if width > 1:
                 canvas.itemconfigure(window, width=width)
+            _sync_scrollregion()
 
         # 页面第一次被选中时才映射 Canvas，<Configure> 不一定会再触发，需要 Map 兜底
         canvas.bind("<Configure>", lambda e: canvas.itemconfigure(window, width=e.width))
@@ -261,6 +274,11 @@ class ResearchGUI:
             canvas = self._scroll_canvases.get(str(widget))
             if canvas is not None:
                 canvas.yview_scroll(int(-event.delta / 120), "units")
+                top, bottom = canvas.yview()
+                if top < 0:
+                    canvas.yview_moveto(0.0)
+                elif bottom > 1:
+                    canvas.yview_moveto(max(0.0, 1.0 - (bottom - top)))
                 return
             widget = widget.master
 
@@ -451,7 +469,12 @@ class ResearchGUI:
                 window = getattr(canvas, "_inner_window", None)
                 if width > 1 and window:
                     canvas.itemconfigure(window, width=width)
-                    canvas.configure(scrollregion=canvas.bbox("all"))
+                    inner = getattr(canvas, "_inner_frame", None)
+                    height = max(inner.winfo_reqheight(), inner.winfo_height()) if inner else 1
+                    canvas.configure(scrollregion=(0, 0, width, max(1, height)))
+                    top, bottom = canvas.yview()
+                    if top < 0 or bottom > 1:
+                        canvas.yview_moveto(0.0)
             except Exception:
                 pass
 
