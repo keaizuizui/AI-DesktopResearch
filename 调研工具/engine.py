@@ -6747,7 +6747,6 @@ class FusionResearchBot:
         def _number_phrases(segment):
             phrases = set()
             for match in re.finditer(
-                    r"(?:超过|超|不足|约|近|达到|达|突破|低于|高于|接近|逾)?"
                     r"\d+(?:\.\d+)?\s*(?:%|个百分点|亿元|万元|元|亿|万|家|名|个|瓶|箱|天)",
                     segment):
                 phrase = re.sub(r"\s+", "", match.group(0))

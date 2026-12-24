@@ -406,3 +406,25 @@ def test_rebind_table_cell_uses_row_citation_consistency():
     fixed = bot._rebind_chapter_citations(text, tm)
     # 单元格数值 1% 有多候选，行内已引用的 [3] 唯一核验，改绑 [3]
     assert "1%以上[3]" in fixed
+
+
+def test_rebind_matches_number_phrase_without_qualifier_prefix():
+    wrong = SearchResult(title="商品页", url="https://w", content="东方树叶绿茶 0糖0脂0卡。")
+    right = SearchResult(
+        title="渠道洞察", url="https://r",
+        content="据中金《食品饮料行业终端渠道月度洞察》，2026年旺季苏打水跌幅突破20%，"
+                "果汁普遍下滑10%-20%，仅无糖茶保持正向增长。")
+    bot = _bare_bot(
+        all_materials=[wrong, right], _chapter_ref_material_limit=2)
+    tm = [{"meta": {"material_id": m.material_id, "title": m.title, "content": m.content}}
+          for m in (wrong, right)]
+    text = (
+        "据中金《食品饮料行业终端渠道月度洞察》，2026年旺季苏打水跌幅突破20%[1]，"
+        "果汁、运动饮料、传统有糖即饮茶普遍下滑10%-20%[1]，"
+        "大盘全线承压的环境下，只有无糖即饮茶稳住了约10%的正向增长[1]。\n"
+    )
+    fixed = bot._rebind_chapter_citations(text, tm)
+    # “达/约”等修饰前缀不应作为素材字面匹配条件，按数值+单位唯一命中改绑
+    assert "突破20%[2]" in fixed
+    assert "下滑10%-20%[2]" in fixed
+    assert "约10%的正向增长[2]" in fixed
