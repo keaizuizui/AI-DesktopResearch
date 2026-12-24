@@ -6974,10 +6974,10 @@ class FusionResearchBot:
         self._chapter_tm_map = {}
         self._cited_value_refs = {}
 
-        def _w1(idx, ch):
+        def _prepare_chapter_materials(idx, ch):
             if idx in existing:
                 logger.info(f"[任务状态] 第{idx+1}章已存在，复用已保存内容")
-                return idx, existing[idx]
+                return {"mode": "existing", "draft": existing[idx]}
             logger.info(f"--- 第{idx+1}/{len(chapters)}章：{ch['title']} ---")
             midx = ch.get("material_idxs", [])
             if midx:
@@ -7152,44 +7152,7 @@ class FusionResearchBot:
                     pass
 
             if len(tm) == 0:
-                if self.cfg.get("enable_ai_knowledge_fallback", True):
-                    logger.warning(
-                        f"[写作] 第{idx+1}章补搜{empty_attempts}次无素材，"
-                        f"改用 AI 训练知识填充（标题标注【AI训练知识】）"
-                    )
-                    draft = self._write_ai_knowledge_chapter(ch)
-                    if draft:
-                        self.global_context.update_from_chapter(draft, ch["title"], self.llm)
-                        self._persist_chapter(idx, draft)
-                        return idx, draft
-                    msg = (
-                        f"第{idx+1}章「{ch['title']}」补搜{empty_attempts}次无素材，"
-                        f"AI 知识填充两轮均未产出有效正文。"
-                        f"请在【控制面修改】输入关键词（逗号分隔），然后点击【补搜本章】重试"
-                    )
-                    logger.error(f"[写作] {msg}")
-                    if self._state_store:
-                        self._state_store.optional_failed("chapter_materials", RuntimeError(msg))
-                    return idx, (
-                        f"### {ch['title']}\n\n"
-                        f"> 本章补搜{empty_attempts}次仍无素材，AI 知识填充未产出有效正文。"
-                        f"请在【控制面修改】输入关键词（逗号分隔）后点击【补搜本章】重试。\n"
-                    )
-
-                msg = (
-                    f"第{idx+1}章「{ch['title']}」补搜{empty_attempts}次仍无素材，"
-                    f"且 AI 知识填充已关闭（enable_ai_knowledge_fallback=false）。"
-                    f"请在【控制面修改】输入关键词（用逗号分隔），例如："
-                    f"第{idx+1}章补搜 关键词1，关键词2，然后点击【补搜本章】重试"
-                )
-                logger.error(f"[写作] {msg}")
-                if self._state_store:
-                    self._state_store.optional_failed("chapter_materials", RuntimeError(msg))
-                return idx, (
-                    f"### {ch['title']}\n\n"
-                    f"> 本章补搜{empty_attempts}次仍无素材，AI 知识填充已关闭。"
-                    f"请在【控制面修改】输入关键词（逗号分隔）后点击【补搜本章】重试。\n"
-                )
+                return {"mode": "no_materials", "attempts": empty_attempts}
 
             mt = "\n".join([
                 f"{self._material_ref_label(m['meta'], i)} {self._claim_prefix(m['meta'])}{m['meta'].get('title','')}"
@@ -7228,6 +7191,21 @@ class FusionResearchBot:
 【资源信源】【本章推荐信源】仅作选材与可信度参考，不是素材；不得把其标题或描述改写成正文数字、比例或结论，正文数字只能来自【素材列表】并标 [n]。
 【自述素材】标[企业自述]的素材只用于描述友商在做什么，不得用于论证市场规模、增速或行业趋势；引用其数字须注明“企业自述”
 {dr}"""
+            return {
+                "mode": "ready",
+                "tm": tm,
+                "p": p,
+                "mt": mt,
+                "writer_tokens": writer_tokens,
+                "target_words": target_words,
+            }
+
+        def _generate_chapter_draft(idx, ch, prep):
+            if prep.get("mode") != "ready":
+                return {"kind": "skip", "draft": prep.get("draft")}
+            p = prep["p"]
+            writer_tokens = prep["writer_tokens"]
+            target_words = prep["target_words"]
             draft = self._sanitize_chapter_output(self._agent_call(
                 "writer", [{"role": "user", "content": p}],
                 max_tokens=writer_tokens))
@@ -7244,9 +7222,7 @@ class FusionResearchBot:
                     )
                     draft = self._write_ai_knowledge_chapter(ch)
                     if draft:
-                        self.global_context.update_from_chapter(draft, ch["title"], self.llm)
-                        self._persist_chapter(idx, draft)
-                        return idx, draft
+                        return {"kind": "ai_fallback", "draft": draft}
                 raise RuntimeError(f"第{idx+1}章正文生成失败（占位或空正文）：{draft[:80]}")
             # 返回校验：进入合理篇幅区间后不再为轻微差距整篇重写。
             try:
@@ -7293,6 +7269,62 @@ class FusionResearchBot:
                 if not self._is_placeholder_chapter(trimmed) \
                         and self._chapter_char_count(trimmed) >= target_words * 0.6:
                     draft = trimmed
+            return {"kind": "draft", "draft": draft}
+
+        def _finalize_chapter(idx, ch, prep, generated):
+            if prep.get("mode") == "existing":
+                return prep["draft"]
+            if prep.get("mode") == "no_materials":
+                empty_attempts = prep.get("attempts", 0)
+                if self.cfg.get("enable_ai_knowledge_fallback", True):
+                    logger.warning(
+                        f"[写作] 第{idx+1}章补搜{empty_attempts}次无素材，"
+                        f"改用 AI 训练知识填充（标题标注【AI训练知识】）"
+                    )
+                    draft = self._write_ai_knowledge_chapter(ch)
+                    if draft:
+                        self.global_context.update_from_chapter(draft, ch["title"], self.llm)
+                        self._persist_chapter(idx, draft)
+                        return draft
+                    msg = (
+                        f"第{idx+1}章「{ch['title']}」补搜{empty_attempts}次无素材，"
+                        f"AI 知识填充两轮均未产出有效正文。"
+                        f"请在【控制面修改】输入关键词（逗号分隔），然后点击【补搜本章】重试"
+                    )
+                    logger.error(f"[写作] {msg}")
+                    if self._state_store:
+                        self._state_store.optional_failed("chapter_materials", RuntimeError(msg))
+                    return (
+                        f"### {ch['title']}\n\n"
+                        f"> 本章补搜{empty_attempts}次仍无素材，AI 知识填充未产出有效正文。"
+                        f"请在【控制面修改】输入关键词（逗号分隔）后点击【补搜本章】重试。\n"
+                    )
+                msg = (
+                    f"第{idx+1}章「{ch['title']}」补搜{empty_attempts}次仍无素材，"
+                    f"且 AI 知识填充已关闭（enable_ai_knowledge_fallback=false）。"
+                    f"请在【控制面修改】输入关键词（用逗号分隔），例如："
+                    f"第{idx+1}章补搜 关键词1，关键词2，然后点击【补搜本章】重试"
+                )
+                logger.error(f"[写作] {msg}")
+                if self._state_store:
+                    self._state_store.optional_failed("chapter_materials", RuntimeError(msg))
+                return (
+                    f"### {ch['title']}\n\n"
+                    f"> 本章补搜{empty_attempts}次仍无素材，AI 知识填充已关闭。"
+                    f"请在【控制面修改】输入关键词（逗号分隔）后点击【补搜本章】重试。\n"
+                )
+            if generated.get("kind") == "ai_fallback":
+                draft = generated["draft"]
+                self.global_context.update_from_chapter(draft, ch["title"], self.llm)
+                self._persist_chapter(idx, draft)
+                return draft
+            tm = prep["tm"]
+            p = prep["p"]
+            mt = prep["mt"]
+            writer_tokens = prep["writer_tokens"]
+            target_words = prep["target_words"]
+            draft = generated["draft"]
+
             # 扩写后仍明显不足：预算允许时定向补搜一次并重写，避免章节空心化
             if self._chapter_char_count(draft) < target_words * 0.6 \
                     and self.cfg.get("enable_expand_gap_fill", True) and self.state.has_budget():
@@ -7343,6 +7375,7 @@ class FusionResearchBot:
                                 logger.info(f"[写作] 第{idx+1}章补搜重写后 {self._chapter_char_count(draft)} 字")
                 except Exception as e:
                     logger.warning(f"[写作] 第{idx+1}章定向补搜失败: {e}")
+            self._chapter_tm_map[idx] = tm
             # 所有扩写/重写完成后统一校验，避免未校验的替换稿直接落盘
             if self.cfg.get("enable_self_check_writing", True):
                 factchecked = self._sanitize_chapter_output(
@@ -7362,20 +7395,67 @@ class FusionResearchBot:
             # 编造核查改为全篇一次（_step_quality_check → _fabrication_check_all），
             # 不再逐章调用 LLM，避免 N 次调用和“只看前 15 条素材”的假阳性。
             # 对漏标引用的含数字分句/单元格做确定性补引（仅继承或唯一素材匹配，不改写内容）。
-            self._chapter_tm_map[idx] = tm
             draft = self._rebind_chapter_citations(draft, tm)
             draft = self._backfill_chapter_citations(draft, tm)
             self.global_context.update_from_chapter(draft, ch["title"], self.llm)
             self._persist_chapter(idx, draft)
-            return idx, draft
+            return draft
 
         # 重试时 chapters_md 可能已有部分内容，先清空，已落盘章节由 existing 复用
         self.chapters_md = []
-        for i, ch in enumerate(chapters):
-            with chapter_call_index(i + 1):
-                _, d = _w1(i, ch)
-            self.chapters_md.append(d)
-            self._merge_chapter_citation_refs(d)
+        try:
+            workers = int(self.cfg.get("chapter_write_workers", 3) or 3)
+        except (TypeError, ValueError):
+            workers = 3
+        workers = max(1, workers)
+        use_parallel = (
+            bool(self.cfg.get("enable_parallel_chapter_writing", False))
+            and workers > 1
+            and len(chapters) > 1
+        )
+        if not use_parallel:
+            for i, ch in enumerate(chapters):
+                with chapter_call_index(i + 1):
+                    prep = _prepare_chapter_materials(i, ch)
+                    generated = _generate_chapter_draft(i, ch, prep)
+                    d = _finalize_chapter(i, ch, prep, generated)
+                self.chapters_md.append(d)
+                self._merge_chapter_citation_refs(d)
+        else:
+            # 阶段 A（主线程串行）：素材解析/补面/定向补搜与 prompt 冻结
+            preps = []
+            for i, ch in enumerate(chapters):
+                with chapter_call_index(i + 1):
+                    preps.append(_prepare_chapter_materials(i, ch))
+
+            def _write_one(i, ch, prep):
+                with chapter_call_index(i + 1):
+                    return _generate_chapter_draft(i, ch, prep)
+
+            # 阶段 B（受控并发）：worker 仅做 writer 纯 LLM 生成
+            generated_list = [None] * len(chapters)
+            errors = {}
+            with ThreadPoolExecutor(
+                    max_workers=workers, thread_name_prefix="chapter-writer") as pool:
+                futures = [
+                    pool.submit(_write_one, i, ch, preps[i])
+                    for i, ch in enumerate(chapters)
+                ]
+                for i, future in enumerate(futures):
+                    try:
+                        generated_list[i] = future.result()
+                    except Exception as e:
+                        errors[i] = e
+            # join 后按章节序号抛出第一个异常，不静默吞错、不产生半截章节状态
+            if errors:
+                raise errors[min(errors)]
+
+            # 阶段 C（主线程按 idx 升序串行收口）：自检/审稿/引用/上下文/落盘/合并
+            for i, ch in enumerate(chapters):
+                with chapter_call_index(i + 1):
+                    d = _finalize_chapter(i, ch, preps[i], generated_list[i])
+                self.chapters_md.append(d)
+                self._merge_chapter_citation_refs(d)
 
         if not self.chapters_md or not any(c.strip() for c in self.chapters_md):
             raise RuntimeError("章节写作未产出任何内容")
