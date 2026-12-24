@@ -8634,6 +8634,72 @@ class FusionResearchBot:
         except (TypeError, ValueError):
             target_chars_per_page = 600
 
+        # 并发阶段：仅执行各章互不共享的 LLM 候选生成（含截断重试与异常捕获），
+        # 原始结果按章节顺序返回；snapshots/audit/日志在下方按原顺序串行处理。
+        raw_workers = cfg.get("editor_chapter_workers")
+        if raw_workers in (None, ""):
+            raw_workers = cfg.get("editor_chunk_workers")
+        try:
+            chapter_workers = max(
+                1, int(raw_workers if raw_workers not in (None, "") else 3)
+            )
+        except (TypeError, ValueError):
+            chapter_workers = 3
+        if getattr(self, "cfg", None) is None:
+            # 未挂载配置对象的轻量实例沿用串行，避免改变既有调用顺序。
+            chapter_workers = 1
+
+        def _generate_candidate(item):
+            idx, ch = item
+            if "【AI训练知识】" in (ch or ""):
+                return {"status": "ai_skipped"}
+            if len(ch) > 12000:
+                return {"status": "too_long_skipped"}
+            title_match = re.search(r"^###\s+(.+)$", ch, re.MULTILINE)
+            title = title_match.group(1).strip() if title_match else f"第{idx+1}章"
+            prompt = f"""【角色】资深商业报告总编辑
+【任务】只润色本章，不改变结构，不新增事实
+【保留清单】所有具体数据、引用标注、表格结构、专业术语必须原样保留
+【必须删除】AI套话、元叙述前缀、内部标记（[待填充]/[素材]等）、转义符（\\##、\\**）
+【输出要求】直接输出润色后的完整章节正文，必须以 ### {title} 开头，不要解释
+
+【本章内容】
+{ch}"""
+            response_meta: Dict[str, object] = {}
+            try:
+                max_tokens = self._editor_output_tokens(ch)
+                candidate = self._agent_call(
+                    "editor", [{"role": "user", "content": prompt}], max_tokens=max_tokens,
+                    chapter_index=idx + 1, response_meta=response_meta,
+                    reasoning_effort="none")
+                if response_meta.get("finish_reason") == "length":
+                    retry_meta: Dict[str, object] = {}
+                    retry_tokens = min(16000, max(max_tokens * 2, max_tokens + 2000))
+                    retry_candidate = self._agent_call(
+                        "editor", [{"role": "user", "content": prompt}], max_tokens=retry_tokens,
+                        chapter_index=idx + 1, response_meta=retry_meta,
+                        reasoning_effort="none")
+                    if retry_meta.get("finish_reason") != "length" and (retry_candidate or "").strip():
+                        candidate = retry_candidate
+                        response_meta = retry_meta
+                return {
+                    "status": "ok",
+                    "candidate": candidate,
+                    "response_meta": response_meta,
+                    "title": title,
+                }
+            except Exception as e:
+                return {"status": "agent_error", "error": e, "title": title}
+
+        items = list(enumerate(chapters))
+        if chapter_workers <= 1 or len(items) <= 1:
+            generated = [_generate_candidate(item) for item in items]
+        else:
+            with ThreadPoolExecutor(
+                max_workers=min(chapter_workers, len(items))
+            ) as pool:
+                generated = list(pool.map(_generate_candidate, items))
+
         # 原稿/候选正文只保留在内存；落盘 artifact 仅含字符数和引用统计。
         snapshots: List[Dict[str, object]] = []
         audit: Dict[str, object] = {
@@ -8675,6 +8741,7 @@ class FusionResearchBot:
         outline = getattr(self, "outline", None)
         outline_chapters = outline.get("chapters", []) if isinstance(outline, dict) else []
         for i, ch in enumerate(chapters):
+            result = generated[i]
             source_count = len(re.findall(r"\[\d+\]", ch or ""))
             try:
                 pages = max(1, int(outline_chapters[i].get("pages", 2) or 2))
@@ -8683,7 +8750,6 @@ class FusionResearchBot:
             target_chars = pages * target_chars_per_page
             target_threshold_chars = int(target_chars * target_length_ratio)
             before_chars = len(ch or "")
-            response_meta: Dict[str, object] = {}
             record: Dict[str, object] = {
                 "chapter_index": i + 1,
                 "source_citation_count": source_count,
@@ -8708,51 +8774,28 @@ class FusionResearchBot:
                 "original": ch,
                 "candidate": None,
             })
-            if "【AI训练知识】" in (ch or ""):
+            if result["status"] == "ai_skipped":
                 reviewed.append(ch)
                 ai_skipped += 1
                 finish_record(record, ch, "ai_skipped")
                 logger.info(f"[EditorAgent] 第{i+1}章为 AI 训练知识章节，跳过统稿以保留标注")
                 continue
-            if len(ch) > 12000:
+            if result["status"] == "too_long_skipped":
                 reviewed.append(ch)
                 skipped += 1
                 finish_record(record, ch, "too_long_skipped")
                 logger.warning(f"[EditorAgent] 第{i+1}章过长({len(ch)}字)，跳过统稿并保留原文")
                 continue
-            title_match = re.search(r"^###\s+(.+)$", ch, re.MULTILINE)
-            title = title_match.group(1).strip() if title_match else f"第{i+1}章"
-            prompt = f"""【角色】资深商业报告总编辑
-【任务】只润色本章，不改变结构，不新增事实
-【保留清单】所有具体数据、引用标注、表格结构、专业术语必须原样保留
-【必须删除】AI套话、元叙述前缀、内部标记（[待填充]/[素材]等）、转义符（\\##、\\**）
-【输出要求】直接输出润色后的完整章节正文，必须以 ### {title} 开头，不要解释
-
-【本章内容】
-{ch}"""
-            try:
-                max_tokens = self._editor_output_tokens(ch)
-                candidate = self._agent_call(
-                    "editor", [{"role": "user", "content": prompt}], max_tokens=max_tokens,
-                    chapter_index=i + 1, response_meta=response_meta,
-                    reasoning_effort="none")
-                if response_meta.get("finish_reason") == "length":
-                    retry_meta: Dict[str, object] = {}
-                    retry_tokens = min(16000, max(max_tokens * 2, max_tokens + 2000))
-                    retry_candidate = self._agent_call(
-                        "editor", [{"role": "user", "content": prompt}], max_tokens=retry_tokens,
-                        chapter_index=i + 1, response_meta=retry_meta,
-                        reasoning_effort="none")
-                    if retry_meta.get("finish_reason") != "length" and (retry_candidate or "").strip():
-                        candidate = retry_candidate
-                        response_meta = retry_meta
-                        snapshots[-1]["candidate"] = candidate
-            except Exception as e:
+            if result["status"] == "agent_error":
                 failures += 1
                 reviewed.append(ch)
                 finish_record(record, ch, "agent_error", rolled_back=True)
-                logger.warning(f"[EditorAgent] 第{i+1}章逐章统稿失败，保留原文: {e}")
+                logger.warning(
+                    f"[EditorAgent] 第{i+1}章逐章统稿失败，保留原文: {result['error']}")
                 continue
+            title = result["title"]
+            candidate = result["candidate"]
+            response_meta = result["response_meta"]
             snapshots[-1]["candidate"] = candidate
             record["candidate_chars"] = len(candidate or "")
             record["finish_reason"] = response_meta.get("finish_reason")

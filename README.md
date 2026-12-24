@@ -373,7 +373,7 @@ flowchart TD
 关键默认值与契约：
 
 - **上下文缓存观测（v1.3.0）**：`[LLMCall]` 事件与 usage 台账记录 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` 及 `prompt_cache_hit_ratio`（兼容 DeepSeek 顶层字段与 OpenAI `prompt_tokens_details.cached_tokens`，缺失记 `not_recorded`）；旧的 `CachedPromptBuilder` 统计已移除（其返回值原本被丢弃）。章节写作稳定规则保留在 user 消息中（A1「稳定规则移入 system」在兼容接口实测 writer 命中为 0 且未提速，已回退）。
-- **分片统稿并发（C7）**：大报告 EditorAgent 分片统稿由 `editor_chunk_workers`（默认 3）并发执行，保序返回；设为 `1` 可回退串行。其他统稿路径不变。
+- **统稿并发（C7 / C7b）**：大报告 EditorAgent 分片统稿由 `editor_chunk_workers`（默认 3）并发执行，保序返回；设为 `1` 可回退串行。章节数不匹配时回退的逐章统稿，各章候选生成由 `editor_chapter_workers`（默认取 `editor_chunk_workers`，默认 3）并发执行，校验/回退/审计仍按原章节顺序串行；设为 `1` 可回退串行。
 
 - **GPTR query 硬上限 1500 字**（服务端 `ResearchRequest.query` 与桌面端 `GPTR_QUERY_HARD_LIMIT` 同步）；任务书正文上限 1492（含 `【研究任务书】` 前缀总长 ≤1500），给 LLM 的提示软目标 1000；普通外部查询仍按 400 字截断。这个 1500 是本项目自建服务端的请求校验，不是 GPTR 模型限制。
 - **Phase 6 两个开关默认关闭**（`gptr_brief_translation_enabled=false`、`gptr_tail_governance_enabled=false`）：翻译层把层/实体组转成 6 小节自然语言任务书；尾巴治理把 GPTR context 解析为结构化 sources/usage/meta；关闭时行为与旧版一致。
@@ -476,7 +476,7 @@ python test_engine.py --quick
 python -m unittest test_audit_fixes -v   # 在 调研工具/ 目录内运行
 ```
 
-新增的 `tests/` 覆盖预算、恢复、素材身份、引用归因、缓存、输入防护、GPTR 服务、CLI、章节有效性、查询守卫、浏览器工作线程、原文库、STORM 审稿、深爬选页与引用改绑，以及 Phase 1–6 的 Provider、分解计划、三层超深度、缺口/用量台账、翻译层与尾巴治理。全量离线回归在 **Windows 主检出实测为 1479 项通过、4 项跳过、2 项子测试通过**；**Linux 实测约 1398 项通过、1 项跳过**（平台相关跳过与平台断言收集存在差异，以本机 `pytest` 输出为准，不是测试缺失）。跳过项仅因当前账户没有创建 Windows 符号链接的权限，具备权限的环境会执行对应安全断言。另通过历史引擎、22 项综合回归、11 项守卫和 14 项审计自测。默认使用 mock/临时状态，不调用真实 API、不启动 Ollama、不访问网络。完整真实端到端调研需要配置 Key 与本机服务；`test_broad_research.py` 是手动实时脚本，不属于默认离线测试。
+新增的 `tests/` 覆盖预算、恢复、素材身份、引用归因、缓存、输入防护、GPTR 服务、CLI、章节有效性、查询守卫、浏览器工作线程、原文库、STORM 审稿、深爬选页与引用改绑，以及 Phase 1–6 的 Provider、分解计划、三层超深度、缺口/用量台账、翻译层与尾巴治理。全量离线回归在 **Windows 主检出实测为 1482 项通过、4 项跳过、2 项子测试通过**；**Linux 实测约 1398 项通过、1 项跳过**（平台相关跳过与平台断言收集存在差异，以本机 `pytest` 输出为准，不是测试缺失）。跳过项仅因当前账户没有创建 Windows 符号链接的权限，具备权限的环境会执行对应安全断言。另通过历史引擎、22 项综合回归、11 项守卫和 14 项审计自测。默认使用 mock/临时状态，不调用真实 API、不启动 Ollama、不访问网络。完整真实端到端调研需要配置 Key 与本机服务；`test_broad_research.py` 是手动实时脚本，不属于默认离线测试。
 
 v1.2.3 已用真实 GUI 任务的素材副本完成写作/恢复复测：坏章不再进入最终报告，引用不再集中堆积，GUI 正确显示质量警告，精炼版正常生成。该次复测的确定性门禁仍未通过，说明“结构完整”和“来源支持率达标”是两件事；关键数据仍需人工复核。
 

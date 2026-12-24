@@ -424,7 +424,7 @@ AI 在这个范围内决定叙事顺序、段落节奏、表格组织、案例�
 - 写作后处理：`_rebind_chapter_citations` 对错位引用做确定性改绑（所引素材不能核验分句全部数值、且候选唯一可核验时才改绑，含跨分号联合约束、全池编号素材候选、同文重复取最小、表格行内一致）；`_backfill_chapter_citations` 对漏标分句/单元格做同章继承或唯一匹配补引；推算值、虚构数值与多候选冲突保持原样，交质量门禁暴露；
 - 章节字数超过目标 1.15 倍时自动精简一次，保留数据、引用与案例要素，只删重复论述；
 - 骨架不得包含「附：」开头或检索计划、搜索批次、使用说明类章节；用户未提风险时不得新增风险章节。
-- 上下文缓存观测与分片统稿：`[LLMCall]` 事件与用量台账记录 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` / `prompt_cache_hit_ratio`（缺失记 `not_recorded`，不填 0）；章节写作稳定规则保留在 user 消息（稳定规则移入 system 的 A1 实测在兼容接口无 writer 命中收益，已回退）。大报告 `EditorAgent` 分片统稿按 `editor_chunk_workers`（默认 3）并发执行并保序拼接，设为 `1` 可回退串行。
+- 上下文缓存观测与分片统稿：`[LLMCall]` 事件与用量台账记录 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` / `prompt_cache_hit_ratio`（缺失记 `not_recorded`，不填 0）；章节写作稳定规则保留在 user 消息（稳定规则移入 system 的 A1 实测在兼容接口无 writer 命中收益，已回退）。大报告 `EditorAgent` 分片统稿按 `editor_chunk_workers`（默认 3）并发执行并保序拼接，设为 `1` 可回退串行；逐章统稿兜底的各章候选生成按 `editor_chapter_workers`（默认取 `editor_chunk_workers`，默认 3）并发执行，校验/回退/审计仍按原章节顺序串行，设为 `1` 可回退串行。
 
 代码会清理常见的 AI 前缀、内部标记（`[待填充]`、`[素材]`）和转义符号。
 

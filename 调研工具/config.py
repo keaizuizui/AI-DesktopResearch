@@ -628,6 +628,7 @@ DEFAULT_CONFIG = {
     "editor_chunk_words": 5000,
     "editor_overlap_words": 200,
     "editor_chunk_workers": 3,
+    "editor_chapter_workers": 3,
     # 并行去噪：按下标回填，结果与串行一致
     "enable_parallel_denoise": True,
     "denoise_max_workers": 3,
