@@ -231,7 +231,7 @@ output_dir/任务状态/<task_id>/
 2. **批次搜索**：按 `search_batches` 逐批执行。每批包含若干查询，批内按 `max_iterations` 迭代，每条查询取 `max_search_results` 个结果。默认 `batch_search_targeted=true` 时只保留 GPTR 未覆盖的批次查询（全部被覆盖时保留首个批次）；`enable_batch_search=false` 可关闭本地批次。主搜索（GPTR/批次/深爬等）不占用补搜预算，补搜/事实核查才扣减 `max_search_budget`。
 3. **STORM 辩论**：默认关闭（`enable_storm_debate=false`），可在【配置 → 功能配置】勾选。打开后模拟支持者/质疑者/旁观者三方，生成 6–8 条多角度查询，每条取 2 个结果；主搜索阶段不占补搜预算，但会额外消耗搜索调用。
 4. **跨源去重**：按 URL 去重。
-5. **深度抓取**：`enable_deep_scrape=true` 时按 `deep_scrape_selection_strategy` 选 Top N：默认 `need_full_gptr` 优先正文短/摘要级（<2000 字）+ GPTR 素材 + 数据密度，并做同页 fragment 去重、选前安全+robots 预检（`deep_scrape_precheck_robots=true`，拒绝页不占 Top N）；DeepSeek Fetch 失败时可用 Playwright 补抓；抓取全文写入本地原文库（`original_library_enabled=true`，3 天 TTL、默认任务内隔离，Meili 同步由 `original_library_meili_enabled` 控制）。
+5. **深度抓取**：`enable_deep_scrape=true` 时按 `deep_scrape_selection_strategy` 选 Top N：默认 `need_full_gptr` 优先正文短/摘要级（<2000 字）+ GPTR 素材 + 数据密度，并做同页 fragment 去重、选前安全+robots 预检（`deep_scrape_precheck_robots=true`，拒绝页不占 Top N）；DeepSeek Fetch 失败时可用 Playwright 补抓；抓取全文写入本地原文库（`original_library_enabled=true`，3 天 TTL、默认任务内隔离，Meili 同步由 `original_library_meili_enabled` 控制）。章节素材不足（`< expand_min_materials`）时按 `original_library_retrieval_enabled=true`、`original_library_retrieval_top_k=3` 从当前任务原文库检索片段补面，不耗搜索预算。
 6. **STORM 三视角审稿**：默认关闭（`enable_storm_review=false`），可在【配置 → 功能配置】勾选；开启后在质量检查阶段按章节生成审稿问题写入 `storm_review.json`，同时登记缺口账本（`source_stage=storm_review`、`deferred/advise_only`），不自动搜索/不改正文。
 7. **声明登记**：把搜索素材登记到声明账本，供后续来源附录使用。
 
@@ -413,6 +413,8 @@ GUI 下展示一页**推断摘要确认**：列出系统自行处理的项和理
 
 章节按大纲顺序串行写作，保证跨章上下文一致；每章写完立即落盘，失败可重试。
 
+章节素材不足（`< expand_min_materials`）时，在定向补搜之前先尝试从本地原文库检索 Top 3 片段补面（`original_library_retrieval_enabled` 默认开、`original_library_retrieval_top_k=3`，默认只读当前任务、3 天 TTL，不耗搜索预算）；新增片段仍按正常素材准入进入本章 `tm`，若仍不足再触发定向补搜。
+
 ### 7.3 素材分层注入是什么
 
 素材达到 10 条时自动启用：
@@ -443,6 +445,8 @@ AI 在这个范围内决定叙事顺序、段落节奏、表格组织、案例�
 - 案例具备四要素，严禁套话和元叙述；
 - 素材达到 3 条以上时，至少 5 个具体数字、2 个品牌名、1 个案例；
 - 标注 `[企业自述]` 的素材只能描述"友商在做什么"，不得用于论证市场规模、增速或趋势；引用其数字必须注明"企业自述"；
+- 引用治理：每个含数字的分句、并列项（逗号/顿号分隔）、列表项（`-`）和表格单元格都必须紧邻标 `[n]`，禁止只在整句/整行末尾标一个引用覆盖多个分句；只能引用素材原文出现的字面数值及其单位，禁止在正文和表格中自行做算术、换算、求差、求和、乘除、倍数或派生百分比（如按售价与规格折算单瓶价格、两个百分比相减、两年相除算增速）；素材已明确给出的测算结果才可写“据[n]测算”并带 `[n]`，无法绑定来源或需自行推算的假设/估算改用定性表述（如“数倍”“显著下降”）；
+- 写作后处理：`_rebind_chapter_citations` 对错位引用做确定性改绑（所引素材不能核验分句全部数值、且候选唯一可核验时才改绑，含跨分号联合约束、全池编号素材候选、同文重复取最小、表格行内一致）；`_backfill_chapter_citations` 对漏标分句/单元格做同章继承或唯一匹配补引；推算值、虚构数值与多候选冲突保持原样，交质量门禁暴露；
 - 章节字数超过目标 1.15 倍时自动精简一次，保留数据、引用与案例要素，只删重复论述；
 - 骨架不得包含「附：」开头或检索计划、搜索批次、使用说明类章节；用户未提风险时不得新增风险章节。
 
@@ -523,7 +527,9 @@ AI 在这个范围内决定叙事顺序、段落节奏、表格组织、案例�
 
 最终缺口补搜发生在章节定稿之后，新增素材进入素材库并记录缺口，但**不会自动回头重写已定稿章节**。它用于收尾补证和给人工复核提供线索。
 
-> **Phase 4 缺口账本与策略键**：四个补搜入口（计划级补搜、章节 EXPAND、去噪、最终缺口）统一记入 `gap_ledger` 账本（`artifacts/gap_ledger.json`，`need_id` 经 `search_calls.json` 透传），素材未被消费时显式标 `deferred(not_consumed)` 并在 `coverage_notes` 提示。`final_gap_strategy` 默认 `append_only`（与现状一致）；显式设为 `advise_only` 时最终缺口只输出缺口清单与建议 query、不搜索不扣预算；`staged_rewrite` 仅枚举拒绝（未启用，不自动回写正文）。`supplement_reserve_budget` 默认 0（关闭），大于 0 时常规 GPTR 回退、批次搜索、STORM、深爬与超深度 GPTR 端口都受保留额度守卫约束，最多消耗 `余额 - reserve`，为写作期补搜保留额度。`usage_ledger_enabled` 默认 false，开启后用量/费用 Token 台账才落盘（缺失或零费用记 `not_recorded`，不填 0）。
+> **Phase 4 缺口账本与策略键**：四个补搜入口（计划级补搜、章节 EXPAND、去噪、最终缺口）统一记入 `gap_ledger` 账本（`artifacts/gap_ledger.json`，`need_id` 经 `search_calls.json` 透传），素材未被消费时显式标 `deferred(not_consumed)` 并在 `coverage_notes` 提示。`final_gap_strategy` 默认 `append_only`（与现状一致）；显式设为 `advise_only` 时最终缺口只输出缺口清单与建议 query、不搜索不扣预算；`staged_rewrite` 仅枚举拒绝（未启用，不自动回写正文）。`usage_ledger_enabled` 默认 false，开启后用量/费用 Token 台账才落盘（缺失或零费用记 `not_recorded`，不填 0）。
+
+> **预算语义（v1.3.0 收口）**：`max_search_budget` 只约束补搜环节（计划级/章节级/去噪/最终缺口补搜与事实核查补搜）；主搜索/GPTR/批次搜索/实体预处理/STORM/深爬/超深度端口通过 `SearchManager.supplement_budget_exempt()` 免扣预算。`supplement_reserve_budget` 默认 0；开启后在写前批次/深度搜索期间临时下调预算以暂存补搜保留额度，退出时原样归还，不引入第二套预算状态机。
 
 ### 8.5 什么时候停
 
@@ -609,8 +615,10 @@ AI 在这个范围内决定叙事顺序、段落节奏、表格组织、案例�
 声明判定分三步：
 
 1. 句子里有没有有效 `[n]`：没有编号或编号越界 → `unsupported`；
-2. 有 `[n]` 时，声明里的数值是否能在对应素材原文找到：先去千分位和全角差异，亿/万/千按量级换算，普通数值允许 2% 相对误差，百分比放宽到 5% 或 0.5 个百分点；命中 → `supported`；
+2. 有 `[n]` 时，声明里的数值是否能在对应素材原文找到：先去千分位和全角差异，亿/万/千按量级换算，普通数值允许 2% 相对误差，百分比放宽到 5% 或 0.5 个百分点；命中 → `supported`。核验文本合并素材的 `content` 与 `fact_card`（非空且未包含于正文时追加），与写作层素材口径一致；`fact_card` 含该数字而正文被截断/污染时不再误判未命中；
 3. 编号有效但数值找不到 → `inferred` 并标记 `number_miss`，含义是"引了来源，但原文没有这个数"。
+
+**引用改绑（写作层后处理，不放宽门禁）**：`_rebind_chapter_citations` 仅在所引素材无法核验分句全部数值、且候选素材唯一精确覆盖时改绑：候选池为全池编号素材（受 `_chapter_ref_material_limit` 约束，章节 `tm` 快照优先）；同一句共享同一引用编号时不按分号拆断，保留跨分号联合数值约束；同文重复条目取最小编号；表格单元格多候选冲突时若同行其他单元格已引用且唯一可核验则按行内一致改绑；数值短语按“数值+单位”核心匹配，不把“达/约/突破”等修饰前缀当作字面条件。推算值、虚构数值、多候选冲突保持原样，继续由 `quality_gate` 以 `number_miss` 暴露。
 
 相同数值出现在不同句子或事实中时，会按各自的事实锚点和引用组分别登记，不再因数值重复而跳过第二处 `[99]` 等非法引用。货币、数量单位与数值分类器共用识别集合，覆盖欧元、港币、辆、名、套等；同章存在其他数字时，这些单位的声明也不会绕过门禁。不含数值的定性结论只校验编号。因此 `QualityGate.run_gate()` 的 summary 分三档：无来源 / 数值未命中 / 被质疑。
 
@@ -841,7 +849,8 @@ AI 不可以：
 - **自定义报告提示词（`gptr_custom_prompt`）**：桌面 `DEFAULT_CONFIG` 默认空串，透传前 strip 并限长 2000 字，仅非空时在 GPTR 请求 `config` 中新增 `custom_prompt` 键（空串不新增键，默认请求快照不变）；服务端仅在 `report_type=custom_report` 时使用，其他报告类型忽略。
 - **Phase 6 默认关闭**：`gptr_brief_translation_enabled=false` 时仍用旧的精简查询/模板简报；开启后翻译层输出 6 小节自然语言任务书（研究目标、必须回答的问题、必须找到的数据点、重点对象与范围、排除项、建议信源），校验禁词与字数，失败降级回退。`gptr_tail_governance_enabled=false` 时仍按旧方式解析 context；开启后 GPTR 服务返回结构化 `sources/usage/meta/visited_urls`，尾巴素材经相关性过滤（实体层保留企业名放行）后入池。默认开启需多任务多轮 A/B 后再决定。
 - **GPTR 信源评估（`resource_report`）消费链**：`gptr_resource_report_enabled` 默认 `true`（关闭时请求不新增任何键）。主报告不是 `resource_report` 时，worker 在同一研究上下文额外调用一次 `write_report` 生成信源评估报告（不重复检索），脱敏写入 `artifacts.resource_report_text`；`gptr_resource_report_words` 默认 1200（服务端 300-3000），`gptr_resource_report_timeout` 默认 120 秒（服务端 1-600），失败/超时只记录 `resource_report_error` 不影响主报告；主 `report_type=resource_report` 时直接复用主报告。桌面落盘 `后台调试/gptr_resource_report.md` 与 `后台调试/gptr_resource_sources.json`（URL/标题/来源类型/可靠性/推荐星级/相关性/贡献/风险/口径提示/缺口；超深度按层合并去重），并消费到三处：① ≤800 字信源推荐摘要注入大纲提示词；② 章节写作按主题注入“本章推荐信源”（仅作选材/可信度参考，不是素材，不得直接引用其中数字）；③ 按 URL 宽松指纹（忽略 scheme/query）或标题匹配素材，按推荐星级提升 `llm_score/tier/reliability/confidence`（只升不降、不删除）并用于章节素材稳定重排。恢复/回炉场景从磁盘懒加载；超深度层缓存新增 `resource_report_text` 字段并兼容旧缓存。
-- **Phase 4 策略**：`gap_ledger` 记录四个补搜入口的缺口终态（`resolved/deferred/rejected`）与素材归因；`final_gap_strategy` 默认 `append_only`，`advise_only` 只给建议不搜索，`staged_rewrite` 未启用；`supplement_reserve_budget` 默认 0，开启后写前搜索不得耗尽写作期保留额度；`usage_ledger_enabled` 默认 false，缺失/零费用记 `not_recorded` 不填 0。
+- **Phase 4 策略**：`gap_ledger` 记录四个补搜入口的缺口终态（`resolved/deferred/rejected`）与素材归因；`final_gap_strategy` 默认 `append_only`，`advise_only` 只给建议不搜索，`staged_rewrite` 未启用；`supplement_reserve_budget` 默认 0，开启后写前批次/深度搜索期间临时暂存补搜保留额度（退出归还，主搜索/GPTR 走补搜豁免）；`usage_ledger_enabled` 默认 false，缺失/零费用记 `not_recorded` 不填 0。
+- **v1.3.0 默认值收口**：`batch_search_targeted=true`（批次只补 GPTR 未覆盖查询）；`enable_storm_debate=false`、`enable_storm_review=false`（STORM 只作可选审稿/重排实验，不改正文）；`deep_scrape_selection_strategy=need_full_gptr`、`deep_scrape_precheck_robots=true`（拒绝页不占 Top N）；`original_library_enabled=true`、`_ttl_days=3`、`original_library_retrieval_enabled=true`、`_top_k=3`（任务内隔离）；`ultra_gptr_tail_enabled=false`；质量门禁判定与阈值不放宽，写作层以 prompt 禁算术与确定性改绑/补引降低 `number_miss`。
 - **密度深挖归因**：`search_density` 要求 LLM 为每条查询标注 `gaps` 下标并透传到结果；引擎按缺口下标归因素材，未标注时兼容旧行为。
 - **已知边界**：`engine.py` 仍是单体；`search.py` 同时承担搜索/抓取/GPTR 生命周期；遗留 V15 超深度管线（CLI `--mode deep`）与 GUI 新三层引擎分叉；页数是写作预算而非 Word 排版页数；成本估算依赖配置常数而非真实账单。
 

@@ -89,7 +89,7 @@ def ensure_ultra_pages(mode, pages, threshold=ULTRA_MIN_PAGES_DEFAULT):
 class ResearchGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("小醉桌面研究 v1.2.4")
+        self.root.title("小醉桌面研究 v1.3.0")
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
         win_w = min(1450, max(1000, screen_w - 40))
