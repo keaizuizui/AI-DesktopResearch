@@ -347,8 +347,6 @@ class ResearchGUI:
         self.start_btn = ttk.Button(left, text="开始生成", command=self.on_start, style="Accent.TButton")
         self.start_btn.pack(fill=tk.X, pady=8)
 
-        self.confirm_fw_btn = ttk.Button(left, text="确认框架并执行", command=self.on_confirm_framework)
-
         # 任务恢复：不做批量队列，失败任务单独重试
         self.retry_btn = ttk.Button(left, text="重试上次任务", command=self.on_retry_last_task)
         self.retry_btn.pack(fill=tk.X, pady=(0, 8))
@@ -1271,9 +1269,6 @@ class ResearchGUI:
         elif self.waiting_state == 'plan':
             self.plan_result = None
             self.plan_event.set()
-        elif self.waiting_state == 'framework_confirm':
-            self.outline_action = "framework_confirm"
-            self.outline_event.set()
         else:
             messagebox.showwarning("提示", "当前状态不支持此操作")
             return
@@ -1330,18 +1325,6 @@ class ResearchGUI:
         self.set_status("补搜执行中...")
         self.set_progress(True)
 
-    def on_confirm_framework(self):
-        """框架确认后继续执行"""
-        if self.waiting_state == 'framework_confirm':
-            self.outline_action = "framework_confirm"
-            self.outline_text = ""
-            self.outline_event.set()
-            self.waiting_state = None
-            self.set_status("框架已确认，开始执行...")
-            self.set_progress(True)
-        else:
-            messagebox.showwarning("提示", "当前状态不支持框架确认")
-
     # ---------- 阻塞等待接口（供引擎调用） ----------
     def wait_for_task(self) -> str:
         self.start_event.wait()
@@ -1383,17 +1366,6 @@ class ResearchGUI:
         self.feedback_entry.delete("1.0", tk.END)
         self.feedback_entry.focus()
 
-    def wait_for_framework_confirm(self, framework_text: str):
-        """展示框架并等待用户确认"""
-        self.waiting_state = 'framework_confirm'
-        self.outline_action = None
-        self.outline_text = ""
-        self._safe_ui(lambda: self._show_framework_confirm(framework_text))
-        self.outline_event.wait()
-        self.outline_event.clear()
-        self._safe_ui(self._hide_framework_confirm)
-        return self.outline_action
-
     def wait_for_outline_controls(self, outline_text: str):
         self.waiting_state = 'outline_controls'
         self.outline_action = None
@@ -1402,21 +1374,6 @@ class ResearchGUI:
         self.outline_event.wait()
         self.outline_event.clear()
         return self.outline_action, self.outline_text
-
-    def _show_framework_confirm(self, framework_text):
-        """展示解析后的框架，等待用户确认"""
-        self.outline_text_widget.delete("1.0", tk.END)
-        self.outline_text_widget.insert(tk.END, framework_text)
-        self.outline_text_widget.see("1.0")
-        self.notebook.select(self.outline_tab)
-        self.status_label.config(text="请确认调研框架...")
-        self.progress.stop()
-        self.start_btn.config(state=tk.DISABLED)
-        self.confirm_fw_btn.pack(fill=tk.X, pady=2, before=self.start_btn)
-
-    def _hide_framework_confirm(self):
-        """隐藏框架确认按钮；开始按钮保持原位，由主流程结束后恢复。"""
-        self.confirm_fw_btn.pack_forget()
 
     def _show_outline_controls(self, outline_text):
         self.outline_text_widget.delete("1.0", tk.END)
