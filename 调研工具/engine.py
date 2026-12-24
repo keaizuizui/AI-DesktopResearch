@@ -78,9 +78,6 @@ from material_synthesizer import (
     MaterialSynthesizer, MaterialClusterer, MaterialCluster, SynthesisReport,
     create_clusters_from_materials,
 )
-from framework_loader import (
-    ResearchFramework, load_framework_from_text,
-)
 from task_state import TaskStateStore, StageFailed, stage_label
 
 # 搜索路线调度
@@ -10681,231 +10678,6 @@ class FusionResearchBot:
         logger.info(f"[参考文献] 生成{len(refs)}条来源")
         return md
 
-    def _format_framework_for_display(self, fw: ResearchFramework) -> str:
-        lines = ["=" * 62, "  超深度调研框架", "=" * 62, ""]
-        if fw.industry_name:
-            lines.append(f"  行业：{fw.industry_name}")
-        if fw.industry_definition:
-            lines.append(f"  定义：{fw.industry_definition[:120]}...")
-        lines.append(f"  来源：{fw.source_file or '框架涌现'}")
-        lines.append(f"  企业数量：{len(fw.entities)}家 | 维度：{len(fw.dimensions)}个 | 批次：{len(fw.search_batches)}批")
-        lines.append(f"  数据口径：{'已声明' if fw.口径_declaration else '未声明'}")
-        lines.append("")
-        if fw.entities:
-            lines.append("  【实体清单】")
-            for ent in fw.entities[:15]:
-                t = ent.get('tier','')
-                lines.append(f"    - {ent['name']}{' ('+t+')' if t else ''}")
-            if len(fw.entities) > 15:
-                lines.append(f"    ... 共{len(fw.entities)}家")
-        if fw.dimensions:
-            lines.append("\n  【调研维度】")
-            for d in fw.dimensions[:8]:
-                lines.append(f"    - {d.get('name','')}: {d.get('description','')[:120]}")
-        lines.append("\n" + "=" * 62)
-        lines.append("  请确认框架后点击【确认框架并执行】")
-        display = "\n".join(lines)
-        try:
-            ctrl_path = os.path.join(self.cfg["output_dir"], "后台调试", "control_panel.txt")
-            os.makedirs(os.path.dirname(ctrl_path), exist_ok=True)
-            with open(ctrl_path, "w", encoding="utf-8") as cf:
-                cf.write(display)
-        except OSError as e:
-            logger.warning(f"[engine] 写入control_panel失败: {e}")
-        return display
-
-    def _generate_plan_with_framework(self, task: str):
-        """注入框架信息的增强计划生成——产出致死量规划"""
-        fw = self.framework
-        logger.info("生成增强调研计划（含框架信息）...")
-        task_summary = task[:2000] if len(task) > 2000 else task
-        max_pages = int(self.cfg.get("max_pages", 60))
-        batches_hint = self.cfg.get("search_batches", 3)
-        fw_injection_parts = []
-        if fw.industry_name: fw_injection_parts.append(f"【行业】{fw.industry_name}\n")
-        if fw.industry_definition: fw_injection_parts.append(f"【行业定义】{fw.industry_definition[:300]}\n")
-        if fw.口径_declaration: fw_injection_parts.append(f"【数据口径】{fw.口径_declaration[:300]}\n")
-        if fw.entities:
-            tiers = {}
-            for e in fw.entities[:40]:
-                t = e.get('tier','未分类')
-                if t not in tiers: tiers[t] = []
-                tiers[t].append(e['name'])
-            fw_injection_parts.append("【已识别实体清单（按梯队）】\n")
-            for t, names in tiers.items(): fw_injection_parts.append(f"  {t}: {', '.join(names[:12])}\n")
-        if fw.dimensions:
-            fw_injection_parts.append("【调研维度】\n")
-            for d in fw.dimensions[:8]: fw_injection_parts.append(f"  - {d.get('name','')}: {d.get('description','')[:120]}\n")
-        if fw.core_questions:
-            fw_injection_parts.append("【核心追问】\n")
-            for q in fw.core_questions[:5]: fw_injection_parts.append(f"  - {q}\n")
-        if fw.common_mistakes:
-            fw_injection_parts.append("【常见误区】\n")
-            for m in fw.common_mistakes[:5]: fw_injection_parts.append(f"  - {m}\n")
-        if self._user_strategy:
-            fw_injection_parts.append(f"\n【用户确认过的调研策略】\n{self._user_strategy}\n")
-        fw_injection = "".join(fw_injection_parts)
-        batch_template = f"""【搜索批次规划】（深度模式，请根据企业数量生成{batches_hint}-{batches_hint+2}个批次）
-维度约束：只覆盖3-4个最重要的维度（如商业模式、竞争壁垒、产品结构、市场份额），每个维度做三级深度追问（What→Why→What If），而非浅尝辄止搜10个维度。
-批次1-行业宏观（规模→增长驱动因素→关键变量）
-批次2-第一梯队头部（商业模式→为何有效→如果前提变化会怎样）
-批次3-第二梯队A组（同样逻辑：What→Why→What If三层追问）
-批次4-第二梯队B组
-...最后一批-交叉对比矩阵
-每批3-5个查询含实体名+调研维度，每个查询应体现追问链深度"""
-        prompt = f"""【角色】资深商业分析师
-【任务】输出详尽的深度调研计划书
-【当前日期】{current_year_anchor()}
-【报告页数期望】{max_pages}页
-【搜索模式】深度模式 {batches_hint}批×{self.cfg.get("max_iterations",2)}迭代
-【能力边界】仅互联网公开信息桌面研究
-{fw_injection}
-
-【需求摘要】{task_summary}
-
-【输出结构——必须严格遵循，每部分必须充实】
-### 【需求理解】（5-8句话，分析竞争态势、行业阶段、核心矛盾）
-### 【竞争格局速描】（基于已识别企业，按梯队简述各玩家定位与差异化）
-### 【市场规模初步框算】（如有数据估算TAM/SAM/SOM，无数据则标注"待搜索验证"并给出估算逻辑）
-### 【建议调研方向】（5-7个方向，每个至少3句话说明：为什么重要、要看什么数据、对报告的贡献）
-### 【搜索批次规划】（深度模式，生成{batches_hint}-{batches_hint+2}个批次）
-   批次1-行业宏观  批次2-第一梯队头部  批次3-第二梯队A组  批次4-第二梯队B组 ... 最后一批-交叉对比矩阵
-   每批3-5个查询，必须包含企业名+调研维度
-### 【核心追问】（3-5个贯穿全文的核心问题，每个说明该问题如何影响报告结论）
-### 【数据需求矩阵】（表格列出：章节/所需数据类型/优先级/预计来源）
-
-【强制要求】
-1. 每部分至少5句话，严禁敷衍
-2. 搜索批次每批3-5个具体查询，必须包含实体名
-3. 所有规划必须可通过公开搜索执行"""
-        for attempt in range(3):
-            try:
-                self.plan_text = self._agent_call(
-                    "search", [{"role":"user","content":prompt}],
-                    max_tokens=5000, reasoning_effort="none")
-                if len(self.plan_text.strip()) > 150:
-                    logger.info(f"[增强计划] 长度{len(self.plan_text)}字")
-                    break
-                elif attempt < 2:
-                    logger.warning("[增强计划] 返回过短，重试...")
-                    time.sleep(1)
-            except Exception as e:
-                logger.error(f"[增强计划错误] {e}")
-                if attempt < 2: time.sleep(2)
-        self.search_batches = self._parse_search_batches(self.plan_text)
-        self._limit_search_batches()
-        self.plan_directions, self.plan_core_questions = _extract_plan_key_info(self.plan_text)
-        logger.info(f"[增强计划] 方向{len(self.plan_directions)} 追问{len(self.plan_core_questions)} 批次{len(self.search_batches)}")
-
-    async def _run_v15_full_pipeline(self):
-        """深度模式完整流水线——搜索→评估→涌现→扩写→整理"""
-        logger.info("执行完整深度流水线...")
-        # 确保搜索批次已设置（Web端直接调用_run_v15时可能跳过_generate_plan_with_framework）
-        if not self.search_batches and self.framework:
-            self._build_search_batches_from_framework()
-            self._limit_search_batches()
-        await self.depth_search()
-        self.check_plan_coverage()
-        self.auto_supplement_for_gaps(self.plan_coverage)
-        if getattr(self.state, "search_failure", False) and not self.all_materials:
-            raise RuntimeError("GPTR 搜索失败，自动补搜也未获得可用素材，已终止本次调研")
-        ma = self.assess_materials_and_emerge_outline()
-        self.zero_draft = self.generate_zero_shot_draft(self.refined_task, ma)
-        self.outline = self.parse_outline_from_draft(self.zero_draft, ma)
-        self.report_title = self.outline.get("title", f"{self.framework.industry_name}深度调研报告") if self.framework else "深度调研报告"
-        self._auto_assign_chapter_materials()
-        self.final_draft = self.zero_draft
-        self.write_chapters(self.final_draft)
-        self._append_v15_appendix()
-        chs = self.outline.get("chapters", [])
-        denoise_indices = [
-            idx for idx, ch_text in enumerate(self.chapters_md)
-            if not (idx < len(chs) and any(
-                kw in chs[idx].get("title", "") for kw in ["声明", "误区", "附录"]))
-        ]
-        denoise_titles = [
-            chs[idx].get("title", f"第{idx+1}章") if idx < len(chs) else f"第{idx+1}章"
-            for idx in denoise_indices
-        ]
-        denoised = self._denoise_chapters_parallel(
-            [self.chapters_md[idx] for idx in denoise_indices], denoise_titles)
-        for idx, text in zip(denoise_indices, denoised):
-            self.chapters_md[idx] = text
-        # [DayReview] 去噪可能追加素材并写入正文：在 final_gap 追加前更新引用边界。
-        self._chapter_ref_material_limit = len(getattr(self, "all_materials", None) or [])
-        self._structure_review()
-        self._ensure_chapter_integrity()
-        pm = self._synthesize_patterns(); rm = self._generate_reference_list()
-        if pm: self.chapters_md.append(pm)
-        if rm: self.chapters_md.append(rm)
-        # 最终缺口检查（与常规模式保持一致）
-        self.final_draft = "\n".join(self.chapters_md)
-        gaps = self.final_gap_check()
-        if gaps:
-            logger.info(f"[最终缺口检查] 发现未覆盖话题: {gaps}")
-        try:
-            self._extract_report_claims()
-        except Exception as e:
-            logger.warning(f"[ClaimLedger] 提取跳过: {e}")
-        # 与常规路径统一收尾：自检、数据防坑、来源多样性、质量评分、确定性门禁
-        await self._run_stage("quality", lambda: self._step_quality_check(), critical=False)
-        logger.info(f"流水线完成，共{len(self.chapters_md)}章")
-
-    def _append_v15_appendix(self):
-        """追加深度模式数据声明和误区"""
-        fw = self.framework
-        if not fw: return
-        
-        # 统计信源等级分布
-        tier_stats = {"S": 0, "A": 0, "B": 0, "C": 0}
-        for m in self.all_materials:
-            if hasattr(m, 'tier') and m.tier in tier_stats:
-                tier_stats[m.tier] += 1
-        
-        dl = ["\n\n## 数据可靠性声明\n"]
-        dl.append(f"本报告共引用 {len(self.all_materials)} 条数据来源，信源等级分布：")
-        dl.append(f"- **S级**（国家级官方）：{tier_stats['S']} 条")
-        dl.append(f"- **A级**（主流媒体/智库）：{tier_stats['A']} 条")
-        dl.append(f"- **B级**（行业媒体/垂直平台）：{tier_stats['B']} 条")
-        dl.append(f"- **C级**（论坛/问答/未验证）：{tier_stats['C']} 条")
-        dl.append("")
-        
-        for ds in fw.data_sources[:10]:
-            dl.append(f"- {ds.get('source','')}：{ds.get('credibility','')} — {ds.get('notes','')}")
-        if fw.口径_declaration: dl.append(f"\n口径声明：{fw.口径_declaration[:200]}")
-        if fw.common_mistakes:
-            dl.append("\n**常见调研误区：**")
-            for m in fw.common_mistakes[:5]: dl.append(f"- {m}")
-        self.chapters_md.append("\n".join(dl))
-
-    def _build_search_batches_from_framework(self):
-        """从框架实体清单自动构建搜索批次（Web端未经过generate_plan时的回退）"""
-        fw = self.framework
-        total = len(fw.entities)
-        if not fw.search_batches or total > 0:
-            if total == 0:
-                # 无企业：使用框架预设的搜索批次
-                self.search_batches = fw.search_batches if fw.search_batches else [{"description":"通用搜索","queries":[fw.industry_name]}]
-            elif total <= 8:
-                queries = [f"{e['name']} {fw.industry_name}" for e in fw.entities]
-                self.search_batches = [{"description":"全部企业","queries":queries}]
-            elif total <= 30:
-                bs = 7; self.search_batches = []
-                for i in range(0, total, bs):
-                    grp = fw.entities[i:i+bs]
-                    self.search_batches.append({"description":f"企业组{i//bs+1}({len(grp)}家)","queries":[f"{e['name']} {fw.industry_name}" for e in grp]})
-            else:
-                bs = 5; self.search_batches = []
-                for i in range(0, total, bs):
-                    grp = fw.entities[i:i+bs]
-                    self.search_batches.append({"description":f"企业组{i//bs+1}({len(grp)}家)","queries":[f"{e['name']} {fw.industry_name} 商业模式" for e in grp][:8]})
-        # 从框架维度构建 plan_directions
-        if not self.plan_directions and fw.dimensions:
-            self.plan_directions = [d.get('name','') for d in fw.dimensions[:8]]
-        if not self.plan_core_questions and fw.core_questions:
-            self.plan_core_questions = fw.core_questions[:5]
-        logger.info(f"[回退] 搜索批次{len(self.search_batches)} 方向{len(self.plan_directions)} 追问{len(self.plan_core_questions)}")
-
     # ============================================================
     # run() 拆分的私有步骤方法
     # ============================================================
@@ -12298,55 +12070,6 @@ class FusionResearchBot:
     # run() 拆分的私有步骤方法
     # ============================================================
 
-    async def _step_v15_deep_mode(self, task):
-        """步骤3: V15超深度模式 —— 框架涌现
-
-        如果V15模式成功触发，执行完整V15管线并返回True；
-        否则返回False，继续常规模式流程。
-
-        Args:
-            task: 当前任务字符串
-
-        Returns:
-            True表示V15模式已处理完毕(run()应直接return)，
-            False表示未触发V15模式，继续常规流程
-        """
-        # 超深度报告入口
-        self.v15_mode = False
-        if self.cfg.get("v15_mode_forced", False):
-            self.v15_mode = True
-            logger.info("超深度模式：框架涌现")
-            self.framework = load_framework_from_text(task, self.llm)
-            if not (self.framework and self.framework.is_valid()):
-                logger.warning("框架涌现失败，降级V14")
-                self.v15_mode = False
-
-        if self.v15_mode and self.framework:
-            self.refined_task = task
-            set_context = getattr(getattr(self, "searcher", None), "set_research_context", None)
-            if callable(set_context):
-                set_context(self.raw_task or task)
-            self.topic_keywords = self._extract_topic_keywords(task)
-            if self.gui and hasattr(self.gui, "wait_for_framework_confirm"):
-                framework_text = self.framework.to_markdown()
-                action = self.gui.wait_for_framework_confirm(framework_text)
-                if action not in ("framework_confirm", "confirm"):
-                    logger.info("用户未确认框架，回退常规模式")
-                    self.v15_mode = False
-                    self.framework = None
-                    return False
-            logger.info("框架已确认，生成增强调研计划...")
-            self._generate_plan_with_framework(task)
-            if self.gui:
-                result = self.gui.wait_for_plan(self.plan_text)
-                if result == "QUIT": return True
-                if result and result.strip():
-                    self.plan_text = self._guard_user_input(result, context="content")
-            await self._run_v15_full_pipeline()
-            return True
-
-        return False
-
     def _step_clarify(self, task):
         """步骤4: 澄清追问 —— 失败即抛出，由阶段重试接管
 
@@ -13118,14 +12841,11 @@ class FusionResearchBot:
             task = prepared
         self._snapshot_pipeline()
 
+        # 遗留 V15 管线已退役：仅保留已完成 V15 旧任务状态的只读恢复交付分支。
         v15_resume = self._should_enter_v15_on_resume()
-        v15_result = None if v15_resume else await self._run_stage(
-            "v15", lambda: self._step_v15_deep_mode(task))
-        if v15_result:
-            self._pipeline_mode("v15")
-        elif self._state_store and not self._state_store.data.get("pipeline_mode"):
+        if self._state_store and not self._state_store.data.get("pipeline_mode"):
             self._pipeline_mode("regular")
-        if v15_resume or v15_result:
+        if v15_resume:
             # 恢复已完成的 V15 时不能落入常规管线；先确保章节和账本可用。
             if not self.chapters_md:
                 self.chapters_md = self._load_persisted_chapters()

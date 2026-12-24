@@ -60,42 +60,17 @@ flowchart TD
     L --> M[output 交给 GUI 编译交付]
 ```
 
-**超深度**在当前版本有两条不同路径（不要混为一谈）：
+**超深度在当前版本只有一条主路径（新三层超深度引擎）：**
 
-- **GUI「超深度」模式（现状主路径）**：`调研工具/main.py` 的 `build_mode_ultra_config("deep")` 固定 `v15_mode_forced=False`、`ultra_depth_mode="auto"`、`ultra_template="pano_three_layer"`，走 **Phase 3 新三层超深度引擎**（`shared/orchestration/`）：在常规澄清、计划确认之后进入 `depth_search`，由 `_maybe_run_ultra_depth()` 接管，按宏观 / 中观 / 微观三层各发起一次 GPTR 子研究；`ultra_min_pages=40` 为软门（目标页数 ≥40 启用，不足时软回退常规深度搜索），且需要显式花费确认（`confirm_ultra_spend`）。
-- **遗留 V15 框架涌现管线**（初始提交遗留，**已标记 DEPRECATED**，主体暂未退役）：仅在 `v15_mode_forced=True` 时触发。当前 **CLI `--mode deep` 与 eval 题的 `mode=deep` 仍会置 `v15_mode_forced=True`**（`cli.py`），因此 CLI/eval 与 GUI 行为分叉；**不传 `--mode deep` 时，CLI 可用 `--ultra-depth auto` 走新三层引擎；同时传 `--mode deep` 时仍由 `v15_mode_forced` 优先触发遗留 V15**。原 `调研工具/v15_3_config.py` 为未使用遗留（三处导入均未被调用），已清理删除；框架模板由 `framework_loader.py` 提供，随 V15 管线一并退役时再删。
-
-遗留 V15 管线不经过常规的 `outline_confirm`：
-
-```mermaid
-flowchart TD
-    A[输入需求] --> B[prepare]
-    B --> C[框架涌现（遗留 V15）]
-    C --> D[人工确认框架]
-    D --> E[增强调研计划]
-    E --> F[人工确认计划]
-    F --> G[深度搜索]
-    G --> H[覆盖度检查 + 补搜]
-    H --> I[素材评估 + 大纲]
-    I --> J[骨架 + 素材分配]
-    J --> K[逐章写作]
-    K --> L[数据声明/误区附录]
-    L --> M[逐章去噪]
-    M --> N[结构复审 + 模式提炼 + 参考文献]
-    N --> O[最终缺口 + 质量阶段]
-    O --> P[交给 GUI 编译交付]
-```
-
-遗留 V15 管线的框架来自 `load_framework_from_text()`：先抽取行业、实体、维度、核心追问和常见误区，再让用户确认。框架无效时自动回退常规管线。
-
-> 遗留 V15 路径在管线内执行最终缺口检查，并在末尾调用统一的 `quality` 阶段（自检、数据防坑、来源多样性、质量评分、确定性门禁）；该阶段失败不阻断交付。带【AI训练知识】标注的章节不计入无来源声明，避免门禁误伤。
+- **GUI「超深度」与 CLI `--mode deep` / eval `mode=deep`**：走 **Phase 3 新三层超深度引擎**（`shared/orchestration/`）：先完成常规澄清与计划确认，进入 `depth_search` 后由 `_maybe_run_ultra_depth()` 接管，按宏观 / 中观 / 微观三层各发起一次 GPTR 子研究；`ultra_min_pages=40` 为软门（目标页数 ≥40 启用，不足时软回退常规深度搜索）；GUI 需显式花费确认，CLI/eval 非交互场景由 `build_cfg` 置 `confirm_ultra_spend=True`。
+- **遗留 V15 框架涌现管线已退役**：`_step_v15_deep_mode`、`_run_v15_full_pipeline`、`framework_loader.py` 与 `v15_3_config.py` 已删除；`v15_mode_forced` 仅作兼容占位且恒为 `False`。仅保留已完成旧 V15 任务状态（`stage=v15`、`pipeline_mode=v15`）的只读恢复与交付分支，不再创建新的 V15 管线。
 
 ### 1.3 常规路径的函数调用顺序
 
 ```text
 FusionResearchBot.run()
 ├─ _step_prepare_task()                 清洗输入
-├─ _step_v15_deep_mode()                仅遗留 V15（v15_mode_forced=True，如 CLI --mode deep）才走；GUI 超深度/常规返回 False
+├─ _maybe_run_ultra_depth()             新三层超深度接管（depth_search 首条 guard；GUI 与 CLI --mode deep 共用）
 ├─ _step_clarify()                      澄清问题 + 推演 + 用户回答
 ├─ _step_setup_search_matrix()          批次 × 迭代 × Top K × 预算
 ├─ _step_generate_plan()                计划书 + 批次解析 + 查询预审
@@ -305,7 +280,7 @@ GUI 下展示一页**推断摘要确认**：列出系统自行处理的项和理
 
 ### 5.6 无头 CLI / eval 的确认边界
 
-`cli.py` 和 `eval` 以 `gui=None` 运行，且默认不提供 `clarify_callback`。必问问题不会等待输入，也不会自动编造答案：引擎记录 `clarification_skipped`、问题数量和安全摘要后继续，所以评测的“澄清”指标实际对应**无人工澄清管线**，不代表 GUI 用户已确认或跳过了同样的问题。计划确认和骨架交互在无 GUI 时也直接继续；遗留 V15 路径（`v15_mode_forced=True`，如 CLI/eval `--mode deep`）可能在常规澄清、计划确认之前进入自己的框架流程；GUI「超深度」已改走新三层超深度引擎（`ultra_depth_mode=auto`），仍在常规澄清/计划确认之后于 `depth_search` 内接管。因此 eval 分数不能直接解释为 GUI 三道人工确认全流程的质量。详见 [eval/README.md](../eval/README.md)。
+`cli.py` 和 `eval` 以 `gui=None` 运行，且默认不提供 `clarify_callback`。必问问题不会等待输入，也不会自动编造答案：引擎记录 `clarification_skipped`、问题数量和安全摘要后继续，所以评测的“澄清”指标实际对应**无人工澄清管线**，不代表 GUI 用户已确认或跳过了同样的问题。计划确认和骨架交互在无 GUI 时也直接继续；遗留 V15 管线已退役（仅已完成旧任务状态可只读恢复交付），CLI/eval 的 `--mode deep` 与 GUI「超深度」一致走新三层超深度引擎（`ultra_depth_mode=auto`），仍在常规澄清/计划确认之后于 `depth_search` 内接管；CLI/eval 非交互场景由 `build_cfg` 将 `confirm_ultra_spend` 置真。因此 eval 分数不能直接解释为 GUI 三道人工确认全流程的质量。详见 [eval/README.md](../eval/README.md)。
 
 ### 5.7 为什么没有任务队列
 
@@ -370,10 +345,10 @@ GUI 下展示一页**推断摘要确认**：列出系统自行处理的项和理
 | 模式 | 行为 |
 |---|---|
 | 常规报告 | 常规策略，标准管线 |
-| 超深度（GUI） | 新三层超深度引擎：`ultra_depth_mode=auto` + `pano_three_layer`（宏观/中观/微观三层 GPTR，≥40 页软门，需花费确认）；不再强制框架涌现 |
+| 超深度（GUI / CLI `--mode deep`） | 新三层超深度引擎：`ultra_depth_mode=auto` + `pano_three_layer`（宏观/中观/微观三层 GPTR，≥40 页软门，需花费确认；CLI 非交互场景视为确认花费）；不再强制框架涌现 |
 | 行业搜索 | 常规策略，但至少 3 批并开启自动补搜，不逐企业展开；提供企业名单时启用 `ent_breadth` 逐企业广度 |
 
-> 说明：CLI `--mode deep` / eval `mode=deep` 当前仍置 `v15_mode_forced=True`，走遗留 V15 框架涌现管线（与 GUI 分叉）；不传 `--mode deep` 时，CLI 可用 `--ultra-depth auto` 走新三层引擎；同时传 `--mode deep` 时仍由 `v15_mode_forced` 优先触发遗留 V15。
+> 说明：遗留 V15 管线已退役，CLI `--mode deep` / eval `mode=deep` 与 GUI「超深度」统一走新三层超深度引擎（`ultra_depth_mode=auto` + `pano_three_layer`，≥40 页软门；CLI 非交互场景由 `build_cfg` 置 `confirm_ultra_spend=True`；`v15_mode_forced` 仅作兼容占位恒为 False）。也可显式传 `--ultra-depth auto`（或 `on`）控制；旧 V15 任务状态仅保留只读恢复交付。
 
 `ResearchState` 统一持有和扣减的是**补搜预算**：标准路线初始为 20；主搜索（GPTR、本地批次、实体预处理、STORM 主搜索、DeepScraper、超深度端口）不占用该预算；只有写作期补搜/事实核查（计划缺口、章节补搜、去噪、最终缺口等）在执行前原子预留并扣减，缓存命中、空查询、重复查询和安全策略拒绝不扣预算。GUI 策略页或 CLI 显式传入的 `max_search_budget` 优先；只有未显式设置时才使用路线默认值，因此配置文件里由默认值补出的 20 不会覆盖路线默认预算。
 
@@ -710,7 +685,7 @@ AI 在这个范围内决定叙事顺序、段落节奏、表格组织、案例�
 |---|---|---|---|
 | 交互层 | tkinter GUI、sv-ttk、控制面指令解析 | 否 | 输入、展示澄清/计划/骨架、日志、产物、重试；支持改页数、加图表、删章节、调顺序、补素材 |
 | 控制层 | `engine.py`、`task_state.py`、`ResearchState` | 否 | 阶段顺序、预算、状态落盘、重试、断点恢复 |
-| 规划层 | `generate_plan()`、`_parse_search_batches()`、`framework_loader.py` | 是（受结构化约束） | 方向、追问、搜索批次、自定义框架 |
+| 规划层 | `generate_plan()`、`_parse_search_batches()` | 是（受结构化约束） | 方向、追问、搜索批次 |
 | 检索层 | `search.py`、`memory.py`、`deep_scraper.py`、`shared/search/` | 部分（打分） | 多源搜索、抓取、去重、分级、缓存、混合检索 |
 | 素材层 | `material_synthesizer.py`、`knowledge_extractor.py` | 部分（聚类命名） | 主题聚类、分层注入、实体与数据点抽取 |
 | 写作层 | 章节扩写、事实核查、双向审稿、统稿 | 是 | 在素材与骨架约束内写作与复核 |
@@ -753,7 +728,7 @@ AI 不可以：
 
 - `engine.py` 仍是单体大文件，阶段逻辑和业务逻辑混在一起；
 - `search.py` 同时承担主搜索、抓取增强和 GPTR 服务生命周期管理；`shared/search/manager.py` 是另一套独立 API/旧调用方实现，只在直接使用 shared API 或 DeepScraper 独立兼容兜底时使用。主链路不得绕过 `调研工具/search.py` 的预算、去重和安全预留另建 shared 管理器；两套实现尚未完成统一；
-- 遗留 V15 超深度管线（`v15_mode_forced=True`，如 CLI `--mode deep`）在 `run()` 中提前返回，虽然末尾已接入统一 `quality` 阶段，但不经过常规的 `outline_confirm` 等交互阶段，章节结构约束弱于常规路径；GUI「超深度」已走新三层超深度引擎，不再经过 V15 框架涌现。
+- 遗留 V15 超深度管线已退役（`v15_mode_forced` 仅作兼容占位恒为 False）；CLI `--mode deep`、eval `mode=deep` 与 GUI「超深度」统一走新三层超深度引擎（auto + pano_three_layer，≥40 页软门，CLI 非交互视为确认花费）。已完成旧 V15 任务状态仍可只读恢复交付。
 - 页数是写作预算而非排版结果：正文按约 600 字/页、精炼版按约 800 字/页估算，项目未做 Word 渲染后的页数回测。
 - 成本统计读取配置里的估算常数（如 `gptr_cost_per_session`），用于量级参考，不是真实账单。
 
@@ -792,7 +767,7 @@ AI 不可以：
 | `deliverables.py` | Word/Excel/图表/Dashboard/精炼版 | 主链路 |
 | `deep_scraper.py` | DeepSeek Fetch / Crawl4AI 深抓、robots 检查 | 主链路（可选） |
 | `task_state.py` | 阶段状态、原子写、失败恢复 | 主链路 |
-| `framework_loader.py` | 自定义研究框架模板 | 主链路（可选） |
+| `framework_loader.py` | 自定义研究框架模板 | 已删除（V15 退役） |
 | `v15_3_config.py` | 信源 S/A/B/C 分级与章节预算常量 | 未使用遗留（已清理删除；三处死导入同步移除） |
 | `v16_1_utils.py` | 成本追踪、全文增强、智能截断 | 主链路 |
 | `config.py` | LLM 客户端、提示词、密钥加密、页面配置 | 主链路 |
@@ -852,7 +827,7 @@ AI 不可以：
 - **Phase 4 策略**：`gap_ledger` 记录四个补搜入口的缺口终态（`resolved/deferred/rejected`）与素材归因；`final_gap_strategy` 默认 `append_only`，`advise_only` 只给建议不搜索，`staged_rewrite` 未启用；`supplement_reserve_budget` 默认 0，开启后写前批次/深度搜索期间临时暂存补搜保留额度（退出归还，主搜索/GPTR 走补搜豁免）；`usage_ledger_enabled` 默认 false，缺失/零费用记 `not_recorded` 不填 0。
 - **v1.3.0 默认值收口**：`batch_search_targeted=true`（批次只补 GPTR 未覆盖查询）；`enable_storm_debate=false`、`enable_storm_review=false`（STORM 只作可选审稿/重排实验，不改正文）；`deep_scrape_selection_strategy=need_full_gptr`、`deep_scrape_precheck_robots=true`（拒绝页不占 Top N）；`original_library_enabled=true`、`_ttl_days=3`、`original_library_retrieval_enabled=true`、`_top_k=3`（任务内隔离）；`ultra_gptr_tail_enabled=false`；质量门禁判定与阈值不放宽，写作层以 prompt 禁算术与确定性改绑/补引降低 `number_miss`。
 - **密度深挖归因**：`search_density` 要求 LLM 为每条查询标注 `gaps` 下标并透传到结果；引擎按缺口下标归因素材，未标注时兼容旧行为。
-- **已知边界**：`engine.py` 仍是单体；`search.py` 同时承担搜索/抓取/GPTR 生命周期；遗留 V15 超深度管线（CLI `--mode deep`）与 GUI 新三层引擎分叉；页数是写作预算而非 Word 排版页数；成本估算依赖配置常数而非真实账单。
+- **已知边界**：`engine.py` 仍是单体；`search.py` 同时承担搜索/抓取/GPTR 生命周期；遗留 V15 管线已退役（旧任务状态可只读恢复交付）；页数是写作预算而非 Word 排版页数；成本估算依赖配置常数而非真实账单。
 
 ---
 

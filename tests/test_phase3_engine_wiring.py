@@ -725,19 +725,18 @@ def test_ultra_guard_ast_boundaries_v15_and_single_cutover():
     ]
     assert deep_call_lines and first.lineno < min(deep_call_lines)
 
-    # 两个生产调用点（V15 全流程 L6558 / 常规 deep 步骤 L7410）都汇聚到
-    # depth_search()，因此单前置 guard 即覆盖，无需在两处重复接线。
-    for caller in ("_run_v15_full_pipeline", "_step_deep_search"):
-        caller_node = methods.get(caller)
-        assert caller_node is not None, caller
-        has_depth_await = any(
-            isinstance(n, _ast.Await)
-            and isinstance(n.value, _ast.Call)
-            and isinstance(n.value.func, _ast.Attribute)
-            and n.value.func.attr == "depth_search"
-            for n in _ast.walk(caller_node)
-        )
-        assert has_depth_await, f"{caller} must await self.depth_search()"
+    # 常规 deep 步骤经 depth_search() 汇聚，单前置 guard 即覆盖；
+    # 遗留 V15 管线已退役，不再存在第二个调用点。
+    caller_node = methods.get("_step_deep_search")
+    assert caller_node is not None
+    has_depth_await = any(
+        isinstance(n, _ast.Await)
+        and isinstance(n.value, _ast.Call)
+        and isinstance(n.value.func, _ast.Attribute)
+        and n.value.func.attr == "depth_search"
+        for n in _ast.walk(caller_node)
+    )
+    assert has_depth_await, "_step_deep_search must await self.depth_search()"
 
     # 全模块只有 depth_search 调用 guard（避免第二套隐式入口）。
     guard_callers = set()

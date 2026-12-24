@@ -354,7 +354,7 @@ flowchart TD
 | 质量检查 | 自检、防坑、评分、确定性门禁 | 非核心，门禁结果写入报告和任务状态，不阻断交付 |
 | 输出报告 | 汇编产物 | 可重试 |
 
-> 说明：GUI「超深度」自 Phase 5 起走新三层超深度引擎（`ultra_depth_mode=auto` + `pano_three_layer`，≥40 页软门，需花费确认），不再强制框架涌现；**CLI `--mode deep` / eval `mode=deep` 已标记 DEPRECATED，当前仍触发遗留 V15 框架涌现管线**（`v15_mode_forced=True`，与 GUI 分叉；新脚本请改用 `--ultra-depth auto`）；原 `调研工具/v15_3_config.py` 为未使用遗留（已清理删除，三处死导入同步移除）。详见 [Wiki](docs/WIKI.md)。
+> 说明：GUI「超深度」自 Phase 5 起走新三层超深度引擎（`ultra_depth_mode=auto` + `pano_three_layer`，≥40 页软门，需花费确认），不再强制框架涌现；**CLI `--mode deep` / eval `mode=deep` 自 v1.3.0 退役 V15 后已切换同一新三层引擎**（auto + pano_three_layer，≥40 页软门；CLI 非交互场景视为确认花费；不再有 `v15_mode_forced` 分叉）；遗留 V15 框架涌现管线已退役（`v15_3_config.py`、`framework_loader.py` 及 V15 执行方法已删除，仅保留已完成旧 V15 任务状态的只读恢复交付）。详见 [Wiki](docs/WIKI.md)。
 
 ### 架构演进（Phase 0–6）
 
@@ -414,7 +414,6 @@ AI-DesktopResearch/
 │  ├─ deliverables.py             # Word/Excel/图表/Dashboard/精炼版编译
 │  ├─ deep_scraper.py             # DeepSeek Fetch / Crawl4AI 双通道深抓
 │  ├─ task_state.py               # 阶段状态、原子写、失败恢复
-│  ├─ framework_loader.py         # 自定义研究框架模板
 │  ├─ v16_1_utils.py              # 成本追踪、全文增强、截断
 │  ├─ config.py                   # LLM 客户端、提示词、密钥加密
 │  └─ test_*.py                   # 四套回归测试
@@ -498,7 +497,7 @@ v1.3.0 汇总封板前主要能力与修复：三层超深度与缺口/用量台
 - 章节有效性检查会拦截空稿、模型索要原文的元回复、明显截断、表格残缺和连续引用堆积；无法可靠归位的引用不会再集中追加到章末。严重坏章会使写作阶段失败并保留现场，可从失败阶段重试，不会作为已完成正文复用。
 - 计划书仍可展示核心追问、调研方向和用户回答，便于确认与修改；这些执行信息不会作为独立章节进入最终报告。
 - 页数是写作预算，不是 A4 渲染页数：正文按约 600 字/页估算，精炼版按约 800 字/页估算，Word 实际排版页数会随字体、表格和图表变化。
-- GUI「超深度」走新三层超深度引擎（≥40 页软门，需花费确认），并接入统一质量阶段；遗留 V15 超深度管线（CLI `--mode deep` 仍触发）不经过常规的 `outline_confirm` 等交互阶段，章节结构约束弱于常规模式；【AI训练知识】章节不计入无来源声明。
+- GUI「超深度」与 CLI `--mode deep` 均走新三层超深度引擎（≥40 页软门，需花费确认），并接入统一质量阶段；遗留 V15 超深度管线已退役（仅保留旧任务状态只读恢复交付）；【AI训练知识】章节不计入无来源声明。
 
 ## 文档
 

@@ -66,8 +66,13 @@ def build_cfg(args) -> dict:
         cfg["output_dir"] = str(Path(args.output_dir).expanduser().resolve())
     if getattr(args, "pages", None):
         cfg["max_pages"] = args.pages
-    if getattr(args, "mode", None):
-        cfg["v15_mode_forced"] = args.mode == "deep"
+    # 遗留 V15 管线已退役：--mode deep 改为新三层超深度引擎（与 GUI deep 对齐）。
+    cfg["v15_mode_forced"] = False
+    cli_mode_deep = getattr(args, "mode", None) == "deep"
+    if cli_mode_deep:
+        cfg["ultra_depth_mode"] = "auto"
+        cfg["ultra_template"] = "pano_three_layer"
+        cfg["ultra_min_pages"] = 40
 
     # [Phase3 Step11] 三层超深度加法配置：优先级 CLI 显式 > cfg 文件 > 安全缺省。
     # eval 子 parser 没有这些参数，getattr 缺省保证其 build_cfg 行为不变。
@@ -100,8 +105,10 @@ def build_cfg(args) -> dict:
     cli_resume = getattr(args, "ultra_resume", None)
     if cli_resume is not None:
         cfg["ultra_resume"] = cli_resume
-    # 一次性运行时确认：只认本次 CLI flag，配置文件/预设里的同名字段一律忽略。
-    cfg["confirm_ultra_spend"] = bool(getattr(args, "confirm_ultra_spend", False))
+    # 一次性运行时确认：只认本次 CLI flag 或 --mode deep 的显式超深度选择；
+    # 配置文件/预设里的同名字段一律忽略。
+    cfg["confirm_ultra_spend"] = (
+        bool(getattr(args, "confirm_ultra_spend", False)) or cli_mode_deep)
     return cfg
 
 
@@ -667,7 +674,15 @@ def cmd_eval(args) -> int:
         if q.get("pages") and not args.pages:
             local_cfg["max_pages"] = int(q["pages"])
         if q.get("mode") and not args.mode:
-            local_cfg["v15_mode_forced"] = q["mode"] == "deep"
+            if q["mode"] == "deep":
+                # 评测题的 deep 同样走新三层引擎（非交互，视为明确花费授权）。
+                local_cfg["v15_mode_forced"] = False
+                local_cfg["ultra_depth_mode"] = "auto"
+                local_cfg["ultra_template"] = "pano_three_layer"
+                local_cfg["ultra_min_pages"] = 40
+                local_cfg["confirm_ultra_spend"] = True
+            else:
+                local_cfg["v15_mode_forced"] = False
         print(f"[评测] {qid} 开始：{q.get('task')}")
         try:
             metrics = run_single(q["task"], local_cfg, deliver=not args.no_deliver)
@@ -731,8 +746,8 @@ def main(argv=None) -> int:
     common.add_argument("--output-dir", default=None, help="输出目录")
     common.add_argument("--pages", type=int, default=None, help="目标页数")
     common.add_argument("--mode", choices=["regular", "deep"], default=None,
-                        help="调研模式（--mode deep 已标记废弃：仍走遗留 V15 框架涌现管线以兼容旧脚本；"
-                             "新三层超深度请改用 --ultra-depth auto）")
+                        help="调研模式（deep=新三层超深度引擎：auto + pano_three_layer、≥40 页软门；"
+                             "CLI 非交互场景视为确认超深度花费）")
 
     p_run = sub.add_parser("run", parents=[common], help="运行单个调研任务")
     p_run.add_argument("task", help="调研任务文本")

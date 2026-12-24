@@ -34,7 +34,7 @@ def _use_existing_bot(monkeypatch, cli_module, bot):
 
 
 RESEARCH_STAGES = (
-    "prepare", "v15", "clarify", "plan", "plan_confirm", "search",
+    "prepare", "clarify", "plan", "plan_confirm", "search",
     "gap_check", "outline", "skeleton", "outline_confirm", "writing",
     "quality",
 )
@@ -45,7 +45,7 @@ def _forbid_research(bot, monkeypatch):
         raise AssertionError("交付恢复不得重跑研究阶段")
 
     for name in (
-        "_step_prepare_task", "_step_v15_deep_mode", "_step_clarify",
+        "_step_prepare_task", "_step_clarify",
         "_step_setup_search_matrix", "_step_generate_plan",
         "_step_confirm_plan", "_step_deep_search", "_step_gap_detection",
         "_step_outline_iteration", "_step_skeleton_generation",
