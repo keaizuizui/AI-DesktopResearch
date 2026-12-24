@@ -106,6 +106,18 @@ def _scraped_content_is_trusted(material, text: str) -> bool:
 # 全局上下文管理
 # ============================================================
 
+# [PromptCache A1] 章节写作的稳定规则放进 system：所有章节共享同一前缀，
+# user 消息只保留章节标题/目标/骨架/素材列表等变化内容，便于上下文缓存命中。
+_CHAPTER_WRITER_RULES = """【铁律】基于素材写，标注编号，每个小节最多1个表格，案例四要素，严禁套话
+【引用规则】每个含数字的分句、并列项（逗号/顿号分隔）、列表项（-）和表格单元格都必须在其后紧邻标 [n]；禁止只在整句/整行末尾标一个引用覆盖多个分句。每个数值必须能在其后紧邻 [n] 对应的素材正文/摘要中找到，禁止把其他素材的数字标成无关编号；无法确定唯一来源时改用定性表述。同一分句多个数字来自同一素材时在分句末标 [n]；来自不同素材分别紧邻标各自 [n]。表格每个含数字单元格自带 [n] 或由紧邻来源列标注。复述已引用数字须带同一 [n]。严禁在正文和表格中自行做算术、换算、求差、求和、乘除、倍数或派生百分比（如用售价与规格折算单瓶价格、用两个百分比相减得到差距、用两年数值相除算增速），只能引用素材原文出现的字面数值及其单位；素材已明确给出的测算结果才可写“据[n]测算”并带 [n]；无法绑定来源或需自行推算的假设/估算改用定性表述（如“数倍”“显著下降”），不得写具体百分比/倍数。标题/加粗句不得引入正文未出现的新数字。
+【资源信源】【本章推荐信源】仅作选材与可信度参考，不是素材；不得把其标题或描述改写成正文数字、比例或结论，正文数字只能来自【素材列表】并标 [n]。
+【自述素材】标[企业自述]的素材只用于描述友商在做什么，不得用于论证市场规模、增速或行业趋势；引用其数字须注明“企业自述”"""
+
+
+def _chapter_writer_system() -> str:
+    """章节写作专用 system：通用 writer 人设 + 全任务稳定规则前缀。"""
+    return (AGENT_PROMPTS.get("writer", "") + "\n\n" + _CHAPTER_WRITER_RULES).strip()
+
 # 仅用于 LLM 日志归因；使用 ContextVar 避免并发章节共享 self 状态。
 _current_chapter_index: ContextVar[Optional[int]] = ContextVar(
     "llm_call_chapter_index", default=None,
@@ -7173,16 +7185,17 @@ class FusionResearchBot:
 【素材】{len(tm)}条/{mc}字  【骨架】{smart_truncate(sk,800)}
 【本章目标】约{target_pages}页，正文不少于{target_words}字（不含标题与空白）
 【素材列表】{mt}{resource_hint}
-【铁律】基于素材写，标注编号，每个小节最多1个表格，案例四要素，严禁套话
-【引用规则】每个含数字的分句、并列项（逗号/顿号分隔）、列表项（-）和表格单元格都必须在其后紧邻标 [n]；禁止只在整句/整行末尾标一个引用覆盖多个分句。每个数值必须能在其后紧邻 [n] 对应的素材正文/摘要中找到，禁止把其他素材的数字标成无关编号；无法确定唯一来源时改用定性表述。同一分句多个数字来自同一素材时在分句末标 [n]；来自不同素材分别紧邻标各自 [n]。表格每个含数字单元格自带 [n] 或由紧邻来源列标注。复述已引用数字须带同一 [n]。严禁在正文和表格中自行做算术、换算、求差、求和、乘除、倍数或派生百分比（如用售价与规格折算单瓶价格、用两个百分比相减得到差距、用两年数值相除算增速），只能引用素材原文出现的字面数值及其单位；素材已明确给出的测算结果才可写“据[n]测算”并带 [n]；无法绑定来源或需自行推算的假设/估算改用定性表述（如“数倍”“显著下降”），不得写具体百分比/倍数。标题/加粗句不得引入正文未出现的新数字。
-【资源信源】【本章推荐信源】仅作选材与可信度参考，不是素材；不得把其标题或描述改写成正文数字、比例或结论，正文数字只能来自【素材列表】并标 [n]。
-【自述素材】标[企业自述]的素材只用于描述友商在做什么，不得用于论证市场规模、增速或行业趋势；引用其数字须注明“企业自述”
 {dr}"""
-            draft = self._sanitize_chapter_output(self._agent_call("writer", [{"role":"user","content":p}], max_tokens=writer_tokens))
+            chapter_writer_system = _chapter_writer_system()
+            draft = self._sanitize_chapter_output(self._agent_call(
+                "writer", [{"role": "user", "content": p}],
+                max_tokens=writer_tokens, system=chapter_writer_system))
             if self._is_placeholder_chapter(draft):
                 logger.warning(f"[写作] 第{idx+1}章疑似占位/空正文，重试一次")
                 retry_p = p + "\n【重要】直接输出本章正文，禁止回复“未收到”“请提供内容”等占位句。"
-                draft = self._sanitize_chapter_output(self._agent_call("writer", [{"role":"user","content":retry_p}], max_tokens=writer_tokens))
+                draft = self._sanitize_chapter_output(self._agent_call(
+                    "writer", [{"role": "user", "content": retry_p}],
+                    max_tokens=writer_tokens, system=chapter_writer_system))
             if self._is_placeholder_chapter(draft):
                 if self.cfg.get("enable_ai_knowledge_fallback", True):
                     logger.warning(
@@ -7211,7 +7224,9 @@ class FusionResearchBot:
                     f"请在不编造数据的前提下扩写到不少于{target_words}字，补充机制拆解、口径说明与分场景对比。"
                 )
                 longer = self._sanitize_chapter_output(
-                    self._agent_call("writer", [{"role":"user","content":retry_p}], max_tokens=writer_tokens)
+                    self._agent_call(
+                        "writer", [{"role": "user", "content": retry_p}],
+                        max_tokens=writer_tokens, system=chapter_writer_system)
                 )
                 if not self._is_placeholder_chapter(longer) and self._chapter_char_count(longer) > self._chapter_char_count(draft):
                     draft = longer
@@ -7230,7 +7245,9 @@ class FusionResearchBot:
                     + draft
                 )
                 trimmed = self._sanitize_chapter_output(
-                    self._agent_call("writer", [{"role": "user", "content": trim_p}], max_tokens=writer_tokens)
+                    self._agent_call(
+                        "writer", [{"role": "user", "content": trim_p}],
+                        max_tokens=writer_tokens, system=chapter_writer_system)
                 )
                 if not self._is_placeholder_chapter(trimmed) \
                         and self._chapter_char_count(trimmed) >= target_words * 0.6:
@@ -7276,7 +7293,10 @@ class FusionResearchBot:
                             )
                             p = p.replace(mt, mt_new).replace(f"{len(tm)}条/{mc}字", f"{len(tm_new)}条/{mc_new}字")
                             longer = self._sanitize_chapter_output(
-                                self._agent_call("writer", [{"role": "user", "content": p}], max_tokens=writer_tokens)
+                                self._agent_call(
+                                    "writer", [{"role": "user", "content": p}],
+                                    max_tokens=writer_tokens,
+                                    system=chapter_writer_system)
                             )
                             if not self._is_placeholder_chapter(longer) and self._chapter_char_count(longer) > self._chapter_char_count(draft):
                                 draft = longer

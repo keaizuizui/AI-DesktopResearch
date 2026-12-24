@@ -449,6 +449,7 @@ AI 在这个范围内决定叙事顺序、段落节奏、表格组织、案例�
 - 写作后处理：`_rebind_chapter_citations` 对错位引用做确定性改绑（所引素材不能核验分句全部数值、且候选唯一可核验时才改绑，含跨分号联合约束、全池编号素材候选、同文重复取最小、表格行内一致）；`_backfill_chapter_citations` 对漏标分句/单元格做同章继承或唯一匹配补引；推算值、虚构数值与多候选冲突保持原样，交质量门禁暴露；
 - 章节字数超过目标 1.15 倍时自动精简一次，保留数据、引用与案例要素，只删重复论述；
 - 骨架不得包含「附：」开头或检索计划、搜索批次、使用说明类章节；用户未提风险时不得新增风险章节。
+- 提示词前缀结构：章节写作的稳定规则（【铁律】【引用规则】【资源信源】【自述素材】）与通用 writer 人设在 system 中组成所有章节共享的固定前缀；user 消息只保留章节标题、本章目标、骨架与素材列表等变化内容，便于上下文缓存命中。`[LLMCall]` 事件与用量台账同步记录 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` 与 `prompt_cache_hit_ratio`（缺失记 `not_recorded`，不填 0）。
 
 代码会清理常见的 AI 前缀、内部标记（`[待填充]`、`[素材]`）和转义符号。
 
@@ -807,7 +808,6 @@ AI 不可以：
 | `browser_manager.py` | 浏览器生命周期与失败切换 |
 | `robots_checker.py` | robots.txt 合规检查 |
 | `md_to_docx.py` | pandoc / python-docx 双路径转换 |
-| `prompt_cache.py` | 提示词缓存与复用 |
 | `prompt_security.py` | 系统提示安全后缀 |
 | `search/` | 适配器、信源分级、缓存、打分 |
 | `llm_client.py` | JSON 清洗与安全解析 |

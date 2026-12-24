@@ -29,7 +29,8 @@ NOT_RECORDED = "not_recorded"
 _LLM_EVENT_FIELDS = (
     "ts", "role", "model_role", "route", "model", "attempt", "max_attempts",
     "status", "elapsed_ms", "finish_reason", "input_tokens", "output_tokens",
-    "reasoning_tokens", "total_tokens", "error_type", "chapter_index", "chunk_index",
+    "reasoning_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+    "total_tokens", "error_type", "chapter_index", "chunk_index",
 )
 
 
@@ -67,6 +68,8 @@ class LlmCallRecord:
     input_tokens: Any = None
     output_tokens: Any = None
     reasoning_tokens: Any = None
+    prompt_cache_hit_tokens: Any = None
+    prompt_cache_miss_tokens: Any = None
     total_tokens: Any = None
     error_type: Any = None
     chapter_index: Any = None
@@ -104,6 +107,8 @@ class LlmCallRecord:
             "input_tokens": _nr(self.input_tokens),
             "output_tokens": _nr(self.output_tokens),
             "reasoning_tokens": _nr(self.reasoning_tokens),
+            "prompt_cache_hit_tokens": _nr(self.prompt_cache_hit_tokens),
+            "prompt_cache_miss_tokens": _nr(self.prompt_cache_miss_tokens),
             "total_tokens": _nr(self.total_tokens),
             "error_type": _nr(self.error_type),
             "chapter_index": _nr(self.chapter_index),
@@ -120,6 +125,11 @@ def _sum_recorded(records: List[LlmCallRecord], field: str) -> Any:
 
 
 def _aggregate_llm(records: List[LlmCallRecord]) -> Dict[str, Any]:
+    hit_total = _sum_recorded(records, "prompt_cache_hit_tokens")
+    miss_total = _sum_recorded(records, "prompt_cache_miss_tokens")
+    hit_ratio = NOT_RECORDED
+    if _is_number(hit_total) and _is_number(miss_total) and (hit_total + miss_total) > 0:
+        hit_ratio = round(hit_total / (hit_total + miss_total), 4)
     return {
         "call_count": len(records),
         "success_count": sum(1 for r in records if r.status == "success"),
@@ -129,6 +139,9 @@ def _aggregate_llm(records: List[LlmCallRecord]) -> Dict[str, Any]:
         "input_tokens_total": _sum_recorded(records, "input_tokens"),
         "output_tokens_total": _sum_recorded(records, "output_tokens"),
         "reasoning_tokens_total": _sum_recorded(records, "reasoning_tokens"),
+        "prompt_cache_hit_tokens_total": hit_total,
+        "prompt_cache_miss_tokens_total": miss_total,
+        "prompt_cache_hit_ratio": hit_ratio,
         "total_tokens_total": _sum_recorded(records, "total_tokens"),
         "error_types": sorted({
             r.error_type for r in records

@@ -738,7 +738,8 @@ def test_write_chapters_injects_resource_hint_into_writer_prompt(tmp_path):
     captured = []
 
     def fake_agent_call(role, messages, **kwargs):
-        captured.append(messages[-1]["content"])
+        captured.append(
+            (kwargs.get("system") or "") + "\n" + messages[-1]["content"])
         return "### 市场规模与竞争格局\n\n" + "无糖茶市场规模持续扩大，头部品牌份额提升。" * 40
 
     bot = _bare_bot(

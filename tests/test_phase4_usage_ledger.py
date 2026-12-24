@@ -280,8 +280,6 @@ def _make_client(outcomes):
     client = object.__new__(LLMClient)
     client.cfg = {"write_model": "write-model", "plan_model": "plan-model", "llm_api_key": ""}
     client._client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
-    client._prompt_builder = SimpleNamespace(
-        build=lambda *_a, **_k: None, get_stats=lambda: {"total_builds": 0})
     client._token_callback = None
     return client
 

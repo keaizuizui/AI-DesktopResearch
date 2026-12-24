@@ -831,9 +831,6 @@ class LLMClient:
         self.cfg = cfg
         self._client: Optional[OpenAI] = None
         self._ensure_client()
-        # 借鉴 mini-coding-agent: Prompt 缓存复用
-        from shared.prompt_cache import CachedPromptBuilder
-        self._prompt_builder = CachedPromptBuilder(max_cache_size=8)
         # token 统计回调（可选）
         self._token_callback = None  # callable(total_tokens: int)
         # [Phase4] usage 台账回调（可选；事件字典与 [LLMCall] 日志同构，默认 None 零变化）
@@ -873,6 +870,24 @@ class LLMClient:
     def _usage_details_value(cls, usage, detail_name, name):
         details = cls._usage_value(usage, detail_name)
         return cls._usage_value(details, name)
+
+    @classmethod
+    def _prompt_cache_usage(cls, usage):
+        """读取上下文缓存命中/未命中 token（兼容 DeepSeek 顶层与 OpenAI details）。"""
+        def _as_int(value):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            return max(0, int(value))
+
+        hit = _as_int(cls._usage_value(usage, "prompt_cache_hit_tokens"))
+        if hit is None:
+            hit = _as_int(cls._usage_details_value(
+                usage, "prompt_tokens_details", "cached_tokens"))
+        miss = _as_int(cls._usage_value(usage, "prompt_cache_miss_tokens"))
+        input_tokens = _as_int(cls._usage_value(usage, "prompt_tokens"))
+        if miss is None and hit is not None and input_tokens is not None:
+            miss = max(0, input_tokens - hit)
+        return hit, miss
 
     @staticmethod
     def _normalize_reasoning_effort(value):
@@ -1007,6 +1022,7 @@ class LLMClient:
                     response_meta["finish_reason"] = finish_reason
                 usage = getattr(resp, "usage", None)
                 total_tokens = self._usage_value(usage, "total_tokens")
+                cache_hit, cache_miss = self._prompt_cache_usage(usage)
                 # token 统计回调保持原有单整数签名
                 if self._token_callback and total_tokens is not None:
                     try:
@@ -1022,16 +1038,14 @@ class LLMClient:
                     "output_tokens": self._usage_value(usage, "completion_tokens"),
                     "reasoning_tokens": self._usage_details_value(
                         usage, "completion_tokens_details", "reasoning_tokens"),
+                    "prompt_cache_hit_tokens": cache_hit,
+                    "prompt_cache_miss_tokens": cache_miss,
                     "total_tokens": total_tokens,
                     "raw_output_chars": len(result),
                     "error_type": None,
                 }
                 self._emit_call_event(success_event)
                 self._notify_usage(success_event)  # [Phase4]
-                # Prompt 缓存统计（每 50 次调用输出一次）
-                stats = self._prompt_builder.get_stats()
-                if stats["total_builds"] > 0 and stats["total_builds"] % 50 == 0:
-                    logger.debug(f"[PromptCache] {stats}")
                 return result
             except Exception as e:
                 err_msg = str(e)
@@ -1044,6 +1058,8 @@ class LLMClient:
                     "input_tokens": None,
                     "output_tokens": None,
                     "reasoning_tokens": None,
+                    "prompt_cache_hit_tokens": None,
+                    "prompt_cache_miss_tokens": None,
                     "total_tokens": None,
                     "raw_output_chars": None,
                     "error_type": error_type,
@@ -1068,8 +1084,6 @@ class LLMClient:
 
     def plan(self, messages, **kwargs) -> str:
         system = AGENT_PROMPTS.get("planner", "")
-        # 借鉴 mini-coding-agent: 缓存静态前缀
-        self._prompt_builder.build(system, {"user": str(messages)})
         return self.chat(
             messages,
             model=self.cfg.get("plan_model", "deepseek-flash"),
@@ -1080,7 +1094,6 @@ class LLMClient:
 
     def clarify(self, messages, **kwargs) -> str:
         system = AGENT_PROMPTS.get("clarifier", "")
-        self._prompt_builder.build(system, {"user": str(messages)})
         return self.chat(
             messages,
             model=self.cfg.get("plan_model", "deepseek-flash"),
@@ -1092,7 +1105,6 @@ class LLMClient:
     def fast(self, messages, system=None, **kwargs) -> str:
         """快速调用（默认使用writer角色，但可自定义system prompt）"""
         system = system if system is not None else AGENT_PROMPTS.get("writer", "")
-        self._prompt_builder.build(system, {"user": str(messages)})
         return self.chat(
             messages,
             model=self.cfg.get("write_model", "deepseek-flash"),
@@ -1103,7 +1115,6 @@ class LLMClient:
 
     def factcheck(self, messages, **kwargs) -> str:
         system = AGENT_PROMPTS.get("factcheck", "")
-        self._prompt_builder.build(system, {"user": str(messages)})
         return self.chat(
             messages,
             model=self.cfg.get("plan_model", "deepseek-flash"),
@@ -1114,7 +1125,6 @@ class LLMClient:
 
     def editor(self, messages, **kwargs) -> str:
         system = AGENT_PROMPTS.get("editor", "")
-        self._prompt_builder.build(system, {"user": str(messages)})
         return self.chat(
             messages,
             model=self.cfg.get("plan_model", "deepseek-flash"),

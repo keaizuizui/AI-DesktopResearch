@@ -69,10 +69,6 @@ def make_client(outcomes):
     client._client = SimpleNamespace(
         chat=SimpleNamespace(completions=completions),
     )
-    client._prompt_builder = SimpleNamespace(
-        build=lambda *_args, **_kwargs: None,
-        get_stats=lambda: {"total_builds": 0},
-    )
     client._token_callback = None
     return client, completions
 
