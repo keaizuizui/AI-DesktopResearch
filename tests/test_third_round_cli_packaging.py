@@ -355,12 +355,15 @@ def test_gptr_missing_extra_has_explicit_auto_start_error(
     monkeypatch.setattr(cli_module, "missing_gptr_modules", lambda: ["langchain_core"])
     recording_bot.run_error = RuntimeError("empty report")
 
-    with pytest.raises(RuntimeError, match=r"xiaozui-research\[gptr\]"):
+    with pytest.raises(RuntimeError, match=r"xiaozui-research\[gptr\]") as excinfo:
         cli_module.run_single("q", {
             "output_dir": "/tmp/offline", "llm_api_key": "x",
             "gptr_auto_start": True,
             "gptr_service_url": "http://127.0.0.1:8000/api/v1",
         }, deliver=False)
+    message = str(excinfo.value)
+    assert ".whl[gptr]" in message
+    assert 'pip install -e ".[gptr]"' in message
 
 
 def test_gptr_missing_extra_is_reported_even_when_engine_swallows_search_failure(

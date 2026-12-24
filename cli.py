@@ -193,7 +193,10 @@ def _gptr_dependency_startup_error(bot, cfg: dict) -> str:
     return (
         "GPTR 本地服务自动启动失败，当前 Python 环境缺少核心依赖或补丁版来源无效："
         + ", ".join(missing)
-        + "。请安装扩展：python -m pip install \"xiaozui-research[gptr]\"；"
+        + "。请安装带 GPTR 扩展的发行包：GitHub Release 下载的 wheel 执行 "
+        "python -m pip install \"<下载的 .whl 路径>[gptr]\"（例如 "
+        "python -m pip install \".\\xiaozui_research-1.3.0-py3-none-any.whl[gptr]\"），注意不要漏掉 [gptr]；"
+        "从代码镜像/PyPI 安装可执行 python -m pip install \"xiaozui-research[gptr]\"；"
         "源码运行可执行 python -m pip install -e \".[gptr]\"，并恢复完整的 "
         "third_party/gpt_researcher。不要用 PyPI gpt-researcher 替代仓库补丁版。"
         "若使用已独立运行且健康的 GPTR 服务，请检查 gptr_service_url。"

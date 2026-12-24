@@ -182,6 +182,8 @@ pip install -r requirements-research.txt
 # Linux 如缺少 tkinter：sudo apt install python3-tk
 ```
 
+> `requirements-research.txt` 只是桌面最小依赖，不含 GPTR 服务运行所需的 langchain / pdfplumber / fastapi 等。使用默认的 GPTR 主搜索时，源码运行请再执行 `python -m pip install -e ".[gptr]"`；使用 GitHub Release 的 wheel 请直接安装带 `[gptr]` 扩展的 wheel（见下文「GPT Researcher 服务」）。不需要也不应另行安装 PyPI `gpt-researcher`，本项目使用仓库内补丁版 GPTR。
+
 ### 3. 配置
 
 ```powershell
@@ -254,7 +256,7 @@ python cli.py run "分析中国无糖茶市场" --dry-run
 python cli.py eval --limit 3
 ```
 
-`pip install .` 或 `pip install -e .` 后可用 `xiaozui-research` 代替 `python cli.py`。标准 wheel 已包含 CLI、映射为 `research_tool` 的调研工具源码、`shared` 与评测题库；只有自行裁剪打包或直接复制 `cli.py` 的场景，才需要通过 `XIAOZUI_RESEARCH_DIR` 指向源码目录。评测指标口径见 [eval/README.md](eval/README.md)。
+`pip install .` 或 `pip install -e .` 后可用 `xiaozui-research` 代替 `python cli.py`。标准 wheel 已包含 CLI、映射为 `research_tool` 的调研工具源码、`shared`、补丁版 `gpt_researcher`、`gptr_service` 与评测题库；只有自行裁剪打包或直接复制 `cli.py` 的场景，才需要通过 `XIAOZUI_RESEARCH_DIR` 指向源码目录。**从 GitHub Release 下载 wheel 时请带 `[gptr]` 扩展安装**，否则只装桌面依赖，GPTR 服务会因缺少 langchain/pdfplumber 等依赖而启动失败：`python -m pip install ".\xiaozui_research-1.3.0-py3-none-any.whl[gptr]"`（路径按实际下载位置调整）。评测指标口径见 [eval/README.md](eval/README.md)。
 
 ### 5. 可选服务
 
@@ -295,14 +297,16 @@ GPT Researcher 服务：
 ```powershell
 # 源码运行：安装仓库内已打补丁的 GPTR 及其核心依赖
 python -m pip install -e ".[gptr]"
-# wheel 安装：python -m pip install "xiaozui-research[gptr]"
+
+# GitHub Release 的 wheel（路径按实际下载位置调整；必须带 [gptr] 扩展）
+python -m pip install ".\xiaozui_research-1.3.0-py3-none-any.whl[gptr]"
 
 # 本机地址且 gptr_auto_start=true 时，应用会自动拉起；
 # 也可以手动启动：
 python gptr_service\main.py
 ```
 
-`gptr_service/requirements.txt` 是独立部署服务时的依赖清单，通过 `-e .[gptr]` 复用完整 GPTR 依赖，不会安装 PyPI `gpt-researcher`。请在仓库根目录执行 `python -m pip install -r gptr_service/requirements.txt`，确保运行的是本仓库 `third_party/` 中已修补的版本，不要在同一环境再安装未打补丁的上游包覆盖它。
+补丁版 GPTR 已随源码与 wheel 一起分发，**不需要用户自行下载或安装上游 GPTR**；项目未声明 PyPI `gpt-researcher`，若环境里另装了上游包，服务启动时的来源校验会拒绝它。`xiaozui-research[gptr]` 仅适用于代码托管镜像或 PyPI 发布场景；从 GitHub Release 下载的用户请用上面的本地 wheel 路径加 `[gptr]`。`gptr_service/requirements.txt` 是独立部署服务时的依赖清单，通过 `-e .[gptr]` 复用完整 GPTR 依赖，不会安装 PyPI `gpt-researcher`。请在仓库根目录执行 `python -m pip install -r gptr_service/requirements.txt`，确保运行的是本仓库 `third_party/` 中已修补的版本，不要在同一环境再安装未打补丁的上游包覆盖它。
 
 凭据约定：服务按单 Key 运行，一次调研从规划到成稿使用同一个 Key，正常使用无需配置多 Key。只有在确有多个不同 Key 的调用方并发提交时，才需要分别启动独立实例。
 
