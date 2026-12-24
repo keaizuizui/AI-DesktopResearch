@@ -63,7 +63,7 @@ flowchart TD
 **超深度**在当前版本有两条不同路径（不要混为一谈）：
 
 - **GUI「超深度」模式（现状主路径）**：`调研工具/main.py` 的 `build_mode_ultra_config("deep")` 固定 `v15_mode_forced=False`、`ultra_depth_mode="auto"`、`ultra_template="pano_three_layer"`，走 **Phase 3 新三层超深度引擎**（`shared/orchestration/`）：在常规澄清、计划确认之后进入 `depth_search`，由 `_maybe_run_ultra_depth()` 接管，按宏观 / 中观 / 微观三层各发起一次 GPTR 子研究；`ultra_min_pages=40` 为软门（目标页数 ≥40 启用，不足时软回退常规深度搜索），且需要显式花费确认（`confirm_ultra_spend`）。
-- **遗留 V15 框架涌现管线**（初始提交遗留，未退役）：仅在 `v15_mode_forced=True` 时触发。当前 **CLI `--mode deep` 与 eval 题的 `mode=deep` 仍会置 `v15_mode_forced=True`**（`cli.py`），因此 CLI/eval 与 GUI 行为分叉；**不传 `--mode deep` 时，CLI 可用 `--ultra-depth auto` 走新三层引擎；同时传 `--mode deep` 时仍由 `v15_mode_forced` 优先触发遗留 V15**。`调研工具/v15_3_config.py` 为未使用遗留（三处导入均未被调用，Phase 4 未删除）。
+- **遗留 V15 框架涌现管线**（初始提交遗留，**已标记 DEPRECATED**，主体暂未退役）：仅在 `v15_mode_forced=True` 时触发。当前 **CLI `--mode deep` 与 eval 题的 `mode=deep` 仍会置 `v15_mode_forced=True`**（`cli.py`），因此 CLI/eval 与 GUI 行为分叉；**不传 `--mode deep` 时，CLI 可用 `--ultra-depth auto` 走新三层引擎；同时传 `--mode deep` 时仍由 `v15_mode_forced` 优先触发遗留 V15**。原 `调研工具/v15_3_config.py` 为未使用遗留（三处导入均未被调用），已清理删除；框架模板由 `framework_loader.py` 提供，随 V15 管线一并退役时再删。
 
 遗留 V15 管线不经过常规的 `outline_confirm`：
 
@@ -792,7 +792,7 @@ AI 不可以：
 | `deep_scraper.py` | DeepSeek Fetch / Crawl4AI 深抓、robots 检查 | 主链路（可选） |
 | `task_state.py` | 阶段状态、原子写、失败恢复 | 主链路 |
 | `framework_loader.py` | 自定义研究框架模板 | 主链路（可选） |
-| `v15_3_config.py` | 信源 S/A/B/C 分级与章节预算常量 | 未使用遗留（三处导入均未被调用；Phase 4 保守默认未删除） |
+| `v15_3_config.py` | 信源 S/A/B/C 分级与章节预算常量 | 未使用遗留（已清理删除；三处死导入同步移除） |
 | `v16_1_utils.py` | 成本追踪、全文增强、智能截断 | 主链路 |
 | `config.py` | LLM 客户端、提示词、密钥加密、页面配置 | 主链路 |
 

@@ -11,7 +11,6 @@ from typing import List, Dict, Optional, Any
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from enum import Enum
-from v15_3_config import SOURCE_CREDIBILITY
 from base64 import b64encode, b64decode, urlsafe_b64decode
 from cryptography.fernet import Fernet
 

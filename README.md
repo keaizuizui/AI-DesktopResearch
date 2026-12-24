@@ -354,7 +354,7 @@ flowchart TD
 | 质量检查 | 自检、防坑、评分、确定性门禁 | 非核心，门禁结果写入报告和任务状态，不阻断交付 |
 | 输出报告 | 汇编产物 | 可重试 |
 
-> 说明：GUI「超深度」自 Phase 5 起走新三层超深度引擎（`ultra_depth_mode=auto` + `pano_three_layer`，≥40 页软门，需花费确认），不再强制框架涌现；**CLI `--mode deep` / eval `mode=deep` 当前仍触发遗留 V15 框架涌现管线**（`v15_mode_forced=True`，与 GUI 分叉）；`调研工具/v15_3_config.py` 为未使用遗留。详见 [Wiki](docs/WIKI.md)。
+> 说明：GUI「超深度」自 Phase 5 起走新三层超深度引擎（`ultra_depth_mode=auto` + `pano_three_layer`，≥40 页软门，需花费确认），不再强制框架涌现；**CLI `--mode deep` / eval `mode=deep` 已标记 DEPRECATED，当前仍触发遗留 V15 框架涌现管线**（`v15_mode_forced=True`，与 GUI 分叉；新脚本请改用 `--ultra-depth auto`）；原 `调研工具/v15_3_config.py` 为未使用遗留（已清理删除，三处死导入同步移除）。详见 [Wiki](docs/WIKI.md)。
 
 ### 架构演进（Phase 0–6）
 
@@ -413,7 +413,6 @@ AI-DesktopResearch/
 │  ├─ deep_scraper.py             # DeepSeek Fetch / Crawl4AI 双通道深抓
 │  ├─ task_state.py               # 阶段状态、原子写、失败恢复
 │  ├─ framework_loader.py         # 自定义研究框架模板
-│  ├─ v15_3_config.py             # 未使用遗留（信源分级常量；三处导入均未被调用）
 │  ├─ v16_1_utils.py              # 成本追踪、全文增强、截断
 │  ├─ config.py                   # LLM 客户端、提示词、密钥加密
 │  └─ test_*.py                   # 四套回归测试

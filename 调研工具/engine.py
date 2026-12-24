@@ -67,7 +67,6 @@ except ImportError:
     _HAS_USAGE_LEDGER = False
     logging.getLogger("xiaozui").warning("usage_ledger模块未找到，用量台账功能不可用")
 
-from v15_3_config import SOURCE_CREDIBILITY, CHAPTER_BUDGET
 from config import (
     LLMClient, SearchResult, normalize_query, logger,
     current_year_anchor, safe_json_loads, extract_json, AGENT_PROMPTS,

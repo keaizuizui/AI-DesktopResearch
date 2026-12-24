@@ -56,8 +56,8 @@ def test_full_chain_doc_names_gui_three_layer_and_cli_legacy_v15():
 
 
 def test_v15_code_untouched_by_conservative_default():
-    # G4-V15 保守默认：不删 v15_3_config.py、不改 cli.py 分叉、不动 GUI 配置
-    assert (RESEARCH_DIR / "v15_3_config.py").exists()
+    # V15 主体暂未退役；未使用遗留 v15_3_config.py 已清理删除，cli/GUI 行为保持不变
+    assert not (RESEARCH_DIR / "v15_3_config.py").exists()
     cli = _read("cli.py")
     assert 'cfg["v15_mode_forced"] = args.mode == "deep"' in cli
     main = _read("调研工具/main.py")

@@ -730,7 +730,9 @@ def main(argv=None) -> int:
     common.add_argument("--preset", default=None, help="配置预设名")
     common.add_argument("--output-dir", default=None, help="输出目录")
     common.add_argument("--pages", type=int, default=None, help="目标页数")
-    common.add_argument("--mode", choices=["regular", "deep"], default=None, help="调研模式")
+    common.add_argument("--mode", choices=["regular", "deep"], default=None,
+                        help="调研模式（--mode deep 已标记废弃：仍走遗留 V15 框架涌现管线以兼容旧脚本；"
+                             "新三层超深度请改用 --ultra-depth auto）")
 
     p_run = sub.add_parser("run", parents=[common], help="运行单个调研任务")
     p_run.add_argument("task", help="调研任务文本")

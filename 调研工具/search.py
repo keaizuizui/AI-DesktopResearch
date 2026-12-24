@@ -15,7 +15,6 @@ from dataclasses import dataclass
 import requests
 
 from datetime import datetime
-from v15_3_config import SOURCE_CREDIBILITY, CHAPTER_BUDGET, get_source_tier
 # 延迟导入 smart_truncate，避免循环依赖（search → v16_1_utils → config → search）
 # smart_truncate 仅在函数内使用，不影响模块级加载
 def smart_truncate(text, max_chars, min_ratio=0.7):
