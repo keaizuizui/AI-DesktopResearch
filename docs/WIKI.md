@@ -425,7 +425,7 @@ AI 在这个范围内决定叙事顺序、段落节奏、表格组织、案例�
 - 章节字数超过目标 1.15 倍时自动精简一次，保留数据、引用与案例要素，只删重复论述；
 - 骨架不得包含「附：」开头或检索计划、搜索批次、使用说明类章节；用户未提风险时不得新增风险章节。
 - 上下文缓存观测与分片统稿：`[LLMCall]` 事件与用量台账记录 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` / `prompt_cache_hit_ratio`（缺失记 `not_recorded`，不填 0）；章节写作稳定规则保留在 user 消息（稳定规则移入 system 的 A1 实测在兼容接口无 writer 命中收益，已回退）。大报告 `EditorAgent` 分片统稿按 `editor_chunk_workers`（默认 3）并发执行并保序拼接，设为 `1` 可回退串行；逐章统稿兜底的各章候选生成按 `editor_chapter_workers`（默认取 `editor_chunk_workers`，默认 3）并发执行，校验/回退/审计仍按原章节顺序串行，设为 `1` 可回退串行。
-- 章节写作可选并行（C6，默认关闭）：`enable_parallel_chapter_writing=false`、`chapter_write_workers=3`；开启后主线程串行预取冻结素材，worker 只做 writer LLM 生成，主线程按章序完成事实核查、审稿、引用改绑、落盘与引用映射合并。
+- 章节写作并行（C6，默认开启）：`enable_parallel_chapter_writing=true`、`chapter_write_workers=3`（设为 `false` 或 `workers=1` 回退串行）；主线程串行预取冻结素材，worker 只做 writer LLM 生成，主线程按章序完成事实核查、审稿、引用改绑、落盘与引用映射合并。3+3 轮同题真实 A/B：阶段6 写作均值 328.4s→236.6s（-28.0%，两组区间不重叠），并发 3 vs 1，`number_miss` 均值 7.7→2.0。
 - 引用绑定确定性修复：表格多引用单元格按子句改绑、归因前缀/括注紧跟引用优先绑定、`_repair_multi` 支持同句/同行已用唯一可核验引用、复合单位 `A/B单位` 共享单位；门禁判定与容差未放宽。
 
 代码会清理常见的 AI 前缀、内部标记（`[待填充]`、`[素材]`）和转义符号。

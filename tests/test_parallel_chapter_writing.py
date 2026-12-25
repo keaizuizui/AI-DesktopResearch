@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""逐章写作可选并行开关：默认串行不变、并发边界、等价性与异常语义。"""
+"""逐章写作可选并行开关：默认开启（可关闭回退串行）、并发边界、等价性与异常语义。"""
 
 import re
 import sys
@@ -103,12 +103,12 @@ def _make_bot(agent_call, materials=None, chapters=None, cfg=None, **overrides):
     return bot
 
 
-def test_parallel_chapter_writing_defaults_off_in_config():
-    assert config_module.DEFAULT_CONFIG["enable_parallel_chapter_writing"] is False
+def test_parallel_chapter_writing_defaults_on_in_config():
+    assert config_module.DEFAULT_CONFIG["enable_parallel_chapter_writing"] is True
     assert config_module.DEFAULT_CONFIG["chapter_write_workers"] == 3
 
 
-def test_default_off_runs_serial_writer_calls_in_chapter_order():
+def test_disabled_switch_runs_serial_writer_calls_in_chapter_order():
     materials = [_material("来源一", "市场规模100亿元。"), _material("来源二", "渠道规模200亿元。")]
     chapters = [
         {"title": "市场规模", "pages": 1, "material_idxs": [materials[0].material_id]},
@@ -121,7 +121,12 @@ def test_default_off_runs_serial_writer_calls_in_chapter_order():
         calls.append((title, threading.current_thread().name))
         return _valid_draft(title)
 
-    bot = _make_bot(agent_call, materials=materials, chapters=chapters)
+    bot = _make_bot(
+        agent_call,
+        materials=materials,
+        chapters=chapters,
+        cfg={"enable_parallel_chapter_writing": False},
+    )
     bot.write_chapters("")
 
     assert [title for title, _ in calls] == ["市场规模", "渠道格局"]

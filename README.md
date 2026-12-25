@@ -374,6 +374,7 @@ flowchart TD
 
 - **上下文缓存观测（v1.3.0）**：`[LLMCall]` 事件与 usage 台账记录 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` 及 `prompt_cache_hit_ratio`（兼容 DeepSeek 顶层字段与 OpenAI `prompt_tokens_details.cached_tokens`，缺失记 `not_recorded`）；旧的 `CachedPromptBuilder` 统计已移除（其返回值原本被丢弃）。章节写作稳定规则保留在 user 消息中（A1「稳定规则移入 system」在兼容接口实测 writer 命中为 0 且未提速，已回退）。
 - **统稿并发（C7 / C7b）**：大报告 EditorAgent 分片统稿由 `editor_chunk_workers`（默认 3）并发执行，保序返回；设为 `1` 可回退串行。章节数不匹配时回退的逐章统稿，各章候选生成由 `editor_chapter_workers`（默认取 `editor_chunk_workers`，默认 3）并发执行，校验/回退/审计仍按原章节顺序串行；设为 `1` 可回退串行。
+- **章节写作并行（C6，默认开启）**：`enable_parallel_chapter_writing` 默认 `true`、`chapter_write_workers` 默认 `3`（设为 `false` 或 `1` 回退串行）。主线程串行预取并冻结素材，worker 仅做 writer LLM 生成，事实核查/审稿/引用改绑/落盘/引用映射合并仍由主线程按章序串行。3+3 轮同题真实 A/B：阶段6 写作均值 328.4s→236.6s（-28.0%，两组区间不重叠），`number_miss` 均值 7.7→2.0。
 
 - **GPTR query 硬上限 1500 字**（服务端 `ResearchRequest.query` 与桌面端 `GPTR_QUERY_HARD_LIMIT` 同步）；任务书正文上限 1492（含 `【研究任务书】` 前缀总长 ≤1500），给 LLM 的提示软目标 1000；普通外部查询仍按 400 字截断。这个 1500 是本项目自建服务端的请求校验，不是 GPTR 模型限制。
 - **Phase 6 两个开关默认关闭**（`gptr_brief_translation_enabled=false`、`gptr_tail_governance_enabled=false`）：翻译层把层/实体组转成 6 小节自然语言任务书；尾巴治理把 GPTR context 解析为结构化 sources/usage/meta；关闭时行为与旧版一致。

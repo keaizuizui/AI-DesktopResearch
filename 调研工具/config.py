@@ -632,9 +632,9 @@ DEFAULT_CONFIG = {
     # 并行去噪：按下标回填，结果与串行一致
     "enable_parallel_denoise": True,
     "denoise_max_workers": 3,
-    # 逐章写作可选并行：默认关闭走原有逐章串行；开启后串行预取素材 +
-    # 受控并发生成草稿 + 主线程按下标保序收口。
-    "enable_parallel_chapter_writing": False,
+    # 逐章写作可选并行（C6，默认开启）：主线程串行预取冻结素材 +
+    # 受控并发生成草稿 + 主线程按下标保序收口；设为 False 走原串行路径。
+    "enable_parallel_chapter_writing": True,
     "chapter_write_workers": 3,
     # 全篇编造核查：规则抽取断言 + 检索全部素材后批量复核
     "fabrication_max_claims": 30,
